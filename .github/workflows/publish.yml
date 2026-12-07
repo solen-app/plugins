@@ -1,0 +1,90 @@
+name: publish
+
+on:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      solen_repo:
+        description: 提供 plugin-check、solen_plugin.py 与随带运行时的主仓库
+        type: string
+        required: false
+        default: "solen-app/solen"
+      solen_ref:
+        description: 主仓库的分支或标签
+        type: string
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_PYTHON: "3.12"
+
+concurrency:
+  group: solen-plugins-publish-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify.yml
+    with:
+      ref: ${{ github.sha }}
+      solen_repo: ${{ inputs.solen_repo || 'solen-app/solen' }}
+      solen_ref: ${{ inputs.solen_ref || 'dev' }}
+      upload_packages: true
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 检出目标插件仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          ref: ${{ github.sha }}
+
+      - name: 检出仓库发布工具（第三方仓库复用时）
+        if: github.repository != 'solen-app/plugins'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: solen-app/plugins
+          ref: main
+          path: registry-tools
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          working-directory: ${{ github.repository == 'solen-app/plugins' && 'repo' || 'registry-tools' }}
+
+      - name: 下载已通过双平台沙盒校验的插件包产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-plugin-packages
+          path: artifacts
+
+      - name: 上传新增版本 Release 并更新固定 index Release 的 index.json
+        run: |
+          tools_dir="repo"
+          if [ ! -f "$tools_dir/scripts/registry.py" ]; then
+            tools_dir="registry-tools"
+          fi
+          uv sync --locked --directory "$tools_dir"
+          uv run --no-sync --directory "$tools_dir" python scripts/registry.py publish \
+            --repo-dir "$GITHUB_WORKSPACE/repo" \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit "$GITHUB_SHA" \
+            --artifacts-dir "$GITHUB_WORKSPACE/artifacts" \
+            --out-index "$RUNNER_TEMP/index.json" \
+            --upload

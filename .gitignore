@@ -1,0 +1,11 @@
+# Python 缓存与本地虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# 构建与打包产物目录
+dist/
+build/

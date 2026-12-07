@@ -1,0 +1,31 @@
+{
+  "protocol": 1,
+  "id": "yt-dlp",
+  "name": "yt-dlp",
+  "version": "1.0.0",
+  "description": "解析视频与音频网站的多档格式、直播流与登录状态",
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["resolve", "download", "claim", "options"],
+  "runtimes": ["python", "quickjs"],
+  "permissions": ["browser-cookies", "any-host"],
+  "requires": [
+    "yt-dlp[default,curl-cffi]",
+    "yt-dlp[secretstorage]; sys_platform == 'linux'"
+  ],
+  "channels": {
+    "stable": { "prerelease": false },
+    "nightly": { "prerelease": true }
+  },
+  "settings": [
+    {
+      "key": "browser",
+      "title": "从浏览器读取登录信息",
+      "type": "choice",
+      "default": ""
+    }
+  ],
+  "claims": "claims.json",
+  "build": "build.py",
+  "follow": "yt-dlp"
+}

@@ -1,0 +1,750 @@
+"""插件构建、沙盒一致性检查、确定性 .zip 打包与包文件差异比对。"""
+
+from __future__ import annotations
+
+import dataclasses
+import difflib
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import zstandard
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+TARGET_TRIPLES: tuple[str, ...] = (
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+)
+ZIP_FIXED_TIMESTAMP: tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0)
+ZIP_REGULAR_FILE_ATTR = 0o100644 << 16
+ZIP_UNIX_SYSTEM = 3
+SHA256_HEX_LEN = 64
+HTTP_NOT_FOUND = 404
+DEFAULT_MAX_ASK = 30
+BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".so", ".dylib", ".pyd", ".bin"})
+BINARY_MAGICS: tuple[bytes, ...] = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+)
+EXCLUDED_ZIP_TOP_DIRS: frozenset[str] = frozenset({"locks", "tests"})
+EXCLUDED_ZIP_FILES: frozenset[str] = frozenset({"claims.tests.json"})
+EXCLUDED_ZIP_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
+
+
+class RegistryError(RuntimeError):
+    """插件仓库校验、构建或发布错误。"""
+
+
+def as_dict(value: object) -> dict[str, object] | None:
+    """若 `value` 为字典则收敛为字符串键字典。"""
+    if not isinstance(value, dict):
+        return None
+    return {str(k): v for k, v in cast("dict[object, object]", value).items()}
+
+
+def as_list(value: object) -> list[object]:
+    """若 `value` 为列表或元组则收敛为列表。"""
+    if isinstance(value, list):
+        return cast("list[object]", value)
+    if isinstance(value, tuple):
+        return list(cast("tuple[object, ...]", value))
+    return []
+
+
+def canonical_pkg_name(raw: str) -> str:
+    """按 PEP 503 规范化 PyPI 包名。"""
+    parts: list[str] = []
+    cur: list[str] = []
+    for ch in raw.strip().lower():
+        if ch in "-_.":
+            if cur:
+                parts.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return "-".join(parts)
+
+
+def safe_tag_version(version: str) -> str:
+    """将版本号中的 `+` 编码为 `--`，用于 Git 标签与 GitHub Release 资产文件名。"""
+    return version.replace("+", "--")
+
+
+@dataclass(frozen=True)
+class RuntimeEnv:
+    """构建与运行 `plugin-check` 所需的运行时与工具路径。"""
+
+    python: Path
+    quickjs: Path | None
+    sdk_file: Path
+    plugin_check: Path
+    simple_url: str | None = None
+    allowed_files_prefix: str | None = None
+
+
+@dataclass(frozen=True)
+class BuiltChannel:
+    """单个插件单条渠道完成校验与确定性打包后的元数据。"""
+
+    plugin_id: str
+    channel: str
+    prerelease: bool
+    manifest_version: str
+    published_version: str
+    package_version: str | None
+    tag: str
+    asset_name: str
+    zip_path: Path
+    size: int
+    sha256: str
+    wheels: dict[str, dict[str, int]]
+    claims: list[dict[str, object]]
+    isolated: bool
+    isolation: str
+    total_rules: int
+    ask_rules: int
+    tested_urls: int
+
+    def to_json_dict(self) -> dict[str, object]:
+        """序列化为跨作业传递的 JSON 字典。"""
+        data = dataclasses.asdict(self)
+        data["zip_path"] = str(self.zip_path)
+        return data
+
+    @classmethod
+    def from_json_dict(cls, raw: Mapping[str, object], base_dir: Path) -> BuiltChannel:
+        """从元数据 JSON 字典还原 `BuiltChannel`。"""
+        asset_name = str(raw["asset_name"])
+        raw_zip = Path(str(raw.get("zip_path") or ""))
+        zip_path = raw_zip if raw_zip.is_file() else (base_dir / asset_name)
+        raw_wheels = as_dict(raw.get("wheels")) or {}
+        wheels: dict[str, dict[str, int]] = {}
+        for triple, item in raw_wheels.items():
+            item_map = as_dict(item) or {}
+            wheels[triple] = {
+                "count": _to_int(item_map.get("count")),
+                "size": _to_int(item_map.get("size")),
+            }
+        claims = [item for item in (as_dict(c) for c in as_list(raw.get("claims"))) if item is not None]
+        pkg_ver = raw.get("package_version")
+        return cls(
+            plugin_id=str(raw["plugin_id"]),
+            channel=str(raw["channel"]),
+            prerelease=bool(raw.get("prerelease", False)),
+            manifest_version=str(raw["manifest_version"]),
+            published_version=str(raw["published_version"]),
+            package_version=str(pkg_ver) if isinstance(pkg_ver, str) and pkg_ver else None,
+            tag=str(raw["tag"]),
+            asset_name=asset_name,
+            zip_path=zip_path,
+            size=_to_int(raw["size"]),
+            sha256=str(raw["sha256"]),
+            wheels=wheels,
+            claims=claims,
+            isolated=bool(raw.get("isolated", False)),
+            isolation=str(raw.get("isolation") or ""),
+            total_rules=_to_int(raw.get("total_rules")),
+            ask_rules=_to_int(raw.get("ask_rules")),
+            tested_urls=_to_int(raw.get("tested_urls")),
+        )
+
+
+def _to_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    return int(value) if isinstance(value, (int, float, str)) else 0
+
+
+@dataclass(frozen=True)
+class RuntimeOverrides:
+    """测试或本地调试时显式覆盖的运行时与工具路径。"""
+
+    python: Path | None = None
+    quickjs: Path | None = None
+    sdk: Path | None = None
+    plugin_check: Path | None = None
+
+
+def resolve_runtime_env(
+    solen_core: Path | None,
+    work_dir: Path,
+    overrides: RuntimeOverrides | None = None,
+) -> RuntimeEnv:
+    """从 `solen-app/solen` 检出目录解出随带 CPython 与 QuickJS-NG，或使用显式指定的工具路径。"""
+    ov = overrides or RuntimeOverrides()
+    sdk_file = ov.sdk or (solen_core / "crates/plugin/src/solen_plugin.py" if solen_core else None)
+    if sdk_file is None or not sdk_file.is_file():
+        msg = f"找不到 solen_plugin.py：{sdk_file}"
+        raise RegistryError(msg)
+
+    plugin_check = ov.plugin_check or _find_plugin_check(solen_core)
+    if ov.python is not None:
+        return RuntimeEnv(
+            python=ov.python.resolve(),
+            quickjs=ov.quickjs.resolve() if ov.quickjs else None,
+            sdk_file=sdk_file.resolve(),
+            plugin_check=plugin_check.resolve(),
+        )
+
+    if solen_core is None:
+        msg = "未提供 --python 时必须通过 --solen-core 指定主仓库路径"
+        raise RegistryError(msg)
+    return _unpack_bundled_runtime(solen_core, work_dir, sdk_file.resolve(), plugin_check.resolve())
+
+
+def _find_plugin_check(solen_core: Path | None) -> Path:
+    exe_name = "plugin-check.exe" if sys.platform == "win32" else "plugin-check"
+    if solen_core is not None:
+        for profile in ("release", "debug"):
+            candidate = solen_core / "target" / profile / exe_name
+            if candidate.is_file():
+                return candidate
+    msg = f"找不到已编译的 {exe_name}，请先运行 cargo build -p solen-plugin --bin plugin-check"
+    raise RegistryError(msg)
+
+
+def _unpack_bundled_runtime(solen_core: Path, work_dir: Path, sdk_file: Path, plugin_check: Path) -> RuntimeEnv:
+    dist_dir = solen_core / "third_party/runtime/dist"
+    env_file = dist_dir / "bundle.env"
+    archive_file = dist_dir / "python.tar.zst"
+    if not env_file.is_file() or not archive_file.is_file():
+        msg = f"主仓库随带运行时未备好（缺少 {env_file} 或 {archive_file}），请先运行 scripts/runtime.py"
+        raise RegistryError(msg)
+
+    kv: dict[str, str] = {}
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+    py_rel = kv.get("PYTHON_EXECUTABLE", "")
+    qjs_name = kv.get("QUICKJS_FILE", "")
+    unpack_root = work_dir / "bundled-runtime"
+    py_bin = unpack_root / py_rel
+    if not py_bin.is_file():
+        shutil.rmtree(unpack_root, ignore_errors=True)
+        unpack_root.mkdir(parents=True, exist_ok=True)
+        dctx = zstandard.ZstdDecompressor()
+        with archive_file.open("rb") as compressed, dctx.stream_reader(compressed) as reader:
+            tar_bytes = reader.read()
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tar:
+            tar.extractall(unpack_root, filter="data")
+
+    qjs_path = dist_dir / qjs_name if qjs_name else None
+    if not py_bin.is_file():
+        msg = f"解包随带 Python 后找不到可执行文件：{py_bin}"
+        raise RegistryError(msg)
+    if qjs_path is not None and not qjs_path.is_file():
+        msg = f"找不到随带 QuickJS-NG：{qjs_path}"
+        raise RegistryError(msg)
+
+    return RuntimeEnv(
+        python=py_bin.resolve(),
+        quickjs=qjs_path.resolve() if qjs_path else None,
+        sdk_file=sdk_file,
+        plugin_check=plugin_check,
+    )
+
+
+def load_manifest(plugin_dir: Path) -> dict[str, object]:
+    """读取并做基础结构校验的 `plugin.json`。"""
+    manifest_path = plugin_dir / "plugin.json"
+    if not manifest_path.is_file():
+        msg = f"插件目录缺少 plugin.json：{plugin_dir}"
+        raise RegistryError(msg)
+    parsed = as_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
+    if parsed is None:
+        msg = f"{manifest_path} 顶层须为 JSON 对象"
+        raise RegistryError(msg)
+    return parsed
+
+
+def channels_of(manifest: Mapping[str, object]) -> dict[str, bool]:
+    """返回清单声明的 `{渠道名: 是否允许预发布}`（未声明时默认 `{"stable": False}`）。"""
+    raw = as_dict(manifest.get("channels"))
+    if not raw:
+        return {"stable": False}
+    return {name: bool((as_dict(spec) or {}).get("prerelease", False)) for name, spec in raw.items()}
+
+
+def default_channel_of(manifest: Mapping[str, object]) -> str:
+    """返回插件默认渠道名（含 `stable` 时取 `stable`，否则取首个声明渠道）。"""
+    channels = channels_of(manifest)
+    return "stable" if "stable" in channels else next(iter(channels))
+
+
+def validate_plugin_source_tree(plugin_dir: Path) -> dict[str, object]:
+    """核对源码树目录名、README、禁止提交的构建生成物以及禁止夹带可执行二进制文件。"""
+    manifest = load_manifest(plugin_dir)
+    plugin_id = str(manifest.get("id") or "")
+    if plugin_id != plugin_dir.name:
+        msg = f"{plugin_dir}/plugin.json 的 id ({plugin_id!r}) 与目录名 ({plugin_dir.name!r}) 不一致"
+        raise RegistryError(msg)
+    readme = plugin_dir / "README.md"
+    if not readme.is_file() or not readme.read_text(encoding="utf-8").strip():
+        msg = f"插件 {plugin_id} 缺少非空的 README.md"
+        raise RegistryError(msg)
+
+    build_rel = manifest.get("build")
+    claims_field = manifest.get("claims")
+    if isinstance(build_rel, str) and build_rel:
+        build_file = plugin_dir / build_rel
+        if not build_file.is_file():
+            msg = f"插件 {plugin_id} 声明的构建脚本不存在：{build_rel}"
+            raise RegistryError(msg)
+        if isinstance(claims_field, str) and (plugin_dir / claims_field).exists():
+            msg = f"插件 {plugin_id} 声明了 build 脚本，生成物 {claims_field} 不应提交进版本库"
+            raise RegistryError(msg)
+
+    assert_no_binaries_or_symlinks(plugin_dir)
+    return manifest
+
+
+def assert_no_binaries_or_symlinks(root: Path) -> None:
+    """拒绝目录中任何符号链接或原生可执行文件/动态库。"""
+    if root.is_symlink():
+        msg = f"插件目录不允许为符号链接：{root}"
+        raise RegistryError(msg)
+    for item in sorted(root.rglob("*")):
+        rel = item.relative_to(root).as_posix()
+        if item.is_symlink():
+            msg = f"插件目录内禁止包含符号链接：{rel}"
+            raise RegistryError(msg)
+        if not item.is_file():
+            continue
+        if item.suffix.lower() in BINARY_SUFFIXES:
+            msg = f"插件禁止自带可执行文件或原生动态库：{rel}"
+            raise RegistryError(msg)
+        with item.open("rb") as fh:
+            head = fh.read(4)
+        if any(head.startswith(magic) for magic in BINARY_MAGICS):
+            msg = f"插件禁止自带原生二进制文件：{rel}"
+            raise RegistryError(msg)
+        if head.startswith(b"MZ") and item.suffix.lower() not in {".txt", ".md", ".json", ".py"}:
+            msg = f"插件禁止自带 PE 二进制文件：{rel}"
+            raise RegistryError(msg)
+
+
+def locked_follow_version(lock_doc: Mapping[str, object], follow_pkg: str) -> str:
+    """从锁定文件中读取 `follow` 包的锁定版本，并核对跨平台版本一致。"""
+    target = canonical_pkg_name(follow_pkg)
+    any_found = _pkg_version_in_bucket(as_list(lock_doc.get("any")), target)
+    if any_found is not None:
+        return any_found
+
+    per_triple = {triple: _pkg_version_in_bucket(as_list(lock_doc.get(triple)), target) for triple in TARGET_TRIPLES}
+    if any(ver is None for ver in per_triple.values()):
+        msg = f"锁定文件中并非所有目标平台都包含 follow 包 {follow_pkg!r}：{per_triple}"
+        raise RegistryError(msg)
+    unique = {ver for ver in per_triple.values() if ver is not None}
+    if len(unique) != 1:
+        msg = f"follow 包 {follow_pkg!r} 在不同平台锁定了不同版本：{per_triple}"
+        raise RegistryError(msg)
+    return next(iter(unique))
+
+
+def _pkg_version_in_bucket(entries: Sequence[object], canonical_name: str) -> str | None:
+    for raw in entries:
+        entry = as_dict(raw)
+        if entry is not None and canonical_pkg_name(str(entry.get("name") or "")) == canonical_name:
+            ver = str(entry.get("version") or "").strip()
+            if ver:
+                return ver
+    return None
+
+
+def compute_wheels_summary(lock_doc: Mapping[str, object] | None) -> dict[str, dict[str, int]]:
+    """计算每个目标平台需下载的 wheel 总个数与总字节数（`any` + 平台专属）。"""
+    if lock_doc is None:
+        return {triple: {"count": 0, "size": 0} for triple in TARGET_TRIPLES}
+    any_list = [e for e in (as_dict(x) for x in as_list(lock_doc.get("any"))) if e is not None]
+    any_count = len(any_list)
+    any_size = sum(_to_int(e.get("size")) for e in any_list)
+    summary: dict[str, dict[str, int]] = {}
+    for triple in TARGET_TRIPLES:
+        plat_list = [e for e in (as_dict(x) for x in as_list(lock_doc.get(triple))) if e is not None]
+        summary[triple] = {
+            "count": any_count + len(plat_list),
+            "size": any_size + sum(_to_int(e.get("size")) for e in plat_list),
+        }
+    return summary
+
+
+def verify_and_pack_channel(
+    plugin_dir: Path,
+    channel: str,
+    *,
+    prerelease: bool,
+    runtime: RuntimeEnv,
+    out_dir: Path,
+) -> BuiltChannel:
+    """对插件的单个渠道依次执行：锁定核对与离线安装、构建脚本、沙盒一致性检查、双打确定性 .zip 与解包复检。"""
+    manifest = validate_plugin_source_tree(plugin_dir)
+    plugin_id = str(manifest["id"])
+    base_version = str(manifest["version"])
+    requires = [str(r) for r in as_list(manifest.get("requires")) if isinstance(r, str) and r.strip()]
+    lock_src = plugin_dir / "locks" / f"{channel}.json"
+
+    lock_doc: dict[str, object] | None = None
+    if requires:
+        if not lock_src.is_file():
+            msg = f"插件 {plugin_id} 声明了 requires，但缺少渠道锁定文件：{lock_src}"
+            raise RegistryError(msg)
+        lock_doc = as_dict(json.loads(lock_src.read_text(encoding="utf-8")))
+        if lock_doc is None:
+            msg = f"{lock_src} 顶层须为 JSON 对象"
+            raise RegistryError(msg)
+    elif lock_src.exists():
+        msg = f"插件 {plugin_id} 未声明 requires，不应存在锁定文件：{lock_src}"
+        raise RegistryError(msg)
+
+    raw_follow = manifest.get("follow")
+    follow_pkg = str(raw_follow).strip() if isinstance(raw_follow, str) and raw_follow.strip() else None
+    pkg_version = locked_follow_version(lock_doc or {}, follow_pkg) if follow_pkg else None
+    published_version = f"{base_version}+{pkg_version}" if pkg_version else base_version
+
+    with tempfile.TemporaryDirectory(prefix=f"solen-pack-{plugin_id}-{channel}-") as tmp_str:
+        tmp_root = Path(tmp_str)
+        staged_dir = tmp_root / "plugin"
+        site_dir = tmp_root / "site"
+        shutil.copytree(plugin_dir, staged_dir)
+
+        _run_verify_lock(staged_dir, channel, site_dir, runtime)
+        _run_build_if_declared(staged_dir, manifest, site_dir, runtime)
+        _rewrite_manifest_version(staged_dir, published_version)
+        assert_no_binaries_or_symlinks(staged_dir)
+        staged_manifest = load_manifest(staged_dir)
+
+        report = _run_plugin_check(staged_dir, site_dir, runtime, staged_manifest)
+        claims = _read_resolved_claims(staged_dir)
+
+        zip_first = build_deterministic_zip_bytes(staged_dir, channel)
+        zip_second = build_deterministic_zip_bytes(staged_dir, channel)
+        if zip_first != zip_second:
+            msg = f"插件 {plugin_id} ({channel}) 连续两次打包字节不一致，违反确定性构建要求"
+            raise RegistryError(msg)
+
+        _verify_unpacked_zip(zip_first, tmp_root / "unpacked", site_dir, runtime, manifest)
+
+        safe_ver = safe_tag_version(published_version)
+        tag = f"{plugin_id}-{channel}-{safe_ver}"
+        asset_name = f"{tag}.zip"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = out_dir / asset_name
+        zip_path.write_bytes(zip_first)
+        digest = hashlib.sha256(zip_first).hexdigest()
+
+        built = BuiltChannel(
+            plugin_id=plugin_id,
+            channel=channel,
+            prerelease=prerelease,
+            manifest_version=base_version,
+            published_version=published_version,
+            package_version=pkg_version,
+            tag=tag,
+            asset_name=asset_name,
+            zip_path=zip_path,
+            size=len(zip_first),
+            sha256=digest,
+            wheels=compute_wheels_summary(lock_doc),
+            claims=claims,
+            isolated=bool(report.get("isolated", False)),
+            isolation=str(report.get("isolation") or ""),
+            total_rules=_to_int(report.get("total_rules")),
+            ask_rules=_to_int(report.get("ask_rules")),
+            tested_urls=_to_int(report.get("tested_urls")),
+        )
+        meta_path = out_dir / f"{plugin_id}-{channel}.meta.json"
+        meta_path.write_text(json.dumps(built.to_json_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return built
+
+
+def _run_verify_lock(staged_dir: Path, channel: str, site_dir: Path, runtime: RuntimeEnv) -> None:
+    cmd = [
+        str(runtime.python),
+        "-I",
+        "-X",
+        "utf8",
+        str(runtime.sdk_file),
+        "verify-lock",
+        str(staged_dir),
+        "--channel",
+        channel,
+        "--install-dir",
+        str(site_dir),
+    ]
+    if runtime.simple_url:
+        cmd.extend(["--simple-url", runtime.simple_url])
+    if runtime.allowed_files_prefix:
+        cmd.extend(["--allowed-files-prefix", runtime.allowed_files_prefix])
+    completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        msg = f"verify-lock 校验失败（{staged_dir.name} / {channel}）：\n{detail}"
+        raise RegistryError(msg)
+
+
+def _run_build_if_declared(
+    staged_dir: Path,
+    manifest: Mapping[str, object],
+    site_dir: Path,
+    runtime: RuntimeEnv,
+) -> None:
+    build_rel = manifest.get("build")
+    if not isinstance(build_rel, str) or not build_rel:
+        return
+    build_script = staged_dir / build_rel
+    env = {
+        k: v for k, v in os.environ.items() if k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    }
+    py_paths = [str(runtime.sdk_file.parent), str(site_dir)]
+    env.update(
+        {
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": os.pathsep.join(py_paths),
+            "SOLEN_PLUGIN_DIR": str(staged_dir),
+            "SOLEN_SITE_PACKAGES": str(site_dir),
+            "SOLEN_PLUGIN_CHECK": str(runtime.plugin_check),
+            "SOLEN_RUNTIME_PYTHON": str(runtime.python),
+            "SOLEN_CLAIMS_TESTS_OUT": str(staged_dir / "claims.tests.json"),
+        }
+    )
+    if runtime.quickjs is not None:
+        env["SOLEN_RUNTIME_QUICKJS"] = str(runtime.quickjs)
+
+    cmd = [str(runtime.python), "-X", "utf8", str(build_script)]
+    completed = subprocess.run(cmd, cwd=staged_dir, env=env, capture_output=True, text=True, check=False)
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        msg = f"构建脚本 {build_rel} 执行失败（退出码 {completed.returncode}）：\n{detail}"
+        raise RegistryError(msg)
+
+
+def _rewrite_manifest_version(staged_dir: Path, published_version: str) -> None:
+    manifest_path = staged_dir / "plugin.json"
+    manifest = load_manifest(staged_dir)
+    manifest["version"] = published_version
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_plugin_check(
+    target_dir: Path,
+    site_dir: Path,
+    runtime: RuntimeEnv,
+    manifest: Mapping[str, object],
+) -> dict[str, object]:
+    cmd = [
+        str(runtime.plugin_check),
+        str(target_dir),
+        "--python",
+        str(runtime.python),
+        "--site",
+        str(site_dir),
+        "--max-ask",
+        str(DEFAULT_MAX_ASK),
+        "--json",
+    ]
+    if runtime.quickjs is not None:
+        cmd.extend(["--quickjs", str(runtime.quickjs)])
+    completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        msg = f"plugin-check 未通过（{manifest.get('id')}）：\n{detail}"
+        raise RegistryError(msg)
+    report = as_dict(json.loads(completed.stdout))
+    if report is None:
+        msg = f"plugin-check 输出非法：{completed.stdout!r}"
+        raise RegistryError(msg)
+
+    expected_ver = str(manifest.get("version") or "")
+    actual_ver = str(report.get("version") or "")
+    if expected_ver and actual_ver != expected_ver:
+        msg = f"插件 hello 回报版本 {actual_ver!r} 与清单版本 {expected_ver!r} 不一致"
+        raise RegistryError(msg)
+
+    permissions = {str(p) for p in as_list(manifest.get("permissions"))}
+    if (
+        "browser-cookies" not in permissions
+        and sys.platform in ("darwin", "linux")
+        and report.get("isolated") is not True
+    ):
+        isolation_str = report.get("isolation")
+        msg = f"未声明 browser-cookies 的插件在 {sys.platform} 上须在系统沙盒下运行，实得：{isolation_str}"
+        raise RegistryError(msg)
+    return report
+
+
+def _read_resolved_claims(staged_dir: Path) -> list[dict[str, object]]:
+    manifest = load_manifest(staged_dir)
+    raw_claims = manifest.get("claims")
+    if raw_claims is None:
+        return []
+    if isinstance(raw_claims, str):
+        claims_file = staged_dir / raw_claims
+        raw_list = as_list(json.loads(claims_file.read_text(encoding="utf-8")))
+    else:
+        raw_list = as_list(raw_claims)
+    return [item for item in (as_dict(c) for c in raw_list) if item is not None]
+
+
+def _should_exclude_from_zip(rel_parts: tuple[str, ...]) -> bool:
+    if not rel_parts:
+        return True
+    if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+        return True
+    if rel_parts[0] in EXCLUDED_ZIP_TOP_DIRS:
+        return True
+    filename = rel_parts[-1]
+    if len(rel_parts) == 1 and filename in EXCLUDED_ZIP_FILES:
+        return True
+    return any(filename.endswith(suffix) for suffix in EXCLUDED_ZIP_SUFFIXES)
+
+
+def build_deterministic_zip_bytes(staged_dir: Path, channel: str) -> bytes:
+    """将暂存目录打包为条目按路径字典序排列、时间戳与权限固定的确定性 `.zip` 字节流。"""
+    entries: dict[str, bytes] = {}
+    for file_path in sorted(staged_dir.rglob("*")):
+        if file_path.is_symlink():
+            msg = f"打包拒绝符号链接：{file_path}"
+            raise RegistryError(msg)
+        if not file_path.is_file():
+            continue
+        rel_parts = file_path.relative_to(staged_dir).parts
+        if _should_exclude_from_zip(rel_parts):
+            continue
+        arcname = "/".join(rel_parts)
+        entries[arcname] = file_path.read_bytes()
+
+    channel_lock = staged_dir / "locks" / f"{channel}.json"
+    if channel_lock.is_file():
+        lock_obj = json.loads(channel_lock.read_text(encoding="utf-8"))
+        entries["requirements.lock.json"] = (json.dumps(lock_obj, indent=2) + "\n").encode("utf-8")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for arcname in sorted(entries):
+            info = zipfile.ZipInfo(filename=arcname, date_time=ZIP_FIXED_TIMESTAMP)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = ZIP_UNIX_SYSTEM
+            info.external_attr = ZIP_REGULAR_FILE_ATTR
+            zf.writestr(info, entries[arcname])
+    return buf.getvalue()
+
+
+def _verify_unpacked_zip(
+    zip_bytes: bytes,
+    unpack_dir: Path,
+    site_dir: Path,
+    runtime: RuntimeEnv,
+    outer_manifest: Mapping[str, object],
+) -> None:
+    shutil.rmtree(unpack_dir, ignore_errors=True)
+    unpack_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+        for member in zf.infolist():
+            name = member.filename
+            parts = name.split("/")
+            if name.startswith("/") or "\\" in name or any(seg in ("", ".", "..") for seg in parts):
+                msg = f"构建出的 .zip 含非法路径条目：{name!r}"
+                raise RegistryError(msg)
+            dest = unpack_dir.joinpath(*parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zf.read(member))
+    inner_manifest = load_manifest(unpack_dir)
+    if bool(as_list(outer_manifest.get("requires"))) and not (unpack_dir / "requirements.lock.json").is_file():
+        msg = "有依赖插件的 .zip 根部缺少 requirements.lock.json"
+        raise RegistryError(msg)
+    _run_plugin_check(unpack_dir, site_dir, runtime, inner_manifest)
+
+
+def fetch_optional_url_bytes(url: str) -> bytes | None:
+    """读取远程 HTTPS/HTTP 资源字节；仅在 HTTP 404 时返回 `None`，其余网络或状态码错误原样上抛。"""
+    if not url.startswith(("https://", "http://127.0.0.1:", "http://localhost:")):
+        msg = f"不允许请求非 HTTPS 地址：{url}"
+        raise RegistryError(msg)
+    req = urllib.request.Request(url, headers={"User-Agent": "solen-plugins-ci/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return bytes(resp.read())
+    except urllib.error.HTTPError as err:
+        if err.code == HTTP_NOT_FOUND:
+            return None
+        msg = f"请求 {url} 失败（HTTP {err.code}）"
+        raise RegistryError(msg) from err
+    except OSError as err:
+        msg = f"请求 {url} 网络错误：{err}"
+        raise RegistryError(msg) from err
+
+
+def diff_zip_packages(old_zip: bytes | None, new_zip: bytes, *, max_diff_lines: int = 80) -> list[str]:
+    """比较新旧两个 `.zip` 包内的文件增删改，生成 Markdown 摘要行。"""
+    new_files = _read_zip_entries(new_zip)
+    if old_zip is None:
+        lines = [f"- 首次上架，包内共 **{len(new_files)}** 个文件："]
+        lines.extend(f"  - 新增 `{name}`（{len(data)} B）" for name, data in sorted(new_files.items()))
+        return lines
+
+    old_files = _read_zip_entries(old_zip)
+    added = sorted(set(new_files) - set(old_files))
+    removed = sorted(set(old_files) - set(new_files))
+    modified = sorted(k for k in (set(old_files) & set(new_files)) if old_files[k] != new_files[k])
+    unchanged = len(set(old_files) & set(new_files)) - len(modified)
+
+    if not added and not removed and not modified:
+        return [f"- 与上一发布版内容完全一致（{unchanged} 个文件未变）"]
+
+    lines = [
+        f"- 包内文件变动：新增 **{len(added)}**，修改 **{len(modified)}**，删除 **{len(removed)}**，未变 {unchanged}"
+    ]
+    lines.extend(f"  - 新增 `{name}`（{len(new_files[name])} B）" for name in added)
+    lines.extend(f"  - 删除 `{name}`" for name in removed)
+    for name in modified:
+        old_data, new_data = old_files[name], new_files[name]
+        lines.append(f"  - 修改 `{name}`（{len(old_data)} B → {len(new_data)} B）")
+        lines.extend(_text_diff_snippet(name, old_data, new_data, max_lines=max_diff_lines))
+    return lines
+
+
+def _read_zip_entries(raw_zip: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(io.BytesIO(raw_zip), mode="r") as zf:
+        return {name: zf.read(name) for name in sorted(zf.namelist())}
+
+
+def _text_diff_snippet(name: str, old_data: bytes, new_data: bytes, *, max_lines: int) -> list[str]:
+    try:
+        old_lines = old_data.decode("utf-8").splitlines()
+        new_lines = new_data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return []
+    diff = list(difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{name}", tofile=f"b/{name}", lineterm="", n=2))
+    if not diff:
+        return []
+    truncated = len(diff) > max_lines
+    shown = diff[:max_lines]
+    block = ["    ```diff", *(f"    {line}" for line in shown)]
+    if truncated:
+        block.append(f"    ... 其余 {len(diff) - max_lines} 行已省略 ...")
+    block.append("    ```")
+    return block

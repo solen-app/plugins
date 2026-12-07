@@ -1,0 +1,70 @@
+[project]
+name = "solen-plugins-tools"
+version = "0"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "basedpyright==1.40.2",
+    "mypy==2.4.0",
+    "pip==26.3",
+    "pytest==9.1.1",
+    "ruff==0.17.0",
+    "yt-dlp[pin]==2026.10.26",
+    "zstandard==0.25.0",
+]
+
+[tool.uv]
+required-version = "==0.13.0"
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["scripts", "tests", "plugins"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    # 与 ruff format 冲突
+    "COM812",
+    # 文档字符串用中文，首行不按英文句号断句
+    "D400",
+    "D415",
+    # D203/D213 与 D211/D212 互斥，取后者
+    "D203",
+    "D213",
+    # 中文文本用全角标点
+    "RUF001",
+    "RUF002",
+    "RUF003",
+    # 许可证写在 LICENSE，文件头不放版权声明
+    "CPY001",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 测试用 assert 断言并调用当前解释器或构建工具；测试函数名即说明
+"tests/**" = ["S101", "S603", "D103"]
+# 仓库构建与发布工具：调用核对过路径的随带 Python、plugin-check、git 与 gh，经 https 下载已知发布资产比对包差异
+"scripts/**" = ["S310", "S603", "S607"]
+# 插件与构建脚本：各自是独立子进程入口目录而非 Python 包（无 __init__.py）；校验协议后请求目标站点、调用宿主传入的运行时或 plugin-check、读取经 hello 自检核对过的上游库属性
+"plugins/**" = ["INP001", "S310", "S603", "SLF001"]
+
+[tool.mypy]
+strict = true
+mypy_path = ["scripts", "build/sdk"]
+python_version = "3.12"
+
+[tool.basedpyright]
+include = ["scripts", "tests", "plugins"]
+extraPaths = ["scripts", "build/sdk"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts", "build/sdk"]
+addopts = ["--strict-markers", "--strict-config"]
+filterwarnings = ["error"]
+xfail_strict = true

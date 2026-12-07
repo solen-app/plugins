@@ -1,0 +1,51 @@
+# Solen 官方插件仓库（`solen-app/plugins`）
+
+本仓库托管 Solen 的默认公开插件目录与通用仓库工作流。所有插件遵循 [Solen 插件协议（第 1 版）](https://github.com/solen-app/solen/blob/dev/PLUGINS.md)，采用统一的目录结构、跨平台依赖锁定与沙盒一致性检查，不区分官方维护与社区贡献的插件。
+
+## 收录范围与合规边界
+
+本仓库**仅收录公开合规、无版权或逆向争议的插件**（如通用开源媒体解析工具封装、公开站点协议适配、标准开放接口连接器与协议示范插件）。非官方逆向网盘、资源搜索与采集站等插件不在本仓库收录范围内。
+
+## 目录结构
+
+每个插件位于 `plugins/<id>/` 下（目录名须与 `plugin.json` 的 `id` 完全一致）：
+
+```text
+plugins/
+  <id>/
+    plugin.json           # 插件清单（协议版本、能力、运行时、权限、依赖、渠道、设置项、认领规则）
+    main.py               # 协议入口脚本
+    README.md             # 插件说明（在应用插件详情页按提交哈希只读渲染）
+    CHANGELOG.md          # 可选：版本记录（`## [<version>] - YYYY-MM-DD` 加一句话说明）
+    claims.tests.json     # 可选：声明式认领测试集（或由 build 脚本在打包前生成）
+    build.py              # 可选：打包前构建脚本（生成 claims.json 等运行文件，生成物不进 Git）
+    locks/
+      <channel>.json      # 可选：各渠道的三平台预编译 wheel 锁定文件
+```
+
+## 提交插件与发版约定
+
+1. 新增或修改 `plugins/<id>/` 均通过 Pull Request 提交；修改插件代码或配置时必须递增 `plugin.json` 中的 `version`（由 `follow` 定时自动跟进上游依赖的提交除外）。
+2. 有 PyPI 依赖的插件须使用主仓库的 `solen_plugin.py lock plugins/<id>` 为清单声明的全部渠道生成 `locks/<channel>.json`（仅允许 `files.pythonhosted.org` 上的预编译 `.whl`）。
+3. PR 检查工作流（`verify.yml`）在无密钥、只读权限下运行：
+   - 核对清单字段、目录名、版本号变更与新增/修改的 `follow` 声明；
+   - 对照 PyPI 官方索引校验 `locks/<channel>.json` 的下载地址、字节大小、SHA-256 与三平台依赖闭合性，并执行离线 `pip install --no-index --no-deps`；
+   - 在隔离暂存目录执行 `build` 脚本（若声明），随后在 macOS（`disclaim` + Seatbelt）与 Linux（Landlock）真实沙盒下使用与桌面端一致的随带 CPython 与 QuickJS-NG 运行 `plugin-check`；
+   - 连续两次构建确定性 `.zip` 包核对字节一致，并在 PR 摘要中输出相对上一发布版的文件变更。
+4. 合并入 `main` 后，`publish.yml` 将新增版本的 `.zip` 上传至 GitHub Releases，并原子更新固定 `index` Release 下的索引直链：
+   `https://github.com/solen-app/plugins/releases/download/index/index.json`
+5. 声明了 `"follow": "<包名>"` 的插件由定时工作流 `follow.yml` 自动检测上游 PyPI 新版本；依赖版本变化且全套构建与沙盒一致性检查通过后，自动提交更新后的 `locks/<channel>.json` 并以 `<清单版本>+<上游包版本>` 上架，检查失败时自动创建告警 Issue 并保留上一版。
+
+## 自建插件仓库复用本仓 CI
+
+任何遵循相同 `plugins/<id>/` 目录结构的公开 GitHub 仓库均可直接引用本仓库的可复用工作流，无需复制构建与发布脚本：
+
+- `.github/workflows/verify.yml`：`uses: solen-app/plugins/.github/workflows/verify.yml@main`
+- `.github/workflows/publish.yml`：`uses: solen-app/plugins/.github/workflows/publish.yml@main`
+- `.github/workflows/follow.yml`：`uses: solen-app/plugins/.github/workflows/follow.yml@main`
+
+完整配置示例与 `index.json` 字段定义见主仓库 `PLUGINS.md` 第 7 节。
+
+## 许可证
+
+本仓库代码与构建脚本按 [MIT License](LICENSE) 授权；各插件运行时从 PyPI 安装的第三方依赖库遵循其各自的上游开源许可证。

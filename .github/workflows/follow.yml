@@ -1,0 +1,309 @@
+name: follow
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      solen_repo:
+        description: 提供 plugin-check、solen_plugin.py 与随带运行时的主仓库
+        type: string
+        required: false
+        default: "solen-app/solen"
+      solen_ref:
+        description: 主仓库的分支或标签
+        type: string
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+  issues: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_PYTHON: "3.12"
+
+concurrency:
+  group: solen-plugins-publish-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      has_updates: ${{ steps.check.outputs.has_updates }}
+      commit_subject: ${{ steps.check.outputs.commit_subject }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 检出目标插件仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          ref: main
+
+      - name: 检出仓库构建工具（第三方仓库复用时）
+        if: github.repository != 'solen-app/plugins'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: solen-app/plugins
+          ref: main
+          path: registry-tools
+
+      - name: 检出 Solen 主仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.solen_repo || 'solen-app/solen' }}
+          ref: ${{ inputs.solen_ref || 'dev' }}
+          path: solen-core
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          working-directory: solen-core
+
+      - name: 缓存随应用带的 CPython 与 QuickJS-NG
+        id: runtime-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: solen-core/third_party/runtime/dist
+          key: runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('solen-core/scripts/runtime.py') }}
+
+      - name: 准备随应用带的 CPython 与 QuickJS-NG
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        working-directory: solen-core
+        run: uv sync --locked && uv run --no-sync python -I scripts/runtime.py
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: solen-core
+
+      - name: 编译 plugin-check
+        working-directory: solen-core
+        run: cargo build --locked --release -p solen-plugin --bin plugin-check
+
+      - name: 检查并解析上游依赖更新
+        id: check
+        run: |
+          tools_dir="repo"
+          if [ ! -f "$tools_dir/scripts/registry.py" ]; then
+            tools_dir="registry-tools"
+          fi
+          uv sync --locked --directory "$tools_dir"
+          mkdir -p "$RUNNER_TEMP/follow-out"
+          uv run --no-sync --directory "$tools_dir" python scripts/registry.py follow \
+            --repo-dir "$GITHUB_WORKSPACE/repo" \
+            --solen-core "$GITHUB_WORKSPACE/solen-core" \
+            --work-dir "$RUNNER_TEMP/solen-work" \
+            --out-dir "$RUNNER_TEMP/follow-packages" \
+            --report-out "$RUNNER_TEMP/follow-out/report.json" \
+            --repository "$GITHUB_REPOSITORY" \
+            --report-issues \
+            --allow-partial-failure
+          python3 - "$RUNNER_TEMP/follow-out/report.json" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          updated = report.get("updated") or []
+          out = Path(sys.argv[2])
+          if not updated:
+              with out.open("a", encoding="utf-8") as fh:
+                  fh.write("has_updates=false\ncommit_subject=\n")
+          else:
+              parts = [f"{u['plugin_id']}({u['channel']})->{u['new_version']}" for u in updated]
+              subject = "chore: 自动跟进上游依赖 " + ", ".join(parts)
+              with out.open("a", encoding="utf-8") as fh:
+                  fh.write(f"has_updates=true\ncommit_subject={subject}\n")
+          PY
+          if grep -q '^has_updates=true$' "$GITHUB_OUTPUT"; then
+            git -C "$GITHUB_WORKSPACE/repo" diff -- plugins/ > "$RUNNER_TEMP/follow-out/locks.patch"
+          fi
+
+      - name: 上传候选锁定文件补丁与跟进报告
+        if: steps.check.outputs.has_updates == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: follow-candidate
+          if-no-files-found: error
+          path: ${{ runner.temp }}/follow-out/*
+
+  verify_candidate:
+    needs: resolve
+    if: needs.resolve.outputs.has_updates == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: 检出目标插件仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          ref: main
+
+      - name: 检出仓库构建工具（第三方仓库复用时）
+        if: github.repository != 'solen-app/plugins'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: solen-app/plugins
+          ref: main
+          path: registry-tools
+
+      - name: 检出 Solen 主仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.solen_repo || 'solen-app/solen' }}
+          ref: ${{ inputs.solen_ref || 'dev' }}
+          path: solen-core
+
+      - name: 下载并应用候选锁定文件补丁
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: follow-candidate
+          path: candidate
+
+      - name: 应用候选锁定文件
+        run: git -C "$GITHUB_WORKSPACE/repo" apply "$GITHUB_WORKSPACE/candidate/locks.patch"
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          working-directory: solen-core
+
+      - name: 缓存随应用带的 CPython 与 QuickJS-NG
+        id: runtime-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: solen-core/third_party/runtime/dist
+          key: runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('solen-core/scripts/runtime.py') }}
+
+      - name: 准备随应用带的 CPython 与 QuickJS-NG
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        working-directory: solen-core
+        run: uv sync --locked && uv run --no-sync python -I scripts/runtime.py
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: solen-core
+
+      - name: 编译 plugin-check
+        working-directory: solen-core
+        run: cargo build --locked --release -p solen-plugin --bin plugin-check
+
+      - name: 双平台沙盒一致性检查与确定性打包
+        run: |
+          tools_dir="repo"
+          if [ ! -f "$tools_dir/scripts/registry.py" ]; then
+            tools_dir="registry-tools"
+          fi
+          uv sync --locked --directory "$tools_dir"
+          uv run --no-sync --directory "$tools_dir" python scripts/registry.py verify \
+            --repo-dir "$GITHUB_WORKSPACE/repo" \
+            --solen-core "$GITHUB_WORKSPACE/solen-core" \
+            --work-dir "$RUNNER_TEMP/solen-work" \
+            --out-dir "$RUNNER_TEMP/solen-packages"
+
+      - name: 上传已校验的插件包产物（Linux）
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: follow-verified-packages
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/solen-packages/*.zip
+            ${{ runner.temp }}/solen-packages/*.meta.json
+
+  land_or_alert:
+    needs: [resolve, verify_candidate]
+    if: always() && needs.resolve.outputs.has_updates == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERIFY_RESULT: ${{ needs.verify_candidate.result }}
+      COMMIT_SUBJECT: ${{ needs.resolve.outputs.commit_subject }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: 检出目标插件仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          ref: main
+
+      - name: 检出仓库发布工具（第三方仓库复用时）
+        if: github.repository != 'solen-app/plugins'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: solen-app/plugins
+          ref: main
+          path: registry-tools
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          working-directory: ${{ github.repository == 'solen-app/plugins' && 'repo' || 'registry-tools' }}
+
+      - name: 下载候选补丁与报告
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: follow-candidate
+          path: candidate
+
+      - name: 下载已校验的插件包产物
+        if: env.VERIFY_RESULT == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: follow-verified-packages
+          path: artifacts
+
+      - name: 校验通过后提交锁定文件并发布 Release 与 index.json
+        if: env.VERIFY_RESULT == 'success'
+        run: |
+          tools_dir="repo"
+          if [ ! -f "$tools_dir/scripts/registry.py" ]; then
+            tools_dir="registry-tools"
+          fi
+          git -C "$GITHUB_WORKSPACE/repo" apply "$GITHUB_WORKSPACE/candidate/locks.patch"
+          git -C "$GITHUB_WORKSPACE/repo" config user.name "github-actions[bot]"
+          git -C "$GITHUB_WORKSPACE/repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$GITHUB_WORKSPACE/repo" add plugins/
+          git -C "$GITHUB_WORKSPACE/repo" commit -m "$COMMIT_SUBJECT"
+          git -C "$GITHUB_WORKSPACE/repo" push origin HEAD:main
+          new_sha=$(git -C "$GITHUB_WORKSPACE/repo" rev-parse HEAD)
+          uv sync --locked --directory "$tools_dir"
+          uv run --no-sync --directory "$tools_dir" python scripts/registry.py publish \
+            --repo-dir "$GITHUB_WORKSPACE/repo" \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit "$new_sha" \
+            --artifacts-dir "$GITHUB_WORKSPACE/artifacts" \
+            --out-index "$RUNNER_TEMP/index.json" \
+            --upload
+
+      - name: 校验未通过时自动创建或更新告警 Issue
+        if: env.VERIFY_RESULT != 'success'
+        run: |
+          tools_dir="repo"
+          if [ ! -f "$tools_dir/scripts/registry.py" ]; then
+            tools_dir="registry-tools"
+          fi
+          uv sync --locked --directory "$tools_dir"
+          uv run --no-sync --directory "$tools_dir" python scripts/registry.py follow \
+            --alert-from "$GITHUB_WORKSPACE/candidate/report.json" \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL"
+          exit 1

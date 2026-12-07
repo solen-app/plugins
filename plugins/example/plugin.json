@@ -1,0 +1,33 @@
+{
+  "protocol": 1,
+  "id": "example",
+  "name": "示例站点",
+  "version": "1.0.0",
+  "description": "演示插件协议第 1 版（媒体格式、重定向、列表、动态认领与设置项）的最小完整插件",
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["resolve", "download", "claim", "options"],
+  "runtimes": ["python"],
+  "settings": [
+    {
+      "key": "line",
+      "title": "下载线路",
+      "type": "choice",
+      "default": "main"
+    }
+  ],
+  "claims": [
+    {
+      "hosts": ["drm.example.test"],
+      "refuse": "drm"
+    },
+    {
+      "hosts": ["ask.example.test"],
+      "ask": true
+    },
+    {
+      "hosts": ["example.test", "*.example.test"],
+      "pattern": "^https?://(?:[a-z0-9-]+\\.)*example\\.test/(?:v|live|jump|list)/[^/?#]+"
+    }
+  ]
+}

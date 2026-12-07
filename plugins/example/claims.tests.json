@@ -1,0 +1,11 @@
+[
+  { "url": "https://example.test/v/100", "expect": "claim" },
+  { "url": "https://sub.example.test/live/room1", "expect": "claim" },
+  { "url": "https://a.b.example.test/jump/clip?to=https://cdn.example.test/a.mp4", "expect": "claim" },
+  { "url": "https://example.test/list/season1", "expect": "claim" },
+  { "url": "https://example.test/about", "expect": "none" },
+  { "url": "https://other.test/v/100", "expect": "none" },
+  { "url": "https://drm.example.test/watch/9", "expect": "drm" },
+  { "url": "https://ask.example.test/allow/7", "expect": "claim" },
+  { "url": "https://ask.example.test/deny/7", "expect": "none" }
+]
