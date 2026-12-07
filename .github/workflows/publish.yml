@@ -34,7 +34,7 @@ jobs:
   verify:
     permissions:
       contents: read
-    uses: ./.github/workflows/verify.yml
+    uses: solen-app/plugins/.github/workflows/verify.yml@main
     with:
       ref: ${{ github.sha }}
       solen_repo: ${{ inputs.solen_repo || 'solen-app/solen' }}
