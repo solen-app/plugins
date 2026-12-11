@@ -10,11 +10,11 @@
     },
     {
       "name": "idna",
-      "version": "3.21",
-      "filename": "idna-3.21-py3-none-any.whl",
-      "url": "https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl",
-      "size": 69750,
-      "sha256": "387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7"
+      "version": "3.22",
+      "filename": "idna-3.22-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+      "size": 70668,
+      "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
     },
     {
       "name": "mutagen",
@@ -50,11 +50,11 @@
     },
     {
       "name": "yt-dlp",
-      "version": "2026.12.9.232724.dev0",
-      "filename": "yt_dlp-2026.12.9.232724.dev0-py3-none-any.whl",
-      "url": "https://files.pythonhosted.org/packages/55/e8/877018a79ac53726bfca64bc097756c4457c9dd99e0d513be38b9a9e9bb7/yt_dlp-2026.12.9.232724.dev0-py3-none-any.whl",
-      "size": 3201334,
-      "sha256": "f6b2cdbf0b75642ca1c9eafcb1a6048d078fd35395e6d3ff3cd3faf2fa37bd23"
+      "version": "2026.12.10.232943.dev0",
+      "filename": "yt_dlp-2026.12.10.232943.dev0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/09/58/f15dd8e3a4a61efcff211457db300fc410c5458d4cf4f577892ecdc661c3/yt_dlp-2026.12.10.232943.dev0-py3-none-any.whl",
+      "size": 3201531,
+      "sha256": "ec4d2ef6ba4ec054aebf61dd014ad08f3cf439e7c92d74062c1bb4b3f0737c25"
     },
     {
       "name": "yt-dlp-ejs",
