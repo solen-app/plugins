@@ -214,7 +214,9 @@ jobs:
             --repo-dir "$GITHUB_WORKSPACE/repo" \
             --solen-core "$GITHUB_WORKSPACE/solen-core" \
             --work-dir "$RUNNER_TEMP/solen-work" \
-            --out-dir "$RUNNER_TEMP/solen-packages"
+            --out-dir "$RUNNER_TEMP/solen-packages" \
+            --prev-index-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/index/index.json" \
+            --prev-index-v2-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/index/index-v2.json"
 
       - name: 上传已校验的插件包产物（Linux）
         if: runner.os == 'Linux'

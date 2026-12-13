@@ -466,3 +466,224 @@ def test_dual_index_keeps_legacy_index_clean_and_preserves_multi_version_v2(tmp_
     v1_final, v2_final = publish_step("5" * 40, THIRD_TS + 200, v1_fourth, v2_fourth)
     assert [(as_dict(p) or {})["id"] for p in as_list(v1_final["plugins"])] == ["demo"]
     assert [(as_dict(p) or {})["id"] for p in as_list(v2_final["plugins"])] == ["demo", "modern"]
+
+
+def test_bootstrap_v2_refreshes_non_default_channel_claims_from_built(tmp_path: Path) -> None:
+    pdir = _make_sample_plugin(tmp_path, "multi", version="1.0.0")
+    manifest = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+    manifest["channels"] = {"stable": {}, "nightly": {"prerelease": True}}
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    stable_claims: list[dict[str, object]] = [{"hosts": ["stable.test"]}]
+    nightly_claims: list[dict[str, object]] = [{"hosts": ["nightly.test"]}]
+
+    def write_meta(channel: str, claims: list[dict[str, object]]) -> BuiltChannel:
+        zip_path = artifacts / f"multi-{channel}-1.0.0.zip"
+        data = f"zip-{channel}".encode()
+        zip_path.write_bytes(data)
+        built = BuiltChannel(
+            plugin_id="multi",
+            channel=channel,
+            manifest_version="1.0.0",
+            published_version="1.0.0",
+            package_version=None,
+            prerelease=channel == "nightly",
+            tag=f"multi-{channel}-v1.0.0",
+            asset_name=zip_path.name,
+            zip_path=zip_path,
+            size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            wheels={},
+            claims=claims,
+            isolated=True,
+            isolation="隔离",
+            total_rules=1,
+            ask_rules=0,
+            tested_urls=1,
+            protocol=1,
+            min_solen_version=None,
+            ui_version=None,
+            legacy_compatible=True,
+            ops=["resolve"],
+            runtimes=["python"],
+            permissions=[],
+            name="Multi",
+        )
+        (artifacts / f"multi-{channel}.meta.json").write_text(json.dumps(built.to_json_dict()), encoding="utf-8")
+        return built
+
+    built_stable = write_meta("stable", stable_claims)
+    built_nightly = write_meta("nightly", nightly_claims)
+    prev_v1: dict[str, object] = {
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": BASE_TS,
+        "plugins": [
+            {
+                "id": "multi",
+                "name": "Multi",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "permissions": [],
+                "default_channel": "stable",
+                "claims": stable_claims,
+                "channels": {
+                    "stable": {
+                        "version": "1.0.0",
+                        "prerelease": False,
+                        "commit": "1" * 40,
+                        "url": "https://github.com/solen-app/plugins/releases/download/multi-stable-v1.0.0/multi-stable-1.0.0.zip",
+                        "size": built_stable.size,
+                        "sha256": built_stable.sha256,
+                        "wheels": {},
+                        "updated_at": BASE_TS,
+                    },
+                    "nightly": {
+                        "version": "1.0.0",
+                        "prerelease": True,
+                        "commit": "2" * 40,
+                        "url": "https://github.com/solen-app/plugins/releases/download/multi-nightly-v1.0.0/multi-nightly-1.0.0.zip",
+                        "size": built_nightly.size,
+                        "sha256": built_nightly.sha256,
+                        "wheels": {},
+                        "updated_at": BASE_TS,
+                    },
+                },
+                "history": [],
+            }
+        ],
+    }
+
+    out_v1 = tmp_path / "dist" / "index.json"
+    out_v2 = tmp_path / "dist" / "index-v2.json"
+    build_and_publish_index(
+        PublishOptions(
+            repo_dir=tmp_path,
+            repository="solen-app/plugins",
+            commit="3" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=prev_v1,
+            prev_index_v2=None,
+            upload=False,
+            now_ts=NEXT_TS,
+        )
+    )
+    v2_doc = json.loads(out_v2.read_text(encoding="utf-8"))
+    [plugin_v2] = [as_dict(p) or {} for p in as_list(v2_doc["plugins"])]
+    channels_v2 = as_dict(plugin_v2["channels"]) or {}
+    nightly_rel = as_dict(as_list(channels_v2["nightly"])[0]) or {}
+    assert nightly_rel["claims"] == nightly_claims
+    assert nightly_rel["commit"] == "2" * 40
+
+
+def test_legacy_v1_preserved_when_070_upgrade_changes_channels(tmp_path: Path) -> None:
+    pdir = _make_sample_plugin(tmp_path, "chswap", version="2.0.0")
+    manifest = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+    manifest.update(
+        {
+            "min_solen_version": "0.7.0",
+            "name_i18n": {"en": "Channel Swap"},
+            "channels": {"beta": {}},
+        }
+    )
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    zip_path = artifacts / "chswap-beta-2.0.0.zip"
+    data = b"zip-beta-200"
+    zip_path.write_bytes(data)
+    built = BuiltChannel(
+        plugin_id="chswap",
+        channel="beta",
+        manifest_version="2.0.0",
+        published_version="2.0.0",
+        package_version=None,
+        prerelease=False,
+        tag="chswap-beta-v2.0.0",
+        asset_name=zip_path.name,
+        zip_path=zip_path,
+        size=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        wheels={},
+        claims=[{"hosts": ["chswap.test"]}],
+        isolated=True,
+        isolation="隔离",
+        total_rules=1,
+        ask_rules=0,
+        tested_urls=1,
+        protocol=1,
+        min_solen_version="0.7.0",
+        ui_version=None,
+        legacy_compatible=False,
+        ops=["resolve"],
+        runtimes=["python"],
+        permissions=[],
+        name="Channel Swap",
+    )
+    (artifacts / "chswap-beta.meta.json").write_text(json.dumps(built.to_json_dict()), encoding="utf-8")
+
+    prev_v1: dict[str, object] = {
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": BASE_TS,
+        "plugins": [
+            {
+                "id": "chswap",
+                "name": "Channel Swap",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "permissions": [],
+                "default_channel": "alpha",
+                "claims": [{"hosts": ["chswap.test"]}],
+                "channels": {
+                    "alpha": {
+                        "version": "1.0.0",
+                        "prerelease": False,
+                        "commit": "1" * 40,
+                        "url": "https://github.com/solen-app/plugins/releases/download/chswap-alpha-v1.0.0/chswap-alpha-1.0.0.zip",
+                        "size": 10,
+                        "sha256": "a" * 64,
+                        "wheels": {},
+                        "updated_at": BASE_TS,
+                    },
+                    "beta": {
+                        "version": "1.0.0",
+                        "prerelease": False,
+                        "commit": "1" * 40,
+                        "url": "https://github.com/solen-app/plugins/releases/download/chswap-beta-v1.0.0/chswap-beta-1.0.0.zip",
+                        "size": 10,
+                        "sha256": "b" * 64,
+                        "wheels": {},
+                        "updated_at": BASE_TS,
+                    },
+                },
+                "history": [{"version": "1.0.0", "channel": "alpha", "published_at": BASE_TS, "summary": "init"}],
+            }
+        ],
+    }
+
+    out_v1 = tmp_path / "dist" / "index.json"
+    out_v2 = tmp_path / "dist" / "index-v2.json"
+    v1_out = build_and_publish_index(
+        PublishOptions(
+            repo_dir=tmp_path,
+            repository="solen-app/plugins",
+            commit="2" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=prev_v1,
+            prev_index_v2=None,
+            upload=False,
+            now_ts=NEXT_TS,
+        )
+    )
+    [v1_plugin] = [as_dict(p) or {} for p in as_list(v1_out["plugins"])]
+    assert v1_plugin["default_channel"] == "alpha"
+    v1_channels = as_dict(v1_plugin["channels"]) or {}
+    assert set(v1_channels) == {"alpha", "beta"}

@@ -715,6 +715,26 @@ class _ChannelPublishResult:
     history_item: dict[str, object] | None
 
 
+def _refresh_bootstrapped_record(
+    opts: PublishOptions,
+    manifest: Mapping[str, object],
+    built: BuiltChannel,
+    existing: Mapping[str, object],
+) -> dict[str, object]:
+    """从 v1 引导出 v2 记录且 SHA-256 命中时，保留原发布坐标并用本次实测的渠道级元数据刷新。"""
+    refreshed = _build_v2_release_record(opts, manifest, built)
+    old_commit = existing.get("commit")
+    if isinstance(old_commit, str) and old_commit:
+        refreshed["commit"] = old_commit
+        refreshed["readme_url"] = (
+            f"https://raw.githubusercontent.com/{opts.repository}/{old_commit}/plugins/{built.plugin_id}/README.md"
+        )
+    for field in ("url", "size", "sha256", "wheels", "updated_at", "package_version"):
+        if field in existing and existing[field] is not None:
+            refreshed[field] = existing[field]
+    return refreshed
+
+
 def _publish_single_channel(
     opts: PublishOptions,
     pdir: Path,
@@ -727,18 +747,22 @@ def _publish_single_channel(
     ch_name = built.channel
     prev_v1_plugin = _prev_plugin_entry(opts.prev_index, plugin_id)
     prev_v1_ch = _prev_channel_entry(opts.prev_index, plugin_id, ch_name)
-    prev_v2_list = _prev_v2_channel_releases(opts.prev_index_v2, plugin_id, ch_name) or _bootstrap_v2_from_v1(
-        prev_v1_plugin, ch_name
-    )
+    prev_v2_raw = _prev_v2_channel_releases(opts.prev_index_v2, plugin_id, ch_name)
+    bootstrapped = not prev_v2_raw
+    prev_v2_list = prev_v2_raw or _bootstrap_v2_from_v1(prev_v1_plugin, ch_name)
 
     existing_match = _find_existing_release(built, prev_v2_list, prev_v1_ch)
     if existing_match is not None:
+        v2_source = prev_v2_list
+        if bootstrapped:
+            refreshed = _refresh_bootstrapped_record(opts, manifest, built, existing_match)
+            v2_source = [refreshed if item is existing_match else item for item in prev_v2_list]
         v1_entry: dict[str, object] | None = prev_v1_ch
         if is_legacy_pkg:
             same_v1 = prev_v1_ch is not None and str(prev_v1_ch.get("version") or "") == built.published_version
             v1_entry = prev_v1_ch if same_v1 else _to_v1_channel_record(existing_match)
         return _ChannelPublishResult(
-            v2_releases=_prune_channel_releases(prev_v2_list),
+            v2_releases=_prune_channel_releases(v2_source),
             v1_entry=v1_entry,
             v1_from_new=is_legacy_pkg,
             history_item=None,
@@ -778,6 +802,7 @@ def _publish_single_plugin(
     prev_v1_history = [h for h in (as_dict(x) for x in as_list((prev_v1_plugin or {}).get("history"))) if h is not None]
 
     channels_v1_obj: dict[str, object] = {}
+    channels_v1_updated: dict[str, object] = {}
     channels_v2_obj: dict[str, list[dict[str, object]]] = {}
     new_v2_history: list[dict[str, object]] = []
     new_v1_history: list[dict[str, object]] = []
@@ -795,6 +820,8 @@ def _publish_single_plugin(
         channels_v2_obj[ch_name] = res.v2_releases
         if res.v1_entry is not None:
             channels_v1_obj[ch_name] = res.v1_entry
+            if res.v1_from_new:
+                channels_v1_updated[ch_name] = res.v1_entry
         if ch_name == default_ch and res.v1_from_new:
             default_v1_claims = built.claims
             default_v1_from_new = True
@@ -813,6 +840,7 @@ def _publish_single_plugin(
             prev_v1_plugin=prev_v1_plugin,
             default_ch=default_ch,
             channels_v1_obj=channels_v1_obj,
+            channels_v1_updated=channels_v1_updated,
             merged_history=merged_v1_history,
             default_v1_claims=default_v1_claims,
             default_v1_from_new=default_v1_from_new,
@@ -828,6 +856,7 @@ class _V1AssembleInput:
     prev_v1_plugin: Mapping[str, object] | None
     default_ch: str
     channels_v1_obj: Mapping[str, object]
+    channels_v1_updated: Mapping[str, object]
     merged_history: list[dict[str, object]]
     default_v1_claims: list[dict[str, object]]
     default_v1_from_new: bool
@@ -861,13 +890,17 @@ def _assemble_v2_plugin_entry(
 
 
 def _assemble_v1_plugin_entry(inp: _V1AssembleInput) -> dict[str, object] | None:
-    if inp.default_ch not in inp.channels_v1_obj:
-        return None
-    if not inp.default_v1_from_new and inp.prev_v1_plugin is not None:
+    if not inp.default_v1_from_new:
+        if inp.prev_v1_plugin is None:
+            return None
         kept_v1 = dict(inp.prev_v1_plugin)
-        kept_v1["channels"] = inp.channels_v1_obj
+        kept_channels = dict(as_dict(inp.prev_v1_plugin.get("channels")) or {})
+        kept_channels.update(inp.channels_v1_updated)
+        kept_v1["channels"] = kept_channels
         kept_v1["history"] = inp.merged_history
         return kept_v1
+    if inp.default_ch not in inp.channels_v1_obj:
+        return None
     manifest = inp.manifest
     plugin_id = str(manifest["id"])
     raw_runtimes = [str(r) for r in as_list(manifest.get("runtimes")) if isinstance(r, str)]
