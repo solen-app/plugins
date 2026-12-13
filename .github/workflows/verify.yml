@@ -107,6 +107,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PREV_INDEX_URL: https://github.com/${{ github.repository }}/releases/download/index/index.json
+          PREV_INDEX_V2_URL: https://github.com/${{ github.repository }}/releases/download/index/index-v2.json
         run: |
           tools_dir="repo"
           if [ ! -f "$tools_dir/scripts/registry.py" ]; then
@@ -123,6 +124,7 @@ jobs:
             --work-dir "$RUNNER_TEMP/solen-work" \
             --out-dir "$RUNNER_TEMP/solen-packages" \
             --prev-index-url "$PREV_INDEX_URL" \
+            --prev-index-v2-url "$PREV_INDEX_V2_URL" \
             --summary-out "$RUNNER_TEMP/verify-summary.md" \
             "${extra_args[@]}"
           cat "$RUNNER_TEMP/verify-summary.md" >> "$GITHUB_STEP_SUMMARY"

@@ -74,7 +74,7 @@ jobs:
           name: verified-plugin-packages
           path: artifacts
 
-      - name: 上传新增版本 Release 并更新固定 index Release 的 index.json
+      - name: 上传新增版本 Release 并更新固定 index Release 的 index.json 与 index-v2.json
         run: |
           tools_dir="repo"
           if [ ! -f "$tools_dir/scripts/registry.py" ]; then
@@ -87,4 +87,5 @@ jobs:
             --commit "$GITHUB_SHA" \
             --artifacts-dir "$GITHUB_WORKSPACE/artifacts" \
             --out-index "$RUNNER_TEMP/index.json" \
+            --out-index-v2 "$RUNNER_TEMP/index-v2.json" \
             --upload

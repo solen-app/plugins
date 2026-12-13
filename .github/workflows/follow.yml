@@ -292,6 +292,7 @@ jobs:
             --commit "$new_sha" \
             --artifacts-dir "$GITHUB_WORKSPACE/artifacts" \
             --out-index "$RUNNER_TEMP/index.json" \
+            --out-index-v2 "$RUNNER_TEMP/index-v2.json" \
             --upload
 
       - name: 校验未通过时自动创建或更新告警 Issue

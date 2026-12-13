@@ -29,6 +29,7 @@ from registry_pack import (
     compute_wheels_summary,
     diff_zip_packages,
     locked_follow_version,
+    validate_manifest_compat,
     validate_plugin_source_tree,
 )
 
@@ -283,3 +284,185 @@ def test_index_generation_preserves_unchanged_channels_and_rejects_mutation(tmp_
                 now_ts=THIRD_TS,
             )
         )
+
+
+def test_manifest_compat_validation_rejects_missing_or_too_low_min_solen_version(tmp_path: Path) -> None:
+    pdir = _make_sample_plugin(tmp_path, "compat", version="1.0.0")
+    manifest = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+    assert validate_manifest_compat(manifest) == (1, None, None, True)
+
+    # 三语清单省略 min_solen_version：拒绝
+    manifest["name_i18n"] = {"en": "Compat"}
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RegistryError, match="min_solen_version"):
+        validate_plugin_source_tree(pdir)
+
+    # 声明低于 0.7.0：拒绝
+    manifest["min_solen_version"] = "0.6.1"
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RegistryError, match=r"不能低于 0\.7\.0"):
+        validate_plugin_source_tree(pdir)
+
+    # 非法格式（前导零 / 两段）：拒绝
+    for bad_ver in ("0.7", "01.7.0", "0.7.0-rc1"):
+        manifest["min_solen_version"] = bad_ver
+        (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(RegistryError, match=r"主\.次\.修订"):
+            validate_plugin_source_tree(pdir)
+
+    # 声明 0.7.0：通过且不再标为旧版兼容
+    manifest["min_solen_version"] = "0.7.0"
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    validate_plugin_source_tree(pdir)
+    assert validate_manifest_compat(manifest) == (1, "0.7.0", None, False)
+
+    # 协议 2 缺少 min_solen_version：拒绝
+    proto2 = {**manifest, "protocol": 2}
+    proto2.pop("min_solen_version")
+    proto2.pop("name_i18n")
+    with pytest.raises(RegistryError, match="协议第 2 版"):
+        validate_manifest_compat(proto2)
+
+
+def _pack_test_meta(
+    plugin_dir: Path,
+    artifacts: Path,
+    ver: str,
+    *,
+    min_solen_version: str | None,
+    legacy_compatible: bool,
+) -> BuiltChannel:
+    manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+    plugin_id = str(manifest["id"])
+    zip_bytes = build_deterministic_zip_bytes(plugin_dir, "stable")
+    digest = hashlib.sha256(zip_bytes).hexdigest()
+    tag = f"{plugin_id}-stable-{ver}"
+    asset_name = f"{tag}.zip"
+    zip_path = artifacts / asset_name
+    zip_path.write_bytes(zip_bytes)
+    claims = [c for c in (as_dict(x) for x in as_list(manifest.get("claims"))) if c is not None]
+    built = BuiltChannel(
+        plugin_id=plugin_id,
+        channel="stable",
+        prerelease=False,
+        manifest_version=ver,
+        published_version=ver,
+        package_version=None,
+        tag=tag,
+        asset_name=asset_name,
+        zip_path=zip_path,
+        size=len(zip_bytes),
+        sha256=digest,
+        wheels=compute_wheels_summary(None),
+        claims=claims,
+        isolated=True,
+        isolation="隔离 · 只能联网",
+        total_rules=len(claims),
+        ask_rules=0,
+        tested_urls=2,
+        protocol=1,
+        min_solen_version=min_solen_version,
+        ui_version=None,
+        legacy_compatible=legacy_compatible,
+        ops=[str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)],
+        runtimes=["python"],
+        permissions=[str(p) for p in as_list(manifest.get("permissions")) if isinstance(p, str)],
+        name=str(manifest["name"]),
+    )
+    (artifacts / f"{plugin_id}-stable.meta.json").write_text(json.dumps(built.to_json_dict()), encoding="utf-8")
+    return built
+
+
+def _v2_stable_releases(doc: dict[str, object]) -> list[dict[str, object]]:
+    plugins = [as_dict(p) or {} for p in as_list(doc.get("plugins"))]
+    channels = as_dict(plugins[0].get("channels")) or {}
+    return [as_dict(r) or {} for r in as_list(channels.get("stable"))]
+
+
+def test_dual_index_keeps_legacy_index_clean_and_preserves_multi_version_v2(tmp_path: Path) -> None:
+    pdir = _make_sample_plugin(tmp_path, "demo", version="1.0.0")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    out_v1 = tmp_path / "dist" / "index.json"
+    out_v2 = tmp_path / "dist" / "index-v2.json"
+
+    def publish_step(
+        commit: str,
+        now_ts: int,
+        prev_v1: dict[str, object] | None,
+        prev_v2: dict[str, object] | None,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        v1 = build_and_publish_index(
+            PublishOptions(
+                repo_dir=tmp_path,
+                repository="solen-app/plugins",
+                commit=commit,
+                artifacts_dir=artifacts,
+                out_index=out_v1,
+                out_index_v2=out_v2,
+                prev_index=prev_v1,
+                prev_index_v2=prev_v2,
+                upload=False,
+                now_ts=now_ts,
+            )
+        )
+        v2 = json.loads(out_v2.read_text(encoding="utf-8"))
+        return v1, v2
+
+    # 1. 首次发布 1.0.0（0.6.x 兼容）：同时进入 index.json 与 index-v2.json
+    _pack_test_meta(pdir, artifacts, "1.0.0", min_solen_version=None, legacy_compatible=True)
+    v1_first, v2_first = publish_step("1" * 40, BASE_TS, None, None)
+    expected_v2_version = 2
+    assert v2_first["version"] == expected_v2_version
+    assert [r["version"] for r in _v2_stable_releases(v2_first)] == ["1.0.0"]
+
+    # 2. 升级到 1.1.0（三语清单 + min_solen_version=0.7.0 + 新增权限）：
+    #    index.json 保留 1.0.0 且不被新版权限/认领污染；index-v2.json 保留 [1.1.0, 1.0.0]
+    manifest = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+    manifest.update(
+        {
+            "version": "1.1.0",
+            "min_solen_version": "0.7.0",
+            "name_i18n": {"en": "Demo i18n"},
+            "permissions": ["any-host"],
+            "claims": [{"any_host": True, "pattern": r"^https://new\.test/"}],
+        }
+    )
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _pack_test_meta(pdir, artifacts, "1.1.0", min_solen_version="0.7.0", legacy_compatible=False)
+    v1_second, v2_second = publish_step("2" * 40, NEXT_TS, v1_first, v2_first)
+    [v1_plugin] = [as_dict(p) or {} for p in as_list(v1_second["plugins"])]
+    v1_stable = as_dict((as_dict(v1_plugin["channels"]) or {})["stable"]) or {}
+    assert v1_stable["version"] == "1.0.0"
+    assert v1_plugin["permissions"] == []
+    assert v1_plugin["claims"] == [{"hosts": ["demo.test"]}]
+    assert [(as_dict(h) or {}).get("version") for h in as_list(v1_plugin.get("history"))] == ["1.0.0"]
+    v2_releases = _v2_stable_releases(v2_second)
+    assert [r["version"] for r in v2_releases] == ["1.1.0", "1.0.0"]
+    assert v2_releases[0]["min_solen_version"] == "0.7.0"
+    assert v2_releases[1]["min_solen_version"] is None
+    v2_demo = as_dict(as_list(v2_second.get("plugins"))[0]) or {}
+    assert [(as_dict(h) or {}).get("version") for h in as_list(v2_demo.get("history"))] == ["1.1.0", "1.0.0"]
+
+    # 3. 同基线 0.7.0 发 1.1.1 替换 1.1.0；更高基线 0.7.1 发 2.0.0 与 1.1.1、1.0.0 共存
+    manifest["version"] = "1.1.1"
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _pack_test_meta(pdir, artifacts, "1.1.1", min_solen_version="0.7.0", legacy_compatible=False)
+    v1_third, v2_third = publish_step("3" * 40, THIRD_TS, v1_second, v2_second)
+    assert [r["version"] for r in _v2_stable_releases(v2_third)] == ["1.1.1", "1.0.0"]
+
+    manifest.update({"version": "2.0.0", "min_solen_version": "0.7.1"})
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _pack_test_meta(pdir, artifacts, "2.0.0", min_solen_version="0.7.1", legacy_compatible=False)
+    v1_fourth, v2_fourth = publish_step("4" * 40, THIRD_TS + 100, v1_third, v2_third)
+    assert [r["version"] for r in _v2_stable_releases(v2_fourth)] == ["2.0.0", "1.1.1", "1.0.0"]
+
+    # 4. 全新 0.7.0+ 插件只进 index-v2.json，绝不进入 index.json
+    pdir_new = _make_sample_plugin(tmp_path, "modern", version="1.0.0")
+    modern_m = json.loads((pdir_new / "plugin.json").read_text(encoding="utf-8"))
+    modern_m.update({"min_solen_version": "0.7.0", "name_i18n": {"en": "Modern"}})
+    (pdir_new / "plugin.json").write_text(json.dumps(modern_m), encoding="utf-8")
+    _pack_test_meta(pdir_new, artifacts, "1.0.0", min_solen_version="0.7.0", legacy_compatible=False)
+    v1_final, v2_final = publish_step("5" * 40, THIRD_TS + 200, v1_fourth, v2_fourth)
+    assert [(as_dict(p) or {})["id"] for p in as_list(v1_final["plugins"])] == ["demo"]
+    assert [(as_dict(p) or {})["id"] for p in as_list(v2_final["plugins"])] == ["demo", "modern"]
