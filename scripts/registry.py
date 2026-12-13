@@ -31,6 +31,7 @@ from registry_pack import (
     load_manifest,
     locked_follow_version,
     resolve_runtime_env,
+    validate_manifest_compat,
     validate_plugin_source_tree,
     verify_and_pack_channel,
 )
@@ -62,6 +63,7 @@ class VerifyOptions:
     only_changed: bool = False
     plugin_filter: Sequence[str] | None = None
     prev_index: Mapping[str, object] | None = None
+    prev_index_v2: Mapping[str, object] | None = None
     summary_out: Path | None = None
 
 
@@ -77,6 +79,8 @@ class PublishOptions:
     prev_index: Mapping[str, object] | None
     upload: bool
     now_ts: int
+    out_index_v2: Path | None = None
+    prev_index_v2: Mapping[str, object] | None = None
 
 
 def discover_plugin_dirs(repo_dir: Path) -> list[Path]:
@@ -249,6 +253,37 @@ def _prev_channel_entry(
     return None
 
 
+def _prev_v2_channel_releases(
+    prev_index_v2: Mapping[str, object] | None,
+    plugin_id: str,
+    channel: str,
+) -> list[dict[str, object]]:
+    if prev_index_v2 is None:
+        return []
+    for item in as_list(prev_index_v2.get("plugins")):
+        plugin_obj = as_dict(item)
+        if plugin_obj is not None and plugin_obj.get("id") == plugin_id:
+            channels = as_dict(plugin_obj.get("channels")) or {}
+            return [rel for rel in (as_dict(x) for x in as_list(channels.get(channel))) if rel is not None]
+    return []
+
+
+def _all_prev_channel_releases(
+    prev_index: Mapping[str, object] | None,
+    prev_index_v2: Mapping[str, object] | None,
+    plugin_id: str,
+    channel: str,
+) -> list[dict[str, object]]:
+    releases = _prev_v2_channel_releases(prev_index_v2, plugin_id, channel)
+    seen = {str(r.get("version") or "") for r in releases}
+    prev_v1 = _prev_channel_entry(prev_index, plugin_id, channel)
+    if prev_v1 is not None:
+        v1_ver = str(prev_v1.get("version") or "")
+        if v1_ver not in seen:
+            releases.append(prev_v1)
+    return releases
+
+
 def _prev_plugin_entry(prev_index: Mapping[str, object] | None, plugin_id: str) -> dict[str, object] | None:
     if prev_index is None:
         return None
@@ -279,6 +314,7 @@ def format_verify_summary(
     built_items: Sequence[BuiltChannel],
     notices: Mapping[str, PrChangeNotice],
     prev_index: Mapping[str, object] | None,
+    prev_index_v2: Mapping[str, object] | None = None,
 ) -> str:
     """生成用于 GitHub Step Summary 或 PR 评论的校验与包差异报告。"""
     lines: list[str] = ["## 插件构建与一致性检查报告", ""]
@@ -290,20 +326,22 @@ def format_verify_summary(
 
     lines.extend(
         [
-            "| 插件 | 渠道 | 发布版本 | 隔离状态 | 认领规则（`ask` / 测试数） | 包大小 | SHA-256 |",
-            "|---|---|---|---|---|---:|---|",
+            "| 插件 | 渠道 | 发布版本 | 最低 Solen 版本 | 隔离状态 | 认领规则（`ask` / 测试数） | 包大小 | SHA-256 |",
+            "|---|---|---|---|---|---|---:|---|",
         ]
     )
     for item in built_items:
         rules_desc = f"{item.total_rules}（`ask` {item.ask_rules} / 测试 {item.tested_urls}）"
+        compat_desc = f"`{item.min_solen_version}`" if item.min_solen_version else "0.6.x+"
         lines.append(
-            f"| `{item.plugin_id}` | `{item.channel}` | `{item.published_version}` | "
+            f"| `{item.plugin_id}` | `{item.channel}` | `{item.published_version}` | {compat_desc} | "
             f"{item.isolation} | {rules_desc} | {item.size:,} B | `{item.sha256[:16]}…` |"
         )
     lines.append("")
 
     for item in built_items:
-        prev_ch = _prev_channel_entry(prev_index, item.plugin_id, item.channel)
+        prev_releases = _all_prev_channel_releases(prev_index, prev_index_v2, item.plugin_id, item.channel)
+        prev_ch = prev_releases[0] if prev_releases else None
         prev_ver = str(prev_ch.get("version")) if prev_ch else None
         title_suffix = f"（对比上一版 `{prev_ver}`）" if prev_ver else "（首次上架）"
         lines.append(f"### `{item.plugin_id}` · `{item.channel}` → `{item.published_version}`{title_suffix}")
@@ -312,6 +350,23 @@ def format_verify_summary(
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _assert_not_mutating_published(
+    built: BuiltChannel,
+    prev_releases: Sequence[Mapping[str, object]],
+) -> None:
+    for prev_ch in prev_releases:
+        if (
+            str(prev_ch.get("version") or "") == built.published_version
+            and str(prev_ch.get("sha256") or "") != built.sha256
+        ):
+            msg = (
+                f"插件 {built.plugin_id} ({built.channel}) 的版本 {built.published_version} 已在索引中发布，"
+                f"但当前构建产物 SHA-256 ({built.sha256}) 与已发布包 ({prev_ch.get('sha256')}) 不同；"
+                "请递增版本号"
+            )
+            raise RegistryError(msg)
 
 
 def run_verify_command(opts: VerifyOptions) -> list[BuiltChannel]:
@@ -347,22 +402,13 @@ def run_verify_command(opts: VerifyOptions) -> list[BuiltChannel]:
                 runtime=opts.runtime,
                 out_dir=opts.out_dir,
             )
-            prev_ch = _prev_channel_entry(opts.prev_index, built.plugin_id, ch_name)
-            if (
-                prev_ch is not None
-                and str(prev_ch.get("version") or "") == built.published_version
-                and str(prev_ch.get("sha256") or "") != built.sha256
-            ):
-                msg = (
-                    f"插件 {built.plugin_id} ({ch_name}) 的版本 {built.published_version} 已在索引中发布，"
-                    f"但当前构建产物 SHA-256 ({built.sha256}) 与已发布包 ({prev_ch.get('sha256')}) 不同；请递增版本号"
-                )
-                raise RegistryError(msg)
+            prev_list = _all_prev_channel_releases(opts.prev_index, opts.prev_index_v2, built.plugin_id, ch_name)
+            _assert_not_mutating_published(built, prev_list)
             built_all.append(built)
 
     if opts.summary_out is not None:
         summary_md = (
-            format_verify_summary(built_all, notices, opts.prev_index)
+            format_verify_summary(built_all, notices, opts.prev_index, opts.prev_index_v2)
             if built_all
             else "## 插件构建与一致性检查报告\n\n本次变更未涉及 `plugins/` 目录，全部插件源码结构核对通过。\n"
         )
@@ -452,7 +498,8 @@ def _ensure_release_uploaded(repository: str, commit: str, built: BuiltChannel) 
     )
 
 
-def _upload_index_release(repository: str, commit: str, index_path: Path) -> None:
+def _upload_index_release(repository: str, commit: str, index_paths: Sequence[Path]) -> None:
+    paths = [str(p) for p in index_paths]
     view = subprocess.run(
         ["gh", "release", "view", "index", "-R", repository, "--json", "tagName"],
         capture_output=True,
@@ -460,14 +507,14 @@ def _upload_index_release(repository: str, commit: str, index_path: Path) -> Non
         check=False,
     )
     if view.returncode == 0:
-        _run_gh(["release", "upload", "index", str(index_path), "--clobber", "-R", repository])
+        _run_gh(["release", "upload", "index", *paths, "--clobber", "-R", repository])
         return
     _run_gh(
         [
             "release",
             "create",
             "index",
-            str(index_path),
+            *paths,
             "-R",
             repository,
             "--target",
@@ -475,7 +522,7 @@ def _upload_index_release(repository: str, commit: str, index_path: Path) -> Non
             "--title",
             "Plugin Registry Index",
             "--notes",
-            "Solen 插件仓库最新索引（`index.json`）。",
+            "Solen 插件仓库最新索引（`index.json` 与 `index-v2.json`）。",
         ]
     )
 
@@ -508,99 +555,407 @@ def load_built_channels(artifacts_dir: Path) -> dict[tuple[str, str], BuiltChann
     return found
 
 
-def build_and_publish_index(opts: PublishOptions) -> dict[str, object]:
-    """上传新增版本的渠道 `.zip` Release，并组装写出（及上传）最新 `index.json`。"""
-    built_map = load_built_channels(opts.artifacts_dir)
-    plugins_out: list[dict[str, object]] = []
+def _compat_key_of(release: Mapping[str, object]) -> tuple[int, str | None, int | None]:
+    raw_proto = release.get("protocol", 1)
+    proto = raw_proto if isinstance(raw_proto, int) and not isinstance(raw_proto, bool) else 1
+    raw_min = release.get("min_solen_version")
+    min_ver = raw_min if isinstance(raw_min, str) and raw_min else None
+    raw_ui = release.get("ui_version")
+    ui_ver = raw_ui if isinstance(raw_ui, int) and not isinstance(raw_ui, bool) else None
+    return (proto, min_ver, ui_ver)
 
-    for pdir in discover_plugin_dirs(opts.repo_dir):
-        manifest = validate_plugin_source_tree(pdir)
-        plugin_id = str(manifest["id"])
-        prev_plugin = _prev_plugin_entry(opts.prev_index, plugin_id)
-        prev_history = [h for h in (as_dict(x) for x in as_list((prev_plugin or {}).get("history"))) if h is not None]
 
-        channels_obj: dict[str, object] = {}
-        new_history: list[dict[str, object]] = []
-        default_ch = default_channel_of(manifest)
-        default_claims: list[dict[str, object]] = []
+def _prune_channel_releases(releases: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    """按发布先后从新到旧保留每组兼容要求 `(protocol, min_solen_version, ui_version)` 的最新可安装版本。"""
+    kept: list[dict[str, object]] = []
+    seen_compat: set[tuple[int, str | None, int | None]] = set()
+    seen_versions: set[str] = set()
+    for rel in releases:
+        ver = str(rel.get("version") or "")
+        key = _compat_key_of(rel)
+        if ver in seen_versions or key in seen_compat:
+            continue
+        seen_versions.add(ver)
+        seen_compat.add(key)
+        kept.append(rel)
+    return kept
 
-        for ch_name in channels_of(manifest):
-            built = built_map.get((plugin_id, ch_name))
-            if built is None:
-                msg = f"缺少插件 {plugin_id} 渠道 {ch_name} 的构建产物元数据"
-                raise RegistryError(msg)
-            if ch_name == default_ch:
-                default_claims = built.claims
 
-            prev_ch = _prev_channel_entry(opts.prev_index, plugin_id, ch_name)
-            if prev_ch is not None and str(prev_ch.get("version") or "") == built.published_version:
-                if str(prev_ch.get("sha256") or "") != built.sha256:
-                    msg = (
-                        f"插件 {plugin_id} ({ch_name}) 版本 {built.published_version} 已存在但 SHA-256 不一致，禁止覆盖"
-                    )
-                    raise RegistryError(msg)
-                channels_obj[ch_name] = prev_ch
-                continue
+def _bootstrap_v2_from_v1(
+    prev_plugin: Mapping[str, object] | None,
+    channel: str,
+) -> list[dict[str, object]]:
+    if prev_plugin is None:
+        return []
+    prev_channels = as_dict(prev_plugin.get("channels")) or {}
+    prev_ch = as_dict(prev_channels.get(channel))
+    if prev_ch is None:
+        return []
+    raw_runtimes = [str(r) for r in as_list(prev_plugin.get("runtimes")) if isinstance(r, str)]
+    return [
+        {
+            "version": prev_ch.get("version"),
+            "package_version": prev_ch.get("package_version"),
+            "prerelease": bool(prev_ch.get("prerelease", False)),
+            "commit": prev_ch.get("commit"),
+            "url": prev_ch.get("url"),
+            "size": prev_ch.get("size"),
+            "sha256": prev_ch.get("sha256"),
+            "wheels": prev_ch.get("wheels") or {},
+            "updated_at": prev_ch.get("updated_at") or 0,
+            "protocol": 1,
+            "min_solen_version": None,
+            "ui_version": None,
+            "ops": [str(op) for op in as_list(prev_plugin.get("ops")) if isinstance(op, str)],
+            "runtimes": raw_runtimes or ["python"],
+            "permissions": [str(p) for p in as_list(prev_plugin.get("permissions")) if isinstance(p, str)],
+            "follow": prev_plugin.get("follow"),
+            "has_settings": bool(prev_plugin.get("has_settings", False)),
+            "claims": [c for c in (as_dict(x) for x in as_list(prev_plugin.get("claims"))) if c is not None],
+            "readme_url": prev_plugin.get("readme_url"),
+            "name": prev_plugin.get("name"),
+            "description": prev_plugin.get("description"),
+            "author": prev_plugin.get("author"),
+        }
+    ]
 
-            if opts.upload:
-                _ensure_release_uploaded(opts.repository, opts.commit, built)
 
-            asset_url = f"https://github.com/{opts.repository}/releases/download/{built.tag}/{built.asset_name}"
-            channels_obj[ch_name] = {
-                "version": built.published_version,
-                "package_version": built.package_version,
-                "prerelease": built.prerelease,
-                "commit": opts.commit,
-                "url": asset_url,
-                "size": built.size,
-                "sha256": built.sha256,
-                "wheels": built.wheels,
-                "updated_at": opts.now_ts,
-            }
-            new_history.append(
-                {
-                    "version": built.published_version,
-                    "channel": ch_name,
-                    "published_at": opts.now_ts,
-                    "summary": _default_release_summary(pdir, manifest, built),
-                }
+def _build_v2_release_record(
+    opts: PublishOptions,
+    manifest: Mapping[str, object],
+    built: BuiltChannel,
+) -> dict[str, object]:
+    plugin_id = built.plugin_id
+    asset_url = f"https://github.com/{opts.repository}/releases/download/{built.tag}/{built.asset_name}"
+    readme_url = f"https://raw.githubusercontent.com/{opts.repository}/{opts.commit}/plugins/{plugin_id}/README.md"
+    raw_runtimes = built.runtimes or [str(r) for r in as_list(manifest.get("runtimes")) if isinstance(r, str)]
+    ops = built.ops or [str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)]
+    perms = built.permissions or [str(p) for p in as_list(manifest.get("permissions")) if isinstance(p, str)]
+    record: dict[str, object] = {
+        "version": built.published_version,
+        "package_version": built.package_version,
+        "prerelease": built.prerelease,
+        "commit": opts.commit,
+        "url": asset_url,
+        "size": built.size,
+        "sha256": built.sha256,
+        "wheels": built.wheels,
+        "updated_at": opts.now_ts,
+        "protocol": built.protocol,
+        "min_solen_version": built.min_solen_version,
+        "ui_version": built.ui_version,
+        "ops": ops,
+        "runtimes": raw_runtimes or ["python"],
+        "permissions": perms,
+        "follow": built.follow if built.follow is not None else manifest.get("follow"),
+        "has_settings": built.has_settings or bool(as_list(manifest.get("settings"))),
+        "claims": built.claims,
+        "readme_url": readme_url,
+        "name": built.name or str(manifest["name"]),
+        "author": built.author if built.author is not None else manifest.get("author"),
+        "description": built.description if built.description is not None else manifest.get("description"),
+    }
+    name_i18n = built.name_i18n or (as_dict(manifest.get("name_i18n")) or {})
+    if name_i18n:
+        record["name_i18n"] = name_i18n
+    desc_i18n = built.description_i18n or (as_dict(manifest.get("description_i18n")) or {})
+    if desc_i18n:
+        record["description_i18n"] = desc_i18n
+    return record
+
+
+def _to_v1_channel_record(entry: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "version": entry.get("version"),
+        "package_version": entry.get("package_version"),
+        "prerelease": bool(entry.get("prerelease", False)),
+        "commit": entry.get("commit"),
+        "url": entry.get("url"),
+        "size": entry.get("size"),
+        "sha256": entry.get("sha256"),
+        "wheels": entry.get("wheels") or {},
+        "updated_at": entry.get("updated_at") or 0,
+    }
+
+
+def _find_existing_release(
+    built: BuiltChannel,
+    prev_v2_list: Sequence[dict[str, object]],
+    prev_v1_ch: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    matched: dict[str, object] | None = None
+    for existing in prev_v2_list:
+        if str(existing.get("version") or "") != built.published_version:
+            continue
+        if str(existing.get("sha256") or "") != built.sha256:
+            msg = (
+                f"插件 {built.plugin_id} ({built.channel}) 版本 {built.published_version} "
+                "已存在但 SHA-256 不一致，禁止覆盖"
             )
+            raise RegistryError(msg)
+        matched = existing
+        break
+    if (
+        prev_v1_ch is not None
+        and str(prev_v1_ch.get("version") or "") == built.published_version
+        and str(prev_v1_ch.get("sha256") or "") != built.sha256
+    ):
+        msg = (
+            f"插件 {built.plugin_id} ({built.channel}) 版本 {built.published_version} 已存在但 SHA-256 不一致，禁止覆盖"
+        )
+        raise RegistryError(msg)
+    return matched
 
-        default_ch_entry = as_dict(channels_obj.get(default_ch)) or {}
-        readme_commit = str(default_ch_entry.get("commit") or opts.commit)
-        merged_history = [*new_history, *prev_history][:MAX_HISTORY_ITEMS]
-        raw_runtimes = [str(r) for r in as_list(manifest.get("runtimes")) if isinstance(r, str)]
 
-        plugins_out.append(
-            {
-                "id": plugin_id,
-                "name": str(manifest["name"]),
-                "author": manifest.get("author"),
-                "description": manifest.get("description"),
-                "ops": [str(op) for op in as_list(manifest.get("ops"))],
-                "runtimes": raw_runtimes or ["python"],
-                "permissions": [str(p) for p in as_list(manifest.get("permissions"))],
-                "follow": manifest.get("follow"),
-                "has_settings": bool(as_list(manifest.get("settings"))),
-                "default_channel": default_ch,
-                "claims": default_claims,
-                "readme_url": f"https://raw.githubusercontent.com/{opts.repository}/{readme_commit}/plugins/{plugin_id}/README.md",
-                "channels": channels_obj,
-                "history": merged_history,
-            }
+@dataclass(frozen=True)
+class _ChannelPublishResult:
+    v2_releases: list[dict[str, object]]
+    v1_entry: dict[str, object] | None
+    v1_from_new: bool
+    history_item: dict[str, object] | None
+
+
+def _refresh_bootstrapped_record(
+    opts: PublishOptions,
+    manifest: Mapping[str, object],
+    built: BuiltChannel,
+    existing: Mapping[str, object],
+) -> dict[str, object]:
+    """从 v1 引导出 v2 记录且 SHA-256 命中时，保留原发布坐标并用本次实测的渠道级元数据刷新。"""
+    refreshed = _build_v2_release_record(opts, manifest, built)
+    old_commit = existing.get("commit")
+    if isinstance(old_commit, str) and old_commit:
+        refreshed["commit"] = old_commit
+        refreshed["readme_url"] = (
+            f"https://raw.githubusercontent.com/{opts.repository}/{old_commit}/plugins/{built.plugin_id}/README.md"
+        )
+    for field in ("url", "size", "sha256", "wheels", "updated_at", "package_version"):
+        if field in existing and existing[field] is not None:
+            refreshed[field] = existing[field]
+    return refreshed
+
+
+def _publish_single_channel(
+    opts: PublishOptions,
+    pdir: Path,
+    manifest: Mapping[str, object],
+    built: BuiltChannel,
+    *,
+    is_legacy_pkg: bool,
+) -> _ChannelPublishResult:
+    plugin_id = built.plugin_id
+    ch_name = built.channel
+    prev_v1_plugin = _prev_plugin_entry(opts.prev_index, plugin_id)
+    prev_v1_ch = _prev_channel_entry(opts.prev_index, plugin_id, ch_name)
+    prev_v2_raw = _prev_v2_channel_releases(opts.prev_index_v2, plugin_id, ch_name)
+    bootstrapped = not prev_v2_raw
+    prev_v2_list = prev_v2_raw or _bootstrap_v2_from_v1(prev_v1_plugin, ch_name)
+
+    existing_match = _find_existing_release(built, prev_v2_list, prev_v1_ch)
+    if existing_match is not None:
+        v2_source = prev_v2_list
+        if bootstrapped:
+            refreshed = _refresh_bootstrapped_record(opts, manifest, built, existing_match)
+            v2_source = [refreshed if item is existing_match else item for item in prev_v2_list]
+        v1_entry: dict[str, object] | None = prev_v1_ch
+        if is_legacy_pkg:
+            same_v1 = prev_v1_ch is not None and str(prev_v1_ch.get("version") or "") == built.published_version
+            v1_entry = prev_v1_ch if same_v1 else _to_v1_channel_record(existing_match)
+        return _ChannelPublishResult(
+            v2_releases=_prune_channel_releases(v2_source),
+            v1_entry=v1_entry,
+            v1_from_new=is_legacy_pkg,
+            history_item=None,
         )
 
-    index_doc: dict[str, object] = {
+    if opts.upload:
+        _ensure_release_uploaded(opts.repository, opts.commit, built)
+
+    v2_record = _build_v2_release_record(opts, manifest, built)
+    v1_out = _to_v1_channel_record(v2_record) if is_legacy_pkg else prev_v1_ch
+    history_item: dict[str, object] = {
+        "version": built.published_version,
+        "channel": ch_name,
+        "published_at": opts.now_ts,
+        "summary": _default_release_summary(pdir, manifest, built),
+    }
+    return _ChannelPublishResult(
+        v2_releases=_prune_channel_releases([v2_record, *prev_v2_list]),
+        v1_entry=v1_out,
+        v1_from_new=is_legacy_pkg,
+        history_item=history_item,
+    )
+
+
+def _publish_single_plugin(
+    opts: PublishOptions,
+    pdir: Path,
+    built_map: Mapping[tuple[str, str], BuiltChannel],
+) -> tuple[dict[str, object] | None, dict[str, object]]:
+    manifest = validate_plugin_source_tree(pdir)
+    _, _, _, manifest_legacy = validate_manifest_compat(manifest)
+    plugin_id = str(manifest["id"])
+    prev_v1_plugin = _prev_plugin_entry(opts.prev_index, plugin_id)
+    prev_v2_plugin = _prev_plugin_entry(opts.prev_index_v2, plugin_id)
+    history_source = prev_v2_plugin if prev_v2_plugin is not None else prev_v1_plugin
+    prev_v2_history = [h for h in (as_dict(x) for x in as_list((history_source or {}).get("history"))) if h is not None]
+    prev_v1_history = [h for h in (as_dict(x) for x in as_list((prev_v1_plugin or {}).get("history"))) if h is not None]
+
+    channels_v1_obj: dict[str, object] = {}
+    channels_v1_updated: dict[str, object] = {}
+    channels_v2_obj: dict[str, list[dict[str, object]]] = {}
+    new_v2_history: list[dict[str, object]] = []
+    new_v1_history: list[dict[str, object]] = []
+    default_ch = default_channel_of(manifest)
+    default_v1_claims: list[dict[str, object]] = []
+    default_v1_from_new = False
+
+    for ch_name in channels_of(manifest):
+        built = built_map.get((plugin_id, ch_name))
+        if built is None:
+            msg = f"缺少插件 {plugin_id} 渠道 {ch_name} 的构建产物元数据"
+            raise RegistryError(msg)
+        is_legacy_pkg = built.legacy_compatible and manifest_legacy
+        res = _publish_single_channel(opts, pdir, manifest, built, is_legacy_pkg=is_legacy_pkg)
+        channels_v2_obj[ch_name] = res.v2_releases
+        if res.v1_entry is not None:
+            channels_v1_obj[ch_name] = res.v1_entry
+            if res.v1_from_new:
+                channels_v1_updated[ch_name] = res.v1_entry
+        if ch_name == default_ch and res.v1_from_new:
+            default_v1_claims = built.claims
+            default_v1_from_new = True
+        if res.history_item is not None:
+            new_v2_history.append(res.history_item)
+            if is_legacy_pkg:
+                new_v1_history.append(res.history_item)
+
+    merged_v2_history = [*new_v2_history, *prev_v2_history][:MAX_HISTORY_ITEMS]
+    merged_v1_history = [*new_v1_history, *prev_v1_history][:MAX_HISTORY_ITEMS]
+    v2_entry = _assemble_v2_plugin_entry(opts, manifest, default_ch, channels_v2_obj, merged_v2_history)
+    v1_entry = _assemble_v1_plugin_entry(
+        _V1AssembleInput(
+            opts=opts,
+            manifest=manifest,
+            prev_v1_plugin=prev_v1_plugin,
+            default_ch=default_ch,
+            channels_v1_obj=channels_v1_obj,
+            channels_v1_updated=channels_v1_updated,
+            merged_history=merged_v1_history,
+            default_v1_claims=default_v1_claims,
+            default_v1_from_new=default_v1_from_new,
+        )
+    )
+    return v1_entry, v2_entry
+
+
+@dataclass(frozen=True)
+class _V1AssembleInput:
+    opts: PublishOptions
+    manifest: Mapping[str, object]
+    prev_v1_plugin: Mapping[str, object] | None
+    default_ch: str
+    channels_v1_obj: Mapping[str, object]
+    channels_v1_updated: Mapping[str, object]
+    merged_history: list[dict[str, object]]
+    default_v1_claims: list[dict[str, object]]
+    default_v1_from_new: bool
+
+
+def _assemble_v2_plugin_entry(
+    opts: PublishOptions,
+    manifest: Mapping[str, object],
+    default_ch: str,
+    channels_v2_obj: Mapping[str, list[dict[str, object]]],
+    merged_history: list[dict[str, object]],
+) -> dict[str, object]:
+    plugin_id = str(manifest["id"])
+    default_v2_list = channels_v2_obj.get(default_ch) or []
+    v2_readme_commit = str((default_v2_list[0].get("commit") if default_v2_list else None) or opts.commit)
+    entry: dict[str, object] = {
+        "id": plugin_id,
+        "name": str(manifest["name"]),
+        "author": manifest.get("author"),
+        "description": manifest.get("description"),
+        "default_channel": default_ch,
+        "readme_url": f"https://raw.githubusercontent.com/{opts.repository}/{v2_readme_commit}/plugins/{plugin_id}/README.md",
+        "channels": channels_v2_obj,
+        "history": merged_history,
+    }
+    if isinstance(manifest.get("name_i18n"), dict) and manifest.get("name_i18n"):
+        entry["name_i18n"] = manifest["name_i18n"]
+    if isinstance(manifest.get("description_i18n"), dict) and manifest.get("description_i18n"):
+        entry["description_i18n"] = manifest["description_i18n"]
+    return entry
+
+
+def _assemble_v1_plugin_entry(inp: _V1AssembleInput) -> dict[str, object] | None:
+    if not inp.default_v1_from_new:
+        if inp.prev_v1_plugin is None:
+            return None
+        kept_v1 = dict(inp.prev_v1_plugin)
+        kept_channels = dict(as_dict(inp.prev_v1_plugin.get("channels")) or {})
+        kept_channels.update(inp.channels_v1_updated)
+        kept_v1["channels"] = kept_channels
+        kept_v1["history"] = inp.merged_history
+        return kept_v1
+    if inp.default_ch not in inp.channels_v1_obj:
+        return None
+    manifest = inp.manifest
+    plugin_id = str(manifest["id"])
+    raw_runtimes = [str(r) for r in as_list(manifest.get("runtimes")) if isinstance(r, str)]
+    default_v1_entry = as_dict(inp.channels_v1_obj.get(inp.default_ch)) or {}
+    v1_readme_commit = str(default_v1_entry.get("commit") or inp.opts.commit)
+    return {
+        "id": plugin_id,
+        "name": str(manifest["name"]),
+        "author": manifest.get("author"),
+        "description": manifest.get("description"),
+        "ops": [str(op) for op in as_list(manifest.get("ops"))],
+        "runtimes": raw_runtimes or ["python"],
+        "permissions": [str(p) for p in as_list(manifest.get("permissions"))],
+        "follow": manifest.get("follow"),
+        "has_settings": bool(as_list(manifest.get("settings"))),
+        "default_channel": inp.default_ch,
+        "claims": inp.default_v1_claims,
+        "readme_url": f"https://raw.githubusercontent.com/{inp.opts.repository}/{v1_readme_commit}/plugins/{plugin_id}/README.md",
+        "channels": inp.channels_v1_obj,
+        "history": inp.merged_history,
+    }
+
+
+def build_and_publish_index(opts: PublishOptions) -> dict[str, object]:
+    """上传新增版本的渠道 `.zip` Release，并同步组装写出（及上传）旧版 `index.json` 与新版 `index-v2.json`。"""
+    built_map = load_built_channels(opts.artifacts_dir)
+    plugins_v1_out: list[dict[str, object]] = []
+    plugins_v2_out: list[dict[str, object]] = []
+
+    for pdir in discover_plugin_dirs(opts.repo_dir):
+        v1_entry, v2_entry = _publish_single_plugin(opts, pdir, built_map)
+        plugins_v2_out.append(v2_entry)
+        if v1_entry is not None:
+            plugins_v1_out.append(v1_entry)
+
+    index_v1_doc: dict[str, object] = {
         "version": 1,
         "repository": opts.repository,
         "generated_at": opts.now_ts,
-        "plugins": plugins_out,
+        "plugins": plugins_v1_out,
     }
+    index_v2_doc: dict[str, object] = {
+        "version": 2,
+        "repository": opts.repository,
+        "generated_at": opts.now_ts,
+        "plugins": plugins_v2_out,
+    }
+    out_index_v2 = opts.out_index_v2 or opts.out_index.with_name("index-v2.json")
     opts.out_index.parent.mkdir(parents=True, exist_ok=True)
-    opts.out_index.write_text(json.dumps(index_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    opts.out_index.write_text(json.dumps(index_v1_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    out_index_v2.parent.mkdir(parents=True, exist_ok=True)
+    out_index_v2.write_text(json.dumps(index_v2_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if opts.upload:
-        _upload_index_release(opts.repository, opts.commit, opts.out_index)
-    return index_doc
+        _upload_index_release(opts.repository, opts.commit, [opts.out_index, out_index_v2])
+    return index_v1_doc
 
 
 def resolve_follow_updates(
@@ -783,6 +1138,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         prev_index_file=Path(args.prev_index_file) if args.prev_index_file else None,
         prev_index_url=args.prev_index_url,
     )
+    prev_index_v2 = load_previous_index(
+        prev_index_file=Path(args.prev_index_v2_file) if args.prev_index_v2_file else None,
+        prev_index_url=args.prev_index_v2_url,
+    )
     built = run_verify_command(
         VerifyOptions(
             repo_dir=repo_dir,
@@ -792,6 +1151,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             only_changed=bool(args.only_changed),
             plugin_filter=args.plugin,
             prev_index=prev_index,
+            prev_index_v2=prev_index_v2,
             summary_out=Path(args.summary_out).resolve() if args.summary_out else None,
         )
     )
@@ -807,24 +1167,37 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo_dir).resolve()
     commit = args.commit or _git_output(repo_dir, ["rev-parse", "HEAD"]).strip()
     default_url = f"https://github.com/{args.repository}/releases/download/index/index.json" if args.upload else None
+    default_v2_url = (
+        f"https://github.com/{args.repository}/releases/download/index/index-v2.json" if args.upload else None
+    )
     prev_index = load_previous_index(
         prev_index_file=Path(args.prev_index_file) if args.prev_index_file else None,
         prev_index_url=args.prev_index_url or default_url,
     )
+    prev_index_v2 = load_previous_index(
+        prev_index_file=Path(args.prev_index_v2_file) if args.prev_index_v2_file else None,
+        prev_index_url=args.prev_index_v2_url or default_v2_url,
+    )
+    out_index = Path(args.out_index).resolve()
+    out_index_v2 = Path(args.out_index_v2).resolve() if args.out_index_v2 else out_index.with_name("index-v2.json")
     index_doc = build_and_publish_index(
         PublishOptions(
             repo_dir=repo_dir,
             repository=args.repository,
             commit=commit,
             artifacts_dir=Path(args.artifacts_dir).resolve(),
-            out_index=Path(args.out_index).resolve(),
+            out_index=out_index,
+            out_index_v2=out_index_v2,
             prev_index=prev_index,
+            prev_index_v2=prev_index_v2,
             upload=bool(args.upload),
             now_ts=int(time.time()),
         )
     )
     plugins_count = len(as_list(index_doc.get("plugins")))
-    sys.stdout.write(f"已生成 index.json（共 {plugins_count} 个插件）：{args.out_index}\n")
+    sys.stdout.write(
+        f"已生成 index.json（{plugins_count} 个旧版兼容插件）与 index-v2.json：{out_index} / {out_index_v2}\n"
+    )
     return 0
 
 
@@ -893,16 +1266,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_verify.add_argument("--plugin", action="append", default=None, help="只构建指定插件编号（可多次指定）")
     p_verify.add_argument("--prev-index-file", default=None, help="本地上一版 index.json 路径")
     p_verify.add_argument("--prev-index-url", default=None, help="远程上一版 index.json 地址")
+    p_verify.add_argument("--prev-index-v2-file", default=None, help="本地上一版 index-v2.json 路径")
+    p_verify.add_argument("--prev-index-v2-url", default=None, help="远程上一版 index-v2.json 地址")
     p_verify.add_argument("--summary-out", default=None, help="输出 Markdown 检查与差异摘要文件路径")
 
-    p_pub = sub.add_parser("publish", help="上传新增版本 Release 并更新固定 index Release 的 index.json")
+    p_pub = sub.add_parser(
+        "publish", help="上传新增版本 Release 并更新固定 index Release 的 index.json 与 index-v2.json"
+    )
     p_pub.add_argument("--repo-dir", default=".", help="插件仓库根目录")
     p_pub.add_argument("--repository", required=True, help="GitHub 仓库标识（<owner>/<repo>）")
     p_pub.add_argument("--commit", default=None, help="发布对应的 40 位提交哈希（默认取 HEAD）")
     p_pub.add_argument("--artifacts-dir", default="dist/packages", help="verify 产出的 .zip 与 .meta.json 目录")
     p_pub.add_argument("--out-index", default="dist/index.json", help="生成的 index.json 路径")
+    p_pub.add_argument("--out-index-v2", default=None, help="生成的 index-v2.json 路径（默认同目录 index-v2.json）")
     p_pub.add_argument("--prev-index-file", default=None, help="本地上一版 index.json 路径")
     p_pub.add_argument("--prev-index-url", default=None, help="远程上一版 index.json 地址")
+    p_pub.add_argument("--prev-index-v2-file", default=None, help="本地上一版 index-v2.json 路径")
+    p_pub.add_argument("--prev-index-v2-url", default=None, help="远程上一版 index-v2.json 地址")
     p_pub.add_argument("--upload", action="store_true", help="调用 gh 上传版本 Release 与 index Release")
 
     p_follow = sub.add_parser("follow", help="定时跟进声明了 follow 的插件上游 PyPI 版本")

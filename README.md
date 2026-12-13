@@ -32,8 +32,9 @@ plugins/
    - 对照 PyPI 官方索引校验 `locks/<channel>.json` 的下载地址、字节大小、SHA-256 与三平台依赖闭合性，并执行离线 `pip install --no-index --no-deps`；
    - 在隔离暂存目录执行 `build` 脚本（若声明），随后在 macOS（`disclaim` + Seatbelt）与 Linux（Landlock）真实沙盒下使用与桌面端一致的随带 CPython 与 QuickJS-NG 运行 `plugin-check`；
    - 连续两次构建确定性 `.zip` 包核对字节一致，并在 PR 摘要中输出相对上一发布版的文件变更。
-4. 合并入 `main` 后，`publish.yml` 将新增版本的 `.zip` 上传至 GitHub Releases，并原子更新固定 `index` Release 下的索引直链：
-   `https://github.com/solen-app/plugins/releases/download/index/index.json`
+4. 合并入 `main` 后，`publish.yml` 将新增版本的 `.zip` 上传至 GitHub Releases，并原子更新固定 `index` Release 下的双索引直链：
+   - 旧版索引（供 0.6.x 使用，仅包含旧客户端可解析安装的包）：`https://github.com/solen-app/plugins/releases/download/index/index.json`
+   - 新版索引（供 0.7.0+ 使用，按渠道保留多版本兼容记录）：`https://github.com/solen-app/plugins/releases/download/index/index-v2.json`
 5. 声明了 `"follow": "<包名>"` 的插件由定时工作流 `follow.yml` 自动检测上游 PyPI 新版本；依赖版本变化且全套构建与沙盒一致性检查通过后，自动提交更新后的 `locks/<channel>.json` 并以 `<清单版本>+<上游包版本>` 上架，检查失败时自动创建告警 Issue 并保留上一版。
 
 ## 自建插件仓库复用本仓 CI

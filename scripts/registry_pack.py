@@ -36,6 +36,9 @@ ZIP_UNIX_SYSTEM = 3
 SHA256_HEX_LEN = 64
 HTTP_NOT_FOUND = 404
 DEFAULT_MAX_ASK = 30
+MIN_CAPABILITY_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 0)
+SOLEN_VERSION_PARTS = 3
+PROTOCOL_V2 = 2
 BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".so", ".dylib", ".pyd", ".bin"})
 BINARY_MAGICS: tuple[bytes, ...] = (
     b"\x7fELF",
@@ -91,6 +94,90 @@ def safe_tag_version(version: str) -> str:
     return version.replace("+", "--")
 
 
+def parse_solen_version(raw: str) -> tuple[int, int, int]:
+    """严格解析 `主.次.修订` 三段非负十进制整数（不允许空白、前导零或后缀）。"""
+    parts = raw.split(".")
+    if len(parts) != SOLEN_VERSION_PARTS:
+        msg = f"min_solen_version {raw!r} 须为 主.次.修订 三段非负整数"
+        raise RegistryError(msg)
+    nums: list[int] = []
+    for part in parts:
+        if not part or not part.isascii() or not part.isdigit() or (len(part) > 1 and part.startswith("0")):
+            msg = f"min_solen_version {raw!r} 须为 主.次.修订 三段非负整数"
+            raise RegistryError(msg)
+        nums.append(int(part))
+    return (nums[0], nums[1], nums[2])
+
+
+def manifest_uses_i18n(manifest: Mapping[str, object]) -> bool:
+    """判断清单是否包含 0.7.0 引入的任何 `_i18n` 字段键（即使为空对象也算，因 0.6.x 拒收未知字段）。"""
+    if "name_i18n" in manifest or "description_i18n" in manifest:
+        return True
+    for raw_setting in as_list(manifest.get("settings")):
+        setting = as_dict(raw_setting)
+        if setting is None:
+            continue
+        if "title_i18n" in setting:
+            return True
+        for raw_opt in as_list(setting.get("options")):
+            opt = as_dict(raw_opt)
+            if opt is not None and "label_i18n" in opt:
+                return True
+    return False
+
+
+def _parse_manifest_min_version(manifest: Mapping[str, object]) -> str | None:
+    if "min_solen_version" not in manifest:
+        return None
+    raw_min = manifest.get("min_solen_version")
+    if not isinstance(raw_min, str):
+        msg = "min_solen_version 须为 主.次.修订 格式的字符串"
+        raise RegistryError(msg)
+    if parse_solen_version(raw_min) < MIN_CAPABILITY_SOLEN_VERSION:
+        min_label = ".".join(str(x) for x in MIN_CAPABILITY_SOLEN_VERSION)
+        msg = f"min_solen_version 不能低于 {min_label}（0.6.x 无法解析该字段，兼容旧版请省略）"
+        raise RegistryError(msg)
+    return raw_min
+
+
+def _parse_manifest_ui_version(manifest: Mapping[str, object]) -> int | None:
+    if "ui" not in manifest:
+        return None
+    ui_obj = as_dict(manifest.get("ui"))
+    if ui_obj is None:
+        msg = "plugin.json 的 ui 须为 JSON 对象"
+        raise RegistryError(msg)
+    raw_ui_ver = ui_obj.get("version")
+    if isinstance(raw_ui_ver, bool) or not isinstance(raw_ui_ver, int) or raw_ui_ver < 1:
+        msg = f"plugin.json 的 ui.version 须为正整数，收到 {raw_ui_ver!r}"
+        raise RegistryError(msg)
+    return raw_ui_ver
+
+
+def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str | None, int | None, bool]:
+    """校验清单协议、最低版本与界面协议自洽性，返回 `(protocol, min_solen_version, ui_version, legacy_compatible)`。"""
+    raw_proto = manifest.get("protocol")
+    if isinstance(raw_proto, bool) or not isinstance(raw_proto, int) or raw_proto < 1:
+        msg = f"plugin.json 的 protocol 须为正整数，收到 {raw_proto!r}"
+        raise RegistryError(msg)
+    protocol = raw_proto
+    min_ver_str = _parse_manifest_min_version(manifest)
+    ui_version = _parse_manifest_ui_version(manifest)
+    uses_i18n = manifest_uses_i18n(manifest)
+    min_label = ".".join(str(x) for x in MIN_CAPABILITY_SOLEN_VERSION)
+    if min_ver_str is None and (protocol >= PROTOCOL_V2 or ui_version is not None or uses_i18n):
+        reason = (
+            f"插件协议第 {protocol} 版"
+            if protocol >= PROTOCOL_V2
+            else ("清单声明了 ui.version" if ui_version is not None else "清单使用了多语言译文字段")
+        )
+        msg = f"{reason}，必须声明 min_solen_version（不低于 {min_label}）"
+        raise RegistryError(msg)
+
+    legacy_compatible = protocol == 1 and "min_solen_version" not in manifest and "ui" not in manifest and not uses_i18n
+    return protocol, min_ver_str, ui_version, legacy_compatible
+
+
 @dataclass(frozen=True)
 class RuntimeEnv:
     """构建与运行 `plugin-check` 所需的运行时与工具路径。"""
@@ -125,6 +212,20 @@ class BuiltChannel:
     total_rules: int
     ask_rules: int
     tested_urls: int
+    protocol: int = 1
+    min_solen_version: str | None = None
+    ui_version: int | None = None
+    legacy_compatible: bool = True
+    ops: list[str] = dataclasses.field(default_factory=list)
+    runtimes: list[str] = dataclasses.field(default_factory=lambda: ["python"])
+    permissions: list[str] = dataclasses.field(default_factory=list)
+    follow: str | None = None
+    has_settings: bool = False
+    name: str = ""
+    name_i18n: dict[str, str] = dataclasses.field(default_factory=dict)
+    description: str | None = None
+    description_i18n: dict[str, str] = dataclasses.field(default_factory=dict)
+    author: str | None = None
 
     def to_json_dict(self) -> dict[str, object]:
         """序列化为跨作业传递的 JSON 字典。"""
@@ -148,6 +249,15 @@ class BuiltChannel:
             }
         claims = [item for item in (as_dict(c) for c in as_list(raw.get("claims"))) if item is not None]
         pkg_ver = raw.get("package_version")
+        raw_min = raw.get("min_solen_version")
+        raw_ui = raw.get("ui_version")
+        ui_ver = raw_ui if isinstance(raw_ui, int) and not isinstance(raw_ui, bool) else None
+        raw_proto = raw.get("protocol", 1)
+        proto = raw_proto if isinstance(raw_proto, int) and not isinstance(raw_proto, bool) else 1
+        raw_follow = raw.get("follow")
+        raw_desc = raw.get("description")
+        raw_author = raw.get("author")
+        raw_runtimes = [str(r) for r in as_list(raw.get("runtimes")) if isinstance(r, str)]
         return cls(
             plugin_id=str(raw["plugin_id"]),
             channel=str(raw["channel"]),
@@ -167,7 +277,28 @@ class BuiltChannel:
             total_rules=_to_int(raw.get("total_rules")),
             ask_rules=_to_int(raw.get("ask_rules")),
             tested_urls=_to_int(raw.get("tested_urls")),
+            protocol=proto,
+            min_solen_version=str(raw_min) if isinstance(raw_min, str) and raw_min else None,
+            ui_version=ui_ver,
+            legacy_compatible=bool(raw.get("legacy_compatible", True)),
+            ops=[str(op) for op in as_list(raw.get("ops")) if isinstance(op, str)],
+            runtimes=raw_runtimes or ["python"],
+            permissions=[str(p) for p in as_list(raw.get("permissions")) if isinstance(p, str)],
+            follow=str(raw_follow) if isinstance(raw_follow, str) and raw_follow else None,
+            has_settings=bool(raw.get("has_settings", False)),
+            name=str(raw.get("name") or ""),
+            name_i18n=_as_str_map(raw.get("name_i18n")),
+            description=str(raw_desc) if isinstance(raw_desc, str) else None,
+            description_i18n=_as_str_map(raw.get("description_i18n")),
+            author=str(raw_author) if isinstance(raw_author, str) else None,
         )
+
+
+def _as_str_map(value: object) -> dict[str, str]:
+    raw = as_dict(value)
+    if raw is None:
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
 
 
 def _to_int(value: object) -> int:
@@ -295,8 +426,9 @@ def default_channel_of(manifest: Mapping[str, object]) -> str:
 
 
 def validate_plugin_source_tree(plugin_dir: Path) -> dict[str, object]:
-    """核对源码树目录名、README、禁止提交的构建生成物以及禁止夹带可执行二进制文件。"""
+    """核对源码树目录名、README、兼容声明、禁止提交的构建生成物以及禁止夹带可执行二进制文件。"""
     manifest = load_manifest(plugin_dir)
+    validate_manifest_compat(manifest)
     plugin_id = str(manifest.get("id") or "")
     if plugin_id != plugin_dir.name:
         msg = f"{plugin_dir}/plugin.json 的 id ({plugin_id!r}) 与目录名 ({plugin_dir.name!r}) 不一致"
@@ -391,6 +523,29 @@ def compute_wheels_summary(lock_doc: Mapping[str, object] | None) -> dict[str, d
     return summary
 
 
+def _load_channel_lock_doc(
+    plugin_dir: Path,
+    manifest: Mapping[str, object],
+    channel: str,
+) -> dict[str, object] | None:
+    plugin_id = str(manifest["id"])
+    requires = [str(r) for r in as_list(manifest.get("requires")) if isinstance(r, str) and r.strip()]
+    lock_src = plugin_dir / "locks" / f"{channel}.json"
+    if requires:
+        if not lock_src.is_file():
+            msg = f"插件 {plugin_id} 声明了 requires，但缺少渠道锁定文件：{lock_src}"
+            raise RegistryError(msg)
+        lock_doc = as_dict(json.loads(lock_src.read_text(encoding="utf-8")))
+        if lock_doc is None:
+            msg = f"{lock_src} 顶层须为 JSON 对象"
+            raise RegistryError(msg)
+        return lock_doc
+    if lock_src.exists():
+        msg = f"插件 {plugin_id} 未声明 requires，不应存在锁定文件：{lock_src}"
+        raise RegistryError(msg)
+    return None
+
+
 def verify_and_pack_channel(
     plugin_dir: Path,
     channel: str,
@@ -403,21 +558,7 @@ def verify_and_pack_channel(
     manifest = validate_plugin_source_tree(plugin_dir)
     plugin_id = str(manifest["id"])
     base_version = str(manifest["version"])
-    requires = [str(r) for r in as_list(manifest.get("requires")) if isinstance(r, str) and r.strip()]
-    lock_src = plugin_dir / "locks" / f"{channel}.json"
-
-    lock_doc: dict[str, object] | None = None
-    if requires:
-        if not lock_src.is_file():
-            msg = f"插件 {plugin_id} 声明了 requires，但缺少渠道锁定文件：{lock_src}"
-            raise RegistryError(msg)
-        lock_doc = as_dict(json.loads(lock_src.read_text(encoding="utf-8")))
-        if lock_doc is None:
-            msg = f"{lock_src} 顶层须为 JSON 对象"
-            raise RegistryError(msg)
-    elif lock_src.exists():
-        msg = f"插件 {plugin_id} 未声明 requires，不应存在锁定文件：{lock_src}"
-        raise RegistryError(msg)
+    lock_doc = _load_channel_lock_doc(plugin_dir, manifest, channel)
 
     raw_follow = manifest.get("follow")
     follow_pkg = str(raw_follow).strip() if isinstance(raw_follow, str) and raw_follow.strip() else None
@@ -435,8 +576,15 @@ def verify_and_pack_channel(
         _rewrite_manifest_version(staged_dir, published_version)
         assert_no_binaries_or_symlinks(staged_dir)
         staged_manifest = load_manifest(staged_dir)
+        protocol, min_solen_version, ui_version, legacy_compatible = validate_manifest_compat(staged_manifest)
 
         report = _run_plugin_check(staged_dir, site_dir, runtime, staged_manifest)
+        if "legacy_compatible" in report and bool(report["legacy_compatible"]) != legacy_compatible:
+            msg = (
+                f"插件 {plugin_id} ({channel}) 的旧版兼容判定不一致："
+                f"plugin-check={report['legacy_compatible']!r}，仓库脚本={legacy_compatible!r}"
+            )
+            raise RegistryError(msg)
         claims = _read_resolved_claims(staged_dir)
 
         zip_first = build_deterministic_zip_bytes(staged_dir, channel)
@@ -453,31 +601,89 @@ def verify_and_pack_channel(
         out_dir.mkdir(parents=True, exist_ok=True)
         zip_path = out_dir / asset_name
         zip_path.write_bytes(zip_first)
-        digest = hashlib.sha256(zip_first).hexdigest()
-
-        built = BuiltChannel(
-            plugin_id=plugin_id,
-            channel=channel,
-            prerelease=prerelease,
-            manifest_version=base_version,
-            published_version=published_version,
-            package_version=pkg_version,
-            tag=tag,
-            asset_name=asset_name,
-            zip_path=zip_path,
-            size=len(zip_first),
-            sha256=digest,
-            wheels=compute_wheels_summary(lock_doc),
-            claims=claims,
-            isolated=bool(report.get("isolated", False)),
-            isolation=str(report.get("isolation") or ""),
-            total_rules=_to_int(report.get("total_rules")),
-            ask_rules=_to_int(report.get("ask_rules")),
-            tested_urls=_to_int(report.get("tested_urls")),
+        built = _make_built_channel(
+            _PackBuildInput(
+                staged_manifest=staged_manifest,
+                report=report,
+                claims=claims,
+                lock_doc=lock_doc,
+                zip_bytes=zip_first,
+                zip_path=zip_path,
+                channel=channel,
+                prerelease=prerelease,
+                base_version=base_version,
+                published_version=published_version,
+                pkg_version=pkg_version,
+                tag=tag,
+                asset_name=asset_name,
+                compat=(protocol, min_solen_version, ui_version, legacy_compatible),
+                follow_pkg=follow_pkg,
+            )
         )
         meta_path = out_dir / f"{plugin_id}-{channel}.meta.json"
         meta_path.write_text(json.dumps(built.to_json_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return built
+
+
+@dataclass(frozen=True)
+class _PackBuildInput:
+    staged_manifest: Mapping[str, object]
+    report: Mapping[str, object]
+    claims: list[dict[str, object]]
+    lock_doc: Mapping[str, object] | None
+    zip_bytes: bytes
+    zip_path: Path
+    channel: str
+    prerelease: bool
+    base_version: str
+    published_version: str
+    pkg_version: str | None
+    tag: str
+    asset_name: str
+    compat: tuple[int, str | None, int | None, bool]
+    follow_pkg: str | None
+
+
+def _make_built_channel(inp: _PackBuildInput) -> BuiltChannel:
+    protocol, min_solen_version, ui_version, legacy_compatible = inp.compat
+    manifest = inp.staged_manifest
+    raw_runtimes = [str(r) for r in as_list(manifest.get("runtimes")) if isinstance(r, str)]
+    raw_desc = manifest.get("description")
+    raw_author = manifest.get("author")
+    return BuiltChannel(
+        plugin_id=str(manifest["id"]),
+        channel=inp.channel,
+        prerelease=inp.prerelease,
+        manifest_version=inp.base_version,
+        published_version=inp.published_version,
+        package_version=inp.pkg_version,
+        tag=inp.tag,
+        asset_name=inp.asset_name,
+        zip_path=inp.zip_path,
+        size=len(inp.zip_bytes),
+        sha256=hashlib.sha256(inp.zip_bytes).hexdigest(),
+        wheels=compute_wheels_summary(inp.lock_doc),
+        claims=inp.claims,
+        isolated=bool(inp.report.get("isolated", False)),
+        isolation=str(inp.report.get("isolation") or ""),
+        total_rules=_to_int(inp.report.get("total_rules")),
+        ask_rules=_to_int(inp.report.get("ask_rules")),
+        tested_urls=_to_int(inp.report.get("tested_urls")),
+        protocol=protocol,
+        min_solen_version=min_solen_version,
+        ui_version=ui_version,
+        legacy_compatible=legacy_compatible,
+        ops=[str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)],
+        runtimes=raw_runtimes or ["python"],
+        permissions=[str(p) for p in as_list(manifest.get("permissions")) if isinstance(p, str)],
+        follow=inp.follow_pkg,
+        has_settings=bool(as_list(manifest.get("settings"))),
+        name=str(manifest.get("name") or ""),
+        name_i18n=_as_str_map(manifest.get("name_i18n")),
+        description=str(raw_desc) if isinstance(raw_desc, str) else None,
+        description_i18n=_as_str_map(manifest.get("description_i18n")),
+        author=str(raw_author) if isinstance(raw_author, str) else None,
+    )
 
 
 def _run_verify_lock(staged_dir: Path, channel: str, site_dir: Path, runtime: RuntimeEnv) -> None:
