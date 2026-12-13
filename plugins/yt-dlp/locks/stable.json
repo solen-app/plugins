@@ -10,11 +10,11 @@
     },
     {
       "name": "idna",
-      "version": "3.21",
-      "filename": "idna-3.21-py3-none-any.whl",
-      "url": "https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl",
-      "size": 69750,
-      "sha256": "387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7"
+      "version": "3.22",
+      "filename": "idna-3.22-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+      "size": 70668,
+      "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
     },
     {
       "name": "mutagen",
@@ -50,11 +50,11 @@
     },
     {
       "name": "yt-dlp",
-      "version": "2026.12.6",
-      "filename": "yt_dlp-2026.12.6-py3-none-any.whl",
-      "url": "https://files.pythonhosted.org/packages/0c/76/fe095c284a3f5e2e58d13e3df86a9b0469685e1807472d23a3e8891b7ded/yt_dlp-2026.12.6-py3-none-any.whl",
-      "size": 3194206,
-      "sha256": "68889fa4cd4a5fc89487cd0c53bb7e33ec1ec8213df249604a6a6bb7adde1992"
+      "version": "2026.12.12",
+      "filename": "yt_dlp-2026.12.12-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/c8/b0/648ddb4e9c0a03af66f85e363f8034def1ca281c48e73118238e00676299/yt_dlp-2026.12.12-py3-none-any.whl",
+      "size": 3201786,
+      "sha256": "76b13e5485f34841bf10807be1103bb9d8e0551c0aef9aedbfd0e8eb69d9d974"
     },
     {
       "name": "yt-dlp-ejs",
@@ -92,11 +92,11 @@
     },
     {
       "name": "curl-cffi",
-      "version": "0.17.0",
-      "filename": "curl_cffi-0.17.0-cp310-abi3-macosx_11_0_arm64.whl",
-      "url": "https://files.pythonhosted.org/packages/dc/ab/cd7e71bc96c36521193d3dcd38e1a08a9939538fc34b50ba81f30201f9b3/curl_cffi-0.17.0-cp310-abi3-macosx_11_0_arm64.whl",
-      "size": 2921615,
-      "sha256": "88cb5e34eb23eb2106711b06df68027209c72be709df239c6029345551e0acfd"
+      "version": "0.17.1",
+      "filename": "curl_cffi-0.17.1-cp310-abi3-macosx_11_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/b7/09/f1ca35bf6b023a07c87392c766dbb031b0f97634574cac14048f407dfec8/curl_cffi-0.17.1-cp310-abi3-macosx_11_0_arm64.whl",
+      "size": 2906433,
+      "sha256": "0750e2108a9feb614ebeaadba304b864b7cc89a24dcccd1bafd61e6205c02805"
     },
     {
       "name": "pycryptodomex",
@@ -150,11 +150,11 @@
     },
     {
       "name": "curl-cffi",
-      "version": "0.17.0",
-      "filename": "curl_cffi-0.17.0-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-      "url": "https://files.pythonhosted.org/packages/e5/ef/7bb612007cf254ad6406e9563201baf87f57686308353b0fefde4b356212/curl_cffi-0.17.0-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-      "size": 14053278,
-      "sha256": "af0782d5e340b65fd76701630f0284a8f8243d77df5f2637efd09a4b009f4e24"
+      "version": "0.17.1",
+      "filename": "curl_cffi-0.17.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/cc/08/e381c2b9883fa1416ef440a44b39f38363b7d2888311f95591394b2c61b5/curl_cffi-0.17.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "size": 13745281,
+      "sha256": "1772943383feef3e9d3234c0f7955a7a03de8ccf4b9d765a61d03fa3918bd232"
     },
     {
       "name": "jeepney",
@@ -216,11 +216,11 @@
     },
     {
       "name": "curl-cffi",
-      "version": "0.17.0",
-      "filename": "curl_cffi-0.17.0-cp310-abi3-win_amd64.whl",
-      "url": "https://files.pythonhosted.org/packages/a1/9f/e860ed1a3fc55c06ea2a148613d07342dc6c6ec2844a2f0ee864eb1b19ce/curl_cffi-0.17.0-cp310-abi3-win_amd64.whl",
-      "size": 2108164,
-      "sha256": "4c3993c7df155d622869b82a56adb018440587fd3faffeaf8d01cc016d2e1357"
+      "version": "0.17.1",
+      "filename": "curl_cffi-0.17.1-cp310-abi3-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/8f/b0/ace1d6fc05e822b854f9fb0a4a1ce5105f0bad1c19e34653f79bec096ea7/curl_cffi-0.17.1-cp310-abi3-win_amd64.whl",
+      "size": 2083251,
+      "sha256": "ee47c4c8ae6a5e5893f99008648a6f1cc744ba5d8a42526395597775de589dd6"
     },
     {
       "name": "pycryptodomex",
