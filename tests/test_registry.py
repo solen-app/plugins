@@ -323,6 +323,56 @@ def test_manifest_compat_validation_rejects_missing_or_too_low_min_solen_version
     with pytest.raises(RegistryError, match="协议第 2 版"):
         validate_manifest_compat(proto2)
 
+    # protocol < 2 禁止携带 ui 或 session
+    with pytest.raises(RegistryError, match=r"protocol < 2.*ui 或 session"):
+        validate_manifest_compat({**manifest, "ui": {"version": 1, "entries": []}})
+    with pytest.raises(RegistryError, match=r"protocol < 2.*ui 或 session"):
+        validate_manifest_compat({**manifest, "session": {"mode": "stateless"}})
+
+    # 声明 login 但非 session.scope == "account" 时必须同时声明 logout
+    login_stateless: dict[str, object] = {
+        "protocol": 2,
+        "id": "v2demo",
+        "min_solen_version": "0.7.0",
+        "name": "V2",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "login"],
+        "ui": {"version": 1, "entries": []},
+    }
+    with pytest.raises(RegistryError, match="logout"):
+        validate_manifest_compat(login_stateless)
+
+    login_plugin_scope = {
+        **login_stateless,
+        "session": {"mode": "multiplex", "scope": "plugin"},
+    }
+    with pytest.raises(RegistryError, match="logout"):
+        validate_manifest_compat(login_plugin_scope)
+
+    # 补齐 logout 后通过，且 legacy_compatible 为 False
+    assert validate_manifest_compat({**login_plugin_scope, "ops": ["resolve", "login", "logout"]}) == (
+        2,
+        "0.7.0",
+        1,
+        False,
+    )
+
+    # scope == "account" 允许省略 logout（也可同时声明 logout）
+    login_account_scope = {
+        **login_stateless,
+        "session": {"mode": "multiplex", "scope": "account"},
+    }
+    assert validate_manifest_compat(login_account_scope) == (2, "0.7.0", 1, False)
+
+    # browse 与 ui.entries 双向一致性、cleanup 与 download 一致性、传输原语禁止入 ops
+    with pytest.raises(RegistryError, match=r"ui\.entries"):
+        validate_manifest_compat({**login_account_scope, "ops": ["resolve", "login", "browse"]})
+    with pytest.raises(RegistryError, match="download"):
+        validate_manifest_compat({**login_account_scope, "ops": ["resolve", "login", "cleanup"]})
+    with pytest.raises(RegistryError, match="传输层协议原语"):
+        validate_manifest_compat({**login_account_scope, "ops": ["resolve", "login", "shutdown"]})
+
 
 def _pack_test_meta(
     plugin_dir: Path,
@@ -466,6 +516,76 @@ def test_dual_index_keeps_legacy_index_clean_and_preserves_multi_version_v2(tmp_
     v1_final, v2_final = publish_step("5" * 40, THIRD_TS + 200, v1_fourth, v2_fourth)
     assert [(as_dict(p) or {})["id"] for p in as_list(v1_final["plugins"])] == ["demo"]
     assert [(as_dict(p) or {})["id"] for p in as_list(v2_final["plugins"])] == ["demo", "modern"]
+
+
+def test_protocol_v2_plugin_enters_index_v2_without_polluting_legacy_v1(tmp_path: Path) -> None:
+    legacy_dir = _make_sample_plugin(tmp_path, "legacy", version="1.0.0")
+    v2_dir = _make_sample_plugin(tmp_path, "proto2", version="0.1.0")
+    v2_manifest: dict[str, object] = {
+        "protocol": 2,
+        "id": "proto2",
+        "min_solen_version": "0.7.0",
+        "name": "协议二插件",
+        "name_i18n": {"en": "Protocol 2 Plugin", "zh-Hant": "協議二外掛"},
+        "version": "0.1.0",
+        "description": "支持原生登录与浏览",
+        "author": "solen",
+        "entry": "main.py",
+        "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+        "runtimes": ["python"],
+        "session": {"mode": "multiplex", "scope": "account"},
+        "ui": {
+            "version": 1,
+            "entries": [
+                {
+                    "key": "channels",
+                    "op": "browse",
+                    "label": "浏览频道",
+                    "label_i18n": {"en": "Browse channels"},
+                }
+            ],
+        },
+        "claims": [{"hosts": ["p2.test"]}],
+    }
+    (v2_dir / "plugin.json").write_text(json.dumps(v2_manifest, indent=2) + "\n", encoding="utf-8")
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    _pack_test_meta(legacy_dir, artifacts, "1.0.0", min_solen_version=None, legacy_compatible=True)
+    v2_built = _pack_test_meta(v2_dir, artifacts, "0.1.0", min_solen_version="0.7.0", legacy_compatible=False)
+    v2_built = dataclasses.replace(v2_built, protocol=2, ui_version=1)
+    (artifacts / "proto2-stable.meta.json").write_text(json.dumps(v2_built.to_json_dict()), encoding="utf-8")
+
+    out_v1 = tmp_path / "dist" / "index.json"
+    out_v2 = tmp_path / "dist" / "index-v2.json"
+    v1_doc = build_and_publish_index(
+        PublishOptions(
+            repo_dir=tmp_path,
+            repository="solen-app/plugins",
+            commit="9" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=None,
+            prev_index_v2=None,
+            upload=False,
+            now_ts=BASE_TS,
+        )
+    )
+    v2_doc = json.loads(out_v2.read_text(encoding="utf-8"))
+
+    assert [(as_dict(p) or {})["id"] for p in as_list(v1_doc["plugins"])] == ["legacy"]
+    v2_plugins = {str((as_dict(p) or {})["id"]): as_dict(p) or {} for p in as_list(v2_doc["plugins"])}
+    assert set(v2_plugins) == {"legacy", "proto2"}
+    p2_channels = as_dict(v2_plugins["proto2"]["channels"]) or {}
+    [p2_rel] = [as_dict(r) or {} for r in as_list(p2_channels["stable"])]
+    expected_protocol_v2 = 2
+    expected_ui_v1 = 1
+    assert p2_rel["protocol"] == expected_protocol_v2
+    assert p2_rel["min_solen_version"] == "0.7.0"
+    assert p2_rel["ui_version"] == expected_ui_v1
+    assert "login" in as_list(p2_rel["ops"])
+    assert "browse" in as_list(p2_rel["ops"])
 
 
 def test_bootstrap_v2_refreshes_non_default_channel_claims_from_built(tmp_path: Path) -> None:

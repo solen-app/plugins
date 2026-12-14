@@ -1,0 +1,2973 @@
+"""Telegram（非官方）Solen 协议第 2 版插件。
+
+基于 Telegram API（TDLib / `tdjson`）实现扫码与手机号验证码登录、两步验证、频道与已保存消息浏览、
+单条消息解析、断点续传下载与缓存清理；遵循按账号多路复用会话（`session: multiplex / account`）契约。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, cast
+
+import solen_plugin
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+
+PLUGIN_ID = "telegram"
+MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
+
+MIN_QR_EXPIRES_SECONDS = 30
+QR_POLL_MS = 1500
+TD_RECV_TIMEOUT_SECONDS = 0.1
+TD_CALL_TIMEOUT_SECONDS = 25.0
+TD_START_TIMEOUT_SECONDS = 15.0
+TD_CLOSE_TIMEOUT_SECONDS = 2.5
+TD_LOGOUT_TIMEOUT_SECONDS = 4.0
+TD_DOWNLOAD_POLL_INTERVAL = 0.2
+TD_MSG_ID_SHIFT = 20
+TD_MSG_ID_UNIT = 1 << TD_MSG_ID_SHIFT
+
+MAX_LABEL_BYTES = 256
+MAX_ACCOUNT_FIELD_BYTES = 128
+MAX_NOTE_BYTES = 4096
+MAX_LIST_ITEMS = 100
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 100
+MIN_CHUNK_BYTES = 64 * 1024
+MAX_CHUNK_BYTES = 256 * 1024
+COPY_BUF_BYTES = 1024 * 1024
+OTP_MAX_LENGTH = 6
+MIN_PORT = 1
+MAX_PORT = 65535
+ELLIPSIS_BYTES = 3
+ASCII_CTRL_LIMIT = 32
+ASCII_DEL = 127
+MAX_EXT_LEN = 16
+TD_ERR_UNAUTHORIZED = 401
+TD_ERR_TOO_MANY_REQUESTS = 429
+ERR_UNSUPPORTED = "unsupported"
+ERR_OTHER = "other"
+BYTES_PER_KIB = 1024
+BYTES_PER_MIB = 1024 * 1024
+BYTES_PER_GIB = 1024 * 1024 * 1024
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+
+TELEGRAM_HOSTS: frozenset[str] = frozenset({"t.me", "telegram.me", "telegram.dog"})
+RESERVED_USERNAMES: frozenset[str] = frozenset(
+    {
+        "c",
+        "s",
+        "joinchat",
+        "addstickers",
+        "addemoji",
+        "addtheme",
+        "addlist",
+        "proxy",
+        "socks",
+        "bg",
+        "iv",
+        "login",
+        "invoice",
+        "share",
+        "boost",
+        "giftcode",
+        "nft",
+        "m",
+        "setlanguage",
+        "confirmphone",
+        "contact",
+        "a",
+        "k",
+    }
+)
+UNSAFE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "app",
+        "bat",
+        "cmd",
+        "com",
+        "cpl",
+        "description",
+        "dll",
+        "dmg",
+        "exe",
+        "hta",
+        "jar",
+        "js",
+        "jse",
+        "json",
+        "lnk",
+        "meta",
+        "msc",
+        "msi",
+        "msp",
+        "orig",
+        "part",
+        "pif",
+        "pkg",
+        "ps1",
+        "py",
+        "pyc",
+        "reg",
+        "scr",
+        "sh",
+        "so",
+        "sys",
+        "temp",
+        "tmp",
+        "uncut",
+        "unknown_video",
+        "vb",
+        "vbe",
+        "vbs",
+        "wsf",
+        "wsh",
+        "ytdl",
+    }
+)
+USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+DIGITS_RE = re.compile(r"^[0-9]+$")
+MIME_TO_EXT: dict[str, str] = {
+    "video/mp4": "mp4",
+    "video/quicktime": "mov",
+    "video/x-matroska": "mkv",
+    "video/webm": "webm",
+    "video/x-msvideo": "avi",
+    "video/mpeg": "mpeg",
+    "audio/mpeg": "mp3",
+    "audio/mp4": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/aac": "aac",
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/flac": "flac",
+    "audio/wav": "wav",
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "application/pdf": "pdf",
+    "application/zip": "zip",
+    "application/x-7z-compressed": "7z",
+    "application/x-rar-compressed": "rar",
+    "application/gzip": "gz",
+    "application/x-tar": "tar",
+    "application/epub+zip": "epub",
+}
+MIME_AUDIO_CODEC: dict[str, str] = {
+    "audio/mpeg": "mp3",
+    "audio/mp4": "mp4a",
+    "audio/x-m4a": "mp4a",
+    "audio/aac": "mp4a",
+    "audio/ogg": "opus",
+    "audio/opus": "opus",
+    "audio/flac": "flac",
+    "audio/wav": "pcm",
+}
+EXPIRED_AUTH_STATES: frozenset[str] = frozenset(
+    {
+        "authorizationStateWaitPhoneNumber",
+        "authorizationStateWaitEmailAddress",
+        "authorizationStateWaitEmailCode",
+        "authorizationStateWaitCode",
+        "authorizationStateWaitOtherDeviceConfirmation",
+        "authorizationStateWaitRegistration",
+        "authorizationStateWaitPassword",
+        "authorizationStateLoggingOut",
+        "authorizationStateClosing",
+        "authorizationStateClosed",
+    }
+)
+FORBIDDEN_ERROR_MARKERS: tuple[str, ...] = (
+    "CHANNEL_PRIVATE",
+    "CHAT_ADMIN_REQUIRED",
+    "USER_NOT_PARTICIPANT",
+    "ACCESS_DENIED",
+    "HAVE NO ACCESS",
+    "CHAT_RESTRICTED",
+    "CHANNEL_INVALID",
+)
+EXPIRED_ERROR_MARKERS: tuple[str, ...] = (
+    "UNAUTHORIZED",
+    "AUTH_KEY_UNREGISTERED",
+    "AUTH_KEY_INVALID",
+    "SESSION_REVOKED",
+    "SESSION_EXPIRED",
+    "USER_DEACTIVATED",
+)
+UNAVAILABLE_ERROR_MARKERS: tuple[str, ...] = (
+    "MESSAGE_ID_INVALID",
+    "MSG_ID_INVALID",
+    "MESSAGE NOT FOUND",
+    "USERNAME_NOT_OCCUPIED",
+    "USERNAME_INVALID",
+    "PEER_ID_INVALID",
+    "FILE_REFERENCE_EXPIRED",
+)
+MEDIA_TYPE_FILTERS: dict[str, str] = {
+    "video": "searchMessagesFilterVideo",
+    "audio": "searchMessagesFilterAudio",
+    "document": "searchMessagesFilterDocument",
+    "all": "searchMessagesFilterEmpty",
+}
+
+
+def _i18n(zh_hans: str, zh_hant: str, en: str) -> dict[str, str]:
+    return {"zh-Hans": zh_hans, "zh-Hant": zh_hant, "en": en}
+
+
+def _as_dict(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        return {str(k): v for k, v in cast("dict[object, object]", value).items()}
+    return {}
+
+
+def _as_list(value: object) -> list[object]:
+    if isinstance(value, list):
+        return cast("list[object]", value)
+    if isinstance(value, tuple):
+        return list(cast("tuple[object, ...]", value))
+    return []
+
+
+def _as_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _as_str(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= ELLIPSIS_BYTES:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    cut = encoded[: max_bytes - ELLIPSIS_BYTES].decode("utf-8", errors="ignore").rstrip()
+    return f"{cut}..." if cut else "..."
+
+
+def _single_line(text: str, max_bytes: int = MAX_LABEL_BYTES, *, fallback: str = "—") -> str:
+    cleaned = "".join(" " if ord(ch) < ASCII_CTRL_LIMIT or ord(ch) == ASCII_DEL else ch for ch in text)
+    collapsed = " ".join(cleaned.split())
+    if not collapsed:
+        return fallback
+    return _truncate_utf8(collapsed, max_bytes)
+
+
+def _multiline_note(text: str, max_bytes: int = MAX_NOTE_BYTES) -> str:
+    lines: list[str] = []
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        cleaned = "".join(" " if ord(ch) < ASCII_CTRL_LIMIT or ord(ch) == ASCII_DEL else ch for ch in raw_line).strip()
+        if cleaned:
+            lines.append(cleaned)
+    joined = "\n".join(lines)
+    if not joined:
+        return "—"
+    return _truncate_utf8(joined, max_bytes)
+
+
+def _format_bytes(size: int) -> str:
+    if size <= 0:
+        return ""
+    if size >= BYTES_PER_GIB:
+        return f"{size / BYTES_PER_GIB:.2f} GB"
+    if size >= BYTES_PER_MIB:
+        return f"{size / BYTES_PER_MIB:.1f} MB"
+    if size >= BYTES_PER_KIB:
+        return f"{size / BYTES_PER_KIB:.1f} KB"
+    return f"{size} B"
+
+
+def _format_duration(seconds: float | None) -> str:
+    if seconds is None or seconds <= 0:
+        return ""
+    total = round(seconds)
+    hours, rem = divmod(total, SECONDS_PER_HOUR)
+    minutes, secs = divmod(rem, SECONDS_PER_MINUTE)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def _sanitize_ext(raw_ext: str | None) -> str | None:
+    if not raw_ext:
+        return None
+    ext = raw_ext.strip().lstrip(".").lower()
+    if not ext or len(ext) > MAX_EXT_LEN or not ext.isascii() or not ext.isalnum():
+        return None
+    if ext in UNSAFE_EXTENSIONS:
+        return None
+    return ext
+
+
+def _ext_from_name_or_mime(file_name: str, mime_type: str, default: str | None = None) -> str | None:
+    if file_name:
+        suffix = Path(file_name).suffix
+        clean = _sanitize_ext(suffix)
+        if clean is not None:
+            return clean
+    if mime_type:
+        mapped = MIME_TO_EXT.get(mime_type.lower().split(";")[0].strip())
+        clean = _sanitize_ext(mapped)
+        if clean is not None:
+            return clean
+    return _sanitize_ext(default)
+
+
+def _to_telegram_msg_num(td_message_id: int) -> int:
+    if td_message_id >= TD_MSG_ID_UNIT and td_message_id % TD_MSG_ID_UNIT == 0:
+        return td_message_id >> TD_MSG_ID_SHIFT
+    if td_message_id >= TD_MSG_ID_UNIT:
+        return td_message_id >> TD_MSG_ID_SHIFT
+    return td_message_id
+
+
+def _candidate_td_message_ids(msg_num: int) -> list[int]:
+    if msg_num <= 0:
+        return []
+    if msg_num < TD_MSG_ID_UNIT:
+        return [msg_num << TD_MSG_ID_SHIFT, msg_num]
+    return [msg_num]
+
+
+def _resolve_credentials(settings: Mapping[str, object]) -> tuple[int, str]:
+    raw_id = _as_str(settings.get("api_id")).strip() or os.environ.get("SOLEN_TELEGRAM_API_ID", "").strip()
+    raw_hash = _as_str(settings.get("api_hash")).strip() or os.environ.get("SOLEN_TELEGRAM_API_HASH", "").strip()
+    if not raw_id or not raw_hash:
+        solen_plugin.fail(
+            "other",
+            "未配置 Telegram API 凭据：请在插件设置中填写 Telegram API ID 与 API Hash 后重试",
+        )
+    if not DIGITS_RE.match(raw_id) or int(raw_id) <= 0:
+        solen_plugin.fail(
+            "other",
+            "Telegram API ID 格式无效：请填写正整数",
+        )
+    return int(raw_id), raw_hash
+
+
+def parse_proxy_to_tdlib(proxy_url: str) -> dict[str, object]:
+    """将宿主代理地址转换为 TDLib 1.8.72 嵌套 `addProxy` 或 `disableProxy` 请求。"""
+    trimmed = proxy_url.strip()
+    if not trimmed:
+        return {"@type": "disableProxy"}
+    parsed = urllib.parse.urlsplit(trimmed)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port
+    except ValueError as err:
+        solen_plugin.fail("proxy", f"代理端口不合法：{err}", cause=err)
+    if not host or port is None or not (MIN_PORT <= port <= MAX_PORT):
+        solen_plugin.fail("proxy", f"代理地址缺少有效主机或端口：{trimmed}")
+    username = urllib.parse.unquote(parsed.username or "")
+    password = urllib.parse.unquote(parsed.password or "")
+    if scheme in {"socks5", "socks5h"}:
+        proxy_type: dict[str, object] = {
+            "@type": "proxyTypeSocks5",
+            "username": username,
+            "password": password,
+        }
+    elif scheme in {"http", "https"}:
+        proxy_type = {
+            "@type": "proxyTypeHttp",
+            "username": username,
+            "password": password,
+            "http_only": False,
+        }
+    else:
+        solen_plugin.fail("proxy", f"TDLib 不支持代理协议：{scheme}")
+    return {
+        "@type": "addProxy",
+        "proxy": {
+            "@type": "proxy",
+            "server": host,
+            "port": port,
+            "type": proxy_type,
+        },
+        "enable": True,
+    }
+
+
+@dataclass(frozen=True)
+class ParsedLink:
+    """解析后的 Telegram 消息链接坐标。"""
+
+    kind: str
+    canonical_url: str
+    msg_num: int
+    username: str | None = None
+    chat_ref: int | None = None
+    topic_id: int | None = None
+
+
+def parse_telegram_url(raw_url: str) -> ParsedLink:
+    """解析并规范化 Telegram 单条消息链接。"""
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() not in {"http", "https"} or host not in TELEGRAM_HOSTS:
+        solen_plugin.fail("unsupported", f"不支持的 Telegram 链接主机：{raw_url}")
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if not segments:
+        solen_plugin.fail("unsupported", "缺少频道或消息路径，请粘贴具体的单条消息链接")
+
+    first = segments[0]
+    if first == "c":
+        return _parse_private_link(segments, raw_url)
+    if first == "s":
+        return _parse_preview_link(segments, raw_url)
+    return _parse_public_link(segments, raw_url)
+
+
+def _parse_private_link(segments: Sequence[str], raw_url: str) -> ParsedLink:
+    min_private_parts = 3
+    topic_private_parts = 4
+    if len(segments) == min_private_parts and DIGITS_RE.match(segments[1]) and DIGITS_RE.match(segments[2]):
+        chat_ref, msg_num = int(segments[1]), int(segments[2])
+        if chat_ref > 0 and msg_num > 0:
+            return ParsedLink(
+                kind="private",
+                canonical_url=f"https://t.me/c/{chat_ref}/{msg_num}",
+                msg_num=msg_num,
+                chat_ref=chat_ref,
+            )
+    if (
+        len(segments) == topic_private_parts
+        and DIGITS_RE.match(segments[1])
+        and DIGITS_RE.match(segments[2])
+        and DIGITS_RE.match(segments[3])
+    ):
+        chat_ref, topic_id, msg_num = int(segments[1]), int(segments[2]), int(segments[3])
+        if chat_ref > 0 and topic_id > 0 and msg_num > 0:
+            return ParsedLink(
+                kind="private",
+                canonical_url=f"https://t.me/c/{chat_ref}/{topic_id}/{msg_num}",
+                msg_num=msg_num,
+                chat_ref=chat_ref,
+                topic_id=topic_id,
+            )
+    msg = f"无法识别的 Telegram 私有消息链接：{raw_url}"
+    raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
+
+
+def _parse_preview_link(segments: Sequence[str], raw_url: str) -> ParsedLink:
+    preview_parts = 3
+    if len(segments) == preview_parts and USERNAME_RE.match(segments[1]) and DIGITS_RE.match(segments[2]):
+        username = segments[1]
+        msg_num = int(segments[2])
+        if msg_num > 0:
+            return ParsedLink(
+                kind="public",
+                canonical_url=f"https://t.me/{username}/{msg_num}",
+                msg_num=msg_num,
+                username=username,
+            )
+    msg = f"无法识别的 Telegram 预览消息链接：{raw_url}"
+    raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
+
+
+def _parse_public_link(segments: Sequence[str], raw_url: str) -> ParsedLink:
+    username = segments[0]
+    if username.lower() in RESERVED_USERNAMES or not USERNAME_RE.match(username):
+        msg = f"不支持的 Telegram 链接路径：{raw_url}"
+        raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
+    direct_parts = 2
+    topic_parts = 3
+    if len(segments) == direct_parts and DIGITS_RE.match(segments[1]):
+        msg_num = int(segments[1])
+        if msg_num > 0:
+            return ParsedLink(
+                kind="public",
+                canonical_url=f"https://t.me/{username}/{msg_num}",
+                msg_num=msg_num,
+                username=username,
+            )
+    if len(segments) == topic_parts and DIGITS_RE.match(segments[1]) and DIGITS_RE.match(segments[2]):
+        topic_id, msg_num = int(segments[1]), int(segments[2])
+        if topic_id > 0 and msg_num > 0:
+            return ParsedLink(
+                kind="public",
+                canonical_url=f"https://t.me/{username}/{topic_id}/{msg_num}",
+                msg_num=msg_num,
+                username=username,
+                topic_id=topic_id,
+            )
+    msg = f"请提供具体的 Telegram 单条消息链接：{raw_url}"
+    raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
+
+
+def parse_media_id(media_id: str) -> tuple[int, int] | None:
+    """将跨进程稳定的 `media_id`（`<chat_id>:<message_id>`）解析为整数坐标。"""
+    if ":" not in media_id:
+        return None
+    left, right = media_id.split(":", 1)
+    try:
+        return int(left), int(right)
+    except ValueError:
+        return None
+
+
+class TdTransport(Protocol):
+    """TDLib 底层 JSON 传输接口（隔离真实 `tdjson` 与离线测试桩）。"""
+
+    @property
+    def version(self) -> str:
+        """底层 `tdjson` 版本号。"""
+        ...
+
+    def create_client_id(self) -> int:
+        """创建新的 TDLib 客户端标识。"""
+        ...
+
+    def send(self, client_id: int, request: bytes) -> None:
+        """异步发送 JSON 请求字节。"""
+        ...
+
+    def receive(self, timeout: float) -> bytes | None:
+        """接收下一条响应或更新事件。"""
+        ...
+
+    def execute(self, request: bytes) -> bytes | None:
+        """同步执行 TDLib 静态请求。"""
+        ...
+
+
+class RealTdTransport:
+    """封装动态加载的 `tdjson` 原生模块。"""
+
+    def __init__(self, module: object) -> None:
+        """验证并绑定 `tdjson` 模块的四个核心导出函数与版本号。"""
+        self._create = cast("Callable[[], int]", getattr(module, "td_create_client_id", None))
+        self._send = cast("Callable[[int, bytes], None]", getattr(module, "td_send", None))
+        self._receive = cast("Callable[[float], bytes | None]", getattr(module, "td_receive", None))
+        self._execute = cast("Callable[[bytes], bytes | None]", getattr(module, "td_execute", None))
+        if not all(callable(fn) for fn in (self._create, self._send, self._receive, self._execute)):
+            solen_plugin.fail("other", "tdjson 模块缺少必需的接口导出")
+        raw_ver = getattr(module, "__version__", "")
+        self._version = str(raw_ver) if raw_ver else "unknown"
+
+    @property
+    def version(self) -> str:
+        """返回 `tdjson.__version__`。"""
+        return self._version
+
+    def create_client_id(self) -> int:
+        """调用 `tdjson.td_create_client_id()`。"""
+        return self._create()
+
+    def send(self, client_id: int, request: bytes) -> None:
+        """调用 `tdjson.td_send()`。"""
+        self._send(client_id, request)
+
+    def receive(self, timeout: float) -> bytes | None:
+        """调用 `tdjson.td_receive()`。"""
+        return self._receive(timeout)
+
+    def execute(self, request: bytes) -> bytes | None:
+        """调用 `tdjson.td_execute()`。"""
+        return self._execute(request)
+
+
+def _load_real_transport() -> TdTransport:
+    try:
+        mod = importlib.import_module("tdjson")
+    except (ImportError, OSError) as err:
+        solen_plugin.fail("other", f"无法加载 tdjson 原生库：{err}", cause=err)
+    return RealTdTransport(mod)
+
+
+class TdCallError(RuntimeError):
+    """TDLib 返回的 `@type == "error"` 结构化错误。"""
+
+    def __init__(self, code: int, message: str) -> None:
+        """记录 TDLib 错误码与错误说明。"""
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def map_td_error(
+    err: TdCallError,
+    *,
+    default_kind: str = "other",
+    account_id: str | None = None,
+    private_context: bool = False,
+) -> solen_plugin.PluginError:
+    """将 TDLib 错误映射为 Solen 协议 2 错误分类。"""
+    upper = err.message.upper()
+    if err.code == TD_ERR_UNAUTHORIZED or any(marker in upper for marker in EXPIRED_ERROR_MARKERS):
+        return solen_plugin.AccountRequiredError(
+            f"账号登录状态已失效，请重新登录（{err.message}）",
+            reason="expired",
+            account_id=account_id,
+        )
+    if any(marker in upper for marker in FORBIDDEN_ERROR_MARKERS) or (private_context and "CHAT NOT FOUND" in upper):
+        return solen_plugin.AccountRequiredError(
+            f"当前账号无权访问此频道或消息（{err.message}）",
+            reason="forbidden",
+            account_id=account_id,
+        )
+    if err.code == TD_ERR_TOO_MANY_REQUESTS or "FLOOD_WAIT" in upper or "TOO MANY REQUESTS" in upper:
+        return solen_plugin.PluginError("rate_limited", f"Telegram 请求过于频繁，请稍后重试（{err.message}）")
+    if any(marker in upper for marker in UNAVAILABLE_ERROR_MARKERS):
+        return solen_plugin.PluginError("unavailable", f"目标消息或频道不存在（{err.message}）")
+    kind = default_kind
+    detail = err.message or f"TDLib 错误（{err.code}）"
+    if "PROXY" in upper or "SOCKS" in upper:
+        kind, detail = "proxy", f"代理连接失败：{err.message}"
+    elif "TIMEOUT" in upper or "NETWORK" in upper or "CONNECTION" in upper:
+        kind, detail = "network", f"Telegram 网络连接异常：{err.message}"
+    return solen_plugin.PluginError(kind, detail)
+
+
+@dataclass
+class _PendingCall:
+    event: threading.Event = field(default_factory=threading.Event)
+    response: dict[str, object] | None = None
+
+
+class TdClient:
+    """单客户端全双工 TDLib 调度器：后台接收线程路由响应、认证状态与文件下载更新。"""
+
+    def __init__(self, transport: TdTransport) -> None:
+        """保存传输后端并初始化内部同步原语（尚未打开任何数据库文件）。"""
+        self._transport = transport
+        self._client_id: int | None = None
+        self._stop = threading.Event()
+        self._recv_thread: threading.Thread | None = None
+
+        self._seq_lock = threading.Lock()
+        self._seq = 0
+        self._pending: dict[str, _PendingCall] = {}
+
+        self._auth_cond = threading.Condition()
+        self._auth_state: dict[str, object] = {}
+
+        self._file_cond = threading.Condition()
+        self._files: dict[int, dict[str, object]] = {}
+
+        self._proxy_lock = threading.Lock()
+        self._applied_proxy: str | None = None
+        self._started = False
+
+    @property
+    def auth_state_type(self) -> str:
+        """返回最近收到的 `authorizationState` 类型名。"""
+        with self._auth_cond:
+            return _as_str(self._auth_state.get("@type"))
+
+    @property
+    def auth_state(self) -> dict[str, object]:
+        """返回最近收到的完整 `authorizationState` 快照。"""
+        with self._auth_cond:
+            return dict(self._auth_state)
+
+    def start(
+        self,
+        *,
+        data_dir: str,
+        cache_dir: str,
+        api_id: int,
+        api_hash: str,
+        proxy: str,
+    ) -> None:
+        """初始化 TDLib 客户端、应用初始代理并等待离开 `WaitTdlibParameters` 状态。"""
+        if self._started:
+            return
+        with contextlib.suppress(Exception):
+            self._transport.execute(
+                json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode("utf-8")
+            )
+        db_dir = Path(data_dir) / "db"
+        files_dir = Path(cache_dir) / "files"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        self._client_id = self._transport.create_client_id()
+        self._stop.clear()
+        self._recv_thread = threading.Thread(target=self._recv_loop, name="tdlib-recv", daemon=True)
+        self._recv_thread.start()
+
+        # 先发代理配置，避免 setTdlibParameters 连接 DC 时出现直连泄漏窗口
+        if proxy.strip():
+            self.apply_proxy(proxy)
+        else:
+            self._applied_proxy = ""
+
+        self.call(
+            {
+                "@type": "setTdlibParameters",
+                "use_test_dc": False,
+                "database_directory": str(db_dir),
+                "files_directory": str(files_dir),
+                "database_encryption_key": "",
+                "use_file_database": True,
+                "use_chat_info_database": True,
+                "use_message_database": True,
+                "use_secret_chats": False,
+                "api_id": api_id,
+                "api_hash": api_hash,
+                "system_language_code": "en",
+                "device_model": "Solen Desktop",
+                "system_version": "",
+                "application_version": str(PLUGIN_VERSION),
+            },
+            timeout=TD_START_TIMEOUT_SECONDS,
+        )
+        self._started = True
+        self.wait_auth_not_in({"", "authorizationStateWaitTdlibParameters"}, timeout=TD_START_TIMEOUT_SECONDS)
+
+    def apply_proxy(self, proxy_url: str) -> None:
+        """将代理配置应用到当前运行的 TDLib 实例（幂等去重）。"""
+        normalized = proxy_url.strip()
+        with self._proxy_lock:
+            if self._applied_proxy == normalized:
+                return
+            if self._client_id is None:
+                self._applied_proxy = normalized
+                return
+            payload = parse_proxy_to_tdlib(normalized)
+            try:
+                self.call(payload, timeout=10.0)
+            except TdCallError as err:
+                raise map_td_error(err, default_kind="proxy") from err
+            self._applied_proxy = normalized
+
+    def send_nowait(self, request: Mapping[str, object]) -> None:
+        """向 TDLib 异步发包而不等待响应（用于 `ctx.on_cancel` 立即触发 `cancelDownloadFile`）。"""
+        cid = self._client_id
+        if cid is None:
+            return
+        raw = json.dumps(dict(request), ensure_ascii=False).encode("utf-8")
+        with contextlib.suppress(Exception):
+            self._transport.send(cid, raw)
+
+    def call(self, request: Mapping[str, object], *, timeout: float = TD_CALL_TIMEOUT_SECONDS) -> dict[str, object]:
+        """发送带唯一 `@extra` 的请求并阻塞等待匹配的 TDLib 响应。"""
+        cid = self._client_id
+        if cid is None:
+            solen_plugin.fail("other", "TDLib 客户端尚未初始化")
+        with self._seq_lock:
+            self._seq += 1
+            extra = f"req-{self._seq}"
+            waiter = _PendingCall()
+            self._pending[extra] = waiter
+
+        wire = dict(request)
+        wire["@extra"] = extra
+        try:
+            self._transport.send(cid, json.dumps(wire, ensure_ascii=False).encode("utf-8"))
+        except (OSError, RuntimeError, TypeError, ValueError) as err:
+            with self._seq_lock:
+                self._pending.pop(extra, None)
+            solen_plugin.fail("other", f"发送 TDLib 请求失败：{err}", cause=err)
+
+        if not waiter.event.wait(timeout=timeout):
+            with self._seq_lock:
+                self._pending.pop(extra, None)
+            solen_plugin.fail("network", f"TDLib 请求 {request.get('@type')} 超时（{timeout:.0f} 秒）")
+
+        resp = waiter.response or {}
+        if resp.get("@type") == "error":
+            raise TdCallError(_as_int(resp.get("code")), _as_str(resp.get("message")))
+        return resp
+
+    def wait_auth_not_in(self, excluded: set[str], *, timeout: float) -> dict[str, object]:
+        """等待 `authorizationState` 离开 `excluded` 集合或超时。"""
+        deadline = time.monotonic() + timeout
+        with self._auth_cond:
+            while _as_str(self._auth_state.get("@type")) in excluded:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop.is_set():
+                    break
+                self._auth_cond.wait(timeout=min(remaining, 0.25))
+            return dict(self._auth_state)
+
+    def wait_auth_change(self, previous_state: Mapping[str, object], *, timeout: float) -> dict[str, object]:
+        """等待 `authorizationState` 与 `previous_state` 不同或超时。"""
+        deadline = time.monotonic() + timeout
+        with self._auth_cond:
+            while self._auth_state == previous_state:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop.is_set():
+                    break
+                self._auth_cond.wait(timeout=min(remaining, 0.25))
+            return dict(self._auth_state)
+
+    def wait_file_update(
+        self,
+        file_id: int,
+        *,
+        prev_snapshot: Mapping[str, object] | None,
+        timeout: float,
+    ) -> dict[str, object] | None:
+        """等待指定 `file_id` 的文件状态更新并返回最新快照。"""
+        deadline = time.monotonic() + timeout
+        with self._file_cond:
+            while True:
+                current = self._files.get(file_id)
+                if current is not None and current != prev_snapshot:
+                    return dict(current)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop.is_set():
+                    return dict(current) if current is not None else None
+                self._file_cond.wait(timeout=min(remaining, TD_DOWNLOAD_POLL_INTERVAL))
+
+    def seed_file_snapshot(self, file_obj: Mapping[str, object]) -> None:
+        """写入从 `getMessage` 或 `downloadFile` 返回的最新文件对象快照。"""
+        fid = _as_int(file_obj.get("id"))
+        if fid <= 0:
+            return
+        with self._file_cond:
+            self._files[fid] = dict(file_obj)
+            self._file_cond.notify_all()
+
+    def get_file_snapshot(self, file_id: int) -> dict[str, object] | None:
+        """读取当前缓存的 `file_id` 状态快照。"""
+        with self._file_cond:
+            cur = self._files.get(file_id)
+            return dict(cur) if cur is not None else None
+
+    def logout_and_close(self, *, timeout: float = TD_LOGOUT_TIMEOUT_SECONDS) -> None:
+        """通知 Telegram 服务端注销当前会话并等待 `authorizationStateClosed` 后停线程。"""
+        if self._client_id is None:
+            return
+        if self.auth_state_type == "authorizationStateClosed":
+            self._stop_receiver()
+            return
+        if self.auth_state_type == "authorizationStateReady":
+            with contextlib.suppress(Exception):
+                self.send_nowait({"@type": "logOut"})
+            self._wait_closed(timeout)
+        else:
+            self.close(timeout=min(timeout, TD_CLOSE_TIMEOUT_SECONDS))
+            return
+        self._stop_receiver()
+
+    def close(self, *, timeout: float = TD_CLOSE_TIMEOUT_SECONDS) -> None:
+        """优雅关闭 TDLib 实例并等待 `authorizationStateClosed`，避免退出时 C++ 析构崩溃。"""
+        if self._client_id is None:
+            return
+        if self.auth_state_type != "authorizationStateClosed":
+            self.send_nowait({"@type": "close"})
+            self._wait_closed(timeout)
+        self._stop_receiver()
+
+    def _wait_closed(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        with self._auth_cond:
+            while _as_str(self._auth_state.get("@type")) != "authorizationStateClosed":
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop.is_set():
+                    break
+                self._auth_cond.wait(timeout=min(remaining, 0.1))
+
+    def _stop_receiver(self) -> None:
+        self._stop.set()
+        with self._auth_cond:
+            self._auth_cond.notify_all()
+        with self._file_cond:
+            self._file_cond.notify_all()
+        with self._seq_lock:
+            for waiter in self._pending.values():
+                waiter.event.set()
+            self._pending.clear()
+        thread = self._recv_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.3)
+        self._recv_thread = None
+        self._client_id = None
+        self._started = False
+
+    def _recv_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                raw = self._transport.receive(TD_RECV_TIMEOUT_SECONDS)
+            except (OSError, RuntimeError):
+                time.sleep(0.05)
+                continue
+            if not raw:
+                continue
+            try:
+                event = _as_dict(json.loads(raw.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not event:
+                continue
+            cid = event.get("@client_id")
+            if cid is not None and self._client_id is not None and _as_int(cid, -1) != self._client_id:
+                continue
+            self._dispatch_event(event)
+
+    def _dispatch_event(self, event: dict[str, object]) -> None:
+        extra = _as_str(event.get("@extra"))
+        if extra:
+            with self._seq_lock:
+                waiter = self._pending.pop(extra, None)
+            if waiter is not None:
+                waiter.response = event
+                waiter.event.set()
+
+        ev_type = _as_str(event.get("@type"))
+        if ev_type == "updateAuthorizationState":
+            state = _as_dict(event.get("authorization_state"))
+            if state:
+                with self._auth_cond:
+                    self._auth_state = state
+                    self._auth_cond.notify_all()
+        elif ev_type == "updateFile":
+            file_obj = _as_dict(event.get("file"))
+            fid = _as_int(file_obj.get("id"))
+            if fid > 0:
+                with self._file_cond:
+                    self._files[fid] = file_obj
+                    self._file_cond.notify_all()
+
+
+@dataclass(frozen=True)
+class ExtractedMedia:
+    """从单条 TDLib 消息提取出的可下载文件与元数据。"""
+
+    file_id: int
+    unique_id: str
+    title: str
+    ext: str | None
+    video: str | None
+    audio: str | None
+    width: int | None
+    height: int | None
+    duration: float | None
+    size: int | None
+    exact_size: bool
+    kind_label: str
+
+
+def _extract_caption(content: Mapping[str, object]) -> str:
+    caption = _as_dict(content.get("caption"))
+    text = _as_str(caption.get("text")).strip()
+    if not text:
+        return ""
+    first_line = text.splitlines()[0].strip()
+    return _single_line(first_line, MAX_LABEL_BYTES, fallback="")
+
+
+def _file_size_info(file_obj: Mapping[str, object]) -> tuple[int | None, bool]:
+    size = _as_int(file_obj.get("size"))
+    if size > 0:
+        return size, True
+    expected = _as_int(file_obj.get("expected_size"))
+    if expected > 0:
+        return expected, False
+    return None, False
+
+
+def _file_unique_id(file_obj: Mapping[str, object], chat_id: int, message_id: int) -> str:
+    remote = _as_dict(file_obj.get("remote"))
+    uid = _as_str(remote.get("unique_id")).strip()
+    if uid:
+        return uid
+    return f"msg-{chat_id}-{message_id}"
+
+
+def _title_from(file_name: str, caption: str, fallback: str) -> str:
+    if file_name.strip():
+        stem = Path(file_name.strip()).stem.strip()
+        if stem:
+            return _single_line(stem, MAX_LABEL_BYTES, fallback=fallback)
+    if caption:
+        return _single_line(caption, MAX_LABEL_BYTES, fallback=fallback)
+    return _single_line(fallback, MAX_LABEL_BYTES)
+
+
+def extract_media_from_message(message: Mapping[str, object]) -> ExtractedMedia | None:
+    """从 TDLib `message` 对象提取可下载附件；无媒体内容时返回 `None`。"""
+    chat_id = _as_int(message.get("chat_id"))
+    message_id = _as_int(message.get("id"))
+    content = _as_dict(message.get("content"))
+    ctype = _as_str(content.get("@type"))
+    caption = _extract_caption(content)
+    fallback_title = f"telegram_{chat_id}_{_to_telegram_msg_num(message_id)}"
+
+    extractors: dict[str, Callable[[Mapping[str, object], int, int, str, str], ExtractedMedia | None]] = {
+        "messageVideo": _extract_video,
+        "messageDocument": _extract_document,
+        "messageAudio": _extract_audio,
+        "messageAnimation": _extract_animation,
+        "messageVoiceNote": _extract_voice_note,
+        "messageVideoNote": _extract_video_note,
+        "messagePhoto": _extract_photo,
+    }
+    extractor = extractors.get(ctype)
+    if extractor is None:
+        return None
+    return extractor(content, chat_id, message_id, caption, fallback_title)
+
+
+def _extract_video(
+    content: Mapping[str, object],
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    fallback: str,
+) -> ExtractedMedia | None:
+    video = _as_dict(content.get("video"))
+    fobj = _as_dict(video.get("video"))
+    fid = _as_int(fobj.get("id"))
+    if fid <= 0:
+        return None
+    file_name = _as_str(video.get("file_name"))
+    mime = _as_str(video.get("mime_type"))
+    size, exact = _file_size_info(fobj)
+    dur = _as_int(video.get("duration"))
+    width = _as_int(video.get("width"))
+    height = _as_int(video.get("height"))
+    return ExtractedMedia(
+        file_id=fid,
+        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        title=_title_from(file_name, caption, fallback),
+        ext=_ext_from_name_or_mime(file_name, mime, "mp4"),
+        video=None,
+        audio=None,
+        width=width if width > 0 else None,
+        height=height if height > 0 else None,
+        duration=float(dur) if dur > 0 else None,
+        size=size,
+        exact_size=exact,
+        kind_label="视频",
+    )
+
+
+def _extract_document(
+    content: Mapping[str, object],
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    fallback: str,
+) -> ExtractedMedia | None:
+    doc = _as_dict(content.get("document"))
+    fobj = _as_dict(doc.get("document"))
+    fid = _as_int(fobj.get("id"))
+    if fid <= 0:
+        return None
+    file_name = _as_str(doc.get("file_name"))
+    mime = _as_str(doc.get("mime_type")).lower().split(";")[0].strip()
+    size, exact = _file_size_info(fobj)
+    if mime.startswith("video/"):
+        video_track: str | None = None
+        audio_track: str | None = None
+        kind_label = "视频"
+    elif mime.startswith("audio/"):
+        video_track = "none"
+        audio_track = MIME_AUDIO_CODEC.get(mime)
+        kind_label = "音频"
+    else:
+        # 协议 2 单文件通用资产约定：非音视频文档显式标记 video="none", audio="none"
+        video_track = "none"
+        audio_track = "none"
+        kind_label = "文件"
+    return ExtractedMedia(
+        file_id=fid,
+        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        title=_title_from(file_name, caption, fallback),
+        ext=_ext_from_name_or_mime(file_name, mime),
+        video=video_track,
+        audio=audio_track,
+        width=None,
+        height=None,
+        duration=None,
+        size=size,
+        exact_size=exact,
+        kind_label=kind_label,
+    )
+
+
+def _extract_audio(
+    content: Mapping[str, object],
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    fallback: str,
+) -> ExtractedMedia | None:
+    audio = _as_dict(content.get("audio"))
+    fobj = _as_dict(audio.get("audio"))
+    fid = _as_int(fobj.get("id"))
+    if fid <= 0:
+        return None
+    file_name = _as_str(audio.get("file_name"))
+    mime = _as_str(audio.get("mime_type")).lower().split(";")[0].strip()
+    performer = _as_str(audio.get("performer")).strip()
+    track_title = _as_str(audio.get("title")).strip()
+    if performer and track_title:
+        title = _single_line(f"{performer} - {track_title}", MAX_LABEL_BYTES, fallback=fallback)
+    elif track_title:
+        title = _single_line(track_title, MAX_LABEL_BYTES, fallback=fallback)
+    else:
+        title = _title_from(file_name, caption, fallback)
+    size, exact = _file_size_info(fobj)
+    dur = _as_int(audio.get("duration"))
+    return ExtractedMedia(
+        file_id=fid,
+        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        title=title,
+        ext=_ext_from_name_or_mime(file_name, mime, "mp3"),
+        video="none",
+        audio=MIME_AUDIO_CODEC.get(mime, "mp3"),
+        width=None,
+        height=None,
+        duration=float(dur) if dur > 0 else None,
+        size=size,
+        exact_size=exact,
+        kind_label="音频",
+    )
+
+
+def _extract_animation(
+    content: Mapping[str, object],
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    fallback: str,
+) -> ExtractedMedia | None:
+    anim = _as_dict(content.get("animation"))
+    fobj = _as_dict(anim.get("animation"))
+    fid = _as_int(fobj.get("id"))
+    if fid <= 0:
+        return None
+    file_name = _as_str(anim.get("file_name"))
+    mime = _as_str(anim.get("mime_type"))
+    size, exact = _file_size_info(fobj)
+    dur = _as_int(anim.get("duration"))
+    width = _as_int(anim.get("width"))
+    height = _as_int(anim.get("height"))
+    return ExtractedMedia(
+        file_id=fid,
+        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        title=_title_from(file_name, caption, fallback),
+        ext=_ext_from_name_or_mime(file_name, mime, "mp4"),
+        video=None,
+        audio="none",
+        width=width if width > 0 else None,
+        height=height if height > 0 else None,
+        duration=float(dur) if dur > 0 else None,
+        size=size,
+        exact_size=exact,
+        kind_label="动画",
+    )
+
+
+def _extract_voice_note(
+    content: Mapping[str, object],
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    fallback: str,
+) -> ExtractedMedia | None:
+    voice = _as_dict(content.get("voice_note"))
+    fobj = _as_dict(voice.get("voice"))
+    fid = _as_int(fobj.get("id"))
+    if fid <= 0:
+        return None
+    mime = _as_str(voice.get("mime_type"))
+    size, exact = _file_size_info(fobj)
+    dur = _as_int(voice.get("duration"))
+    return ExtractedMedia(
+        file_id=fid,
+        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        title=_title_from("", caption, fallback),
+        ext=_ext_from_name_or_mime("", mime, "ogg"),
+        video="none",
+        audio="opus",
+        width=None,
+        height=None,
+        duration=float(dur) if dur > 0 else None,
+        size=size,
+        exact_size=exact,
+        kind_label="语音",
+    )
+
+
+def _extract_video_note(
+    content: Mapping[str, object],
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    fallback: str,
+) -> ExtractedMedia | None:
+    vnote = _as_dict(content.get("video_note"))
+    fobj = _as_dict(vnote.get("video"))
+    fid = _as_int(fobj.get("id"))
+    if fid <= 0:
+        return None
+    size, exact = _file_size_info(fobj)
+    dur = _as_int(vnote.get("duration"))
+    length = _as_int(vnote.get("length"))
+    return ExtractedMedia(
+        file_id=fid,
+        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        title=_title_from("", caption, fallback),
+        ext="mp4",
+        video=None,
+        audio=None,
+        width=length if length > 0 else None,
+        height=length if length > 0 else None,
+        duration=float(dur) if dur > 0 else None,
+        size=size,
+        exact_size=exact,
+        kind_label="视频消息",
+    )
+
+
+def _extract_photo(
+    content: Mapping[str, object],
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    fallback: str,
+) -> ExtractedMedia | None:
+    photo = _as_dict(content.get("photo"))
+    sizes = [_as_dict(s) for s in _as_list(photo.get("sizes"))]
+    best: dict[str, object] = {}
+    best_score = -1
+    for item in sizes:
+        fobj = _as_dict(item.get("photo"))
+        if _as_int(fobj.get("id")) <= 0:
+            continue
+        area = _as_int(item.get("width")) * _as_int(item.get("height"))
+        fsize = _as_int(fobj.get("size")) or _as_int(fobj.get("expected_size"))
+        score = area if area > 0 else fsize
+        if score >= best_score:
+            best_score = score
+            best = item
+    fobj = _as_dict(best.get("photo"))
+    fid = _as_int(fobj.get("id"))
+    if fid <= 0:
+        return None
+    size, exact = _file_size_info(fobj)
+    return ExtractedMedia(
+        file_id=fid,
+        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        title=_title_from("", caption, fallback),
+        ext="jpg",
+        video="none",
+        audio="none",
+        width=None,
+        height=None,
+        duration=None,
+        size=size,
+        exact_size=exact,
+        kind_label="图片",
+    )
+
+
+def build_account_meta(me: Mapping[str, object]) -> dict[str, object]:
+    """从 TDLib `getMe` 结果构造不含任何敏感凭据的协议 2 `account` 对象。"""
+    uid = _as_int(me.get("id"))
+    if uid <= 0:
+        solen_plugin.fail("other", "未能从 Telegram 获取有效的账号编号")
+    first = _as_str(me.get("first_name")).strip()
+    last = _as_str(me.get("last_name")).strip()
+    full_name = " ".join(part for part in (first, last) if part)
+    usernames = _as_dict(me.get("usernames"))
+    editable = _as_str(usernames.get("editable_username")).strip()
+    active_list = [_as_str(u).strip() for u in _as_list(usernames.get("active_usernames")) if _as_str(u).strip()]
+    legacy_username = _as_str(me.get("username")).strip()
+    username = editable or (active_list[0] if active_list else "") or legacy_username
+
+    display_name = _single_line(full_name or username or f"User {uid}", MAX_ACCOUNT_FIELD_BYTES)
+    account: dict[str, object] = {"id": str(uid), "name": display_name}
+    if username:
+        account["handle"] = _single_line(f"@{username.lstrip('@')}", MAX_ACCOUNT_FIELD_BYTES)
+    return account
+
+
+def _extract_sponsored_text(sponsored_msg: Mapping[str, object]) -> str:
+    content = _as_dict(sponsored_msg.get("content"))
+    text_obj = _as_dict(content.get("text"))
+    body = _as_str(text_obj.get("text")).strip()
+    if not body:
+        caption_obj = _as_dict(content.get("caption"))
+        body = _as_str(caption_obj.get("text")).strip()
+    sponsor = _as_dict(sponsored_msg.get("sponsor"))
+    sponsor_info = _as_str(sponsored_msg.get("additional_info")).strip()
+    title = _as_str(sponsored_msg.get("title")).strip()
+    sponsor_url = _as_str(sponsor.get("url")).strip()
+    parts = [p for p in (title, body, sponsor_url, sponsor_info) if p]
+    return " · ".join(parts)
+
+
+@dataclass
+class _LoginFlowState:
+    rev: int = 0
+    mode: str = "qr"
+    last_qr_link: str = ""
+    phone: str = ""
+    password_hint: str = ""
+
+
+@dataclass
+class _BrowseChatInfo:
+    chat_id: int
+    title: str
+    detail: str
+    is_channel: bool
+    is_saved: bool = False
+    username: str | None = None
+
+
+@dataclass
+class _BrowseFlowState:
+    rev: int = 0
+    step: str = "chats"
+    chats: list[_BrowseChatInfo] = field(default_factory=list)
+    chat_id: int = 0
+    chat_title: str = ""
+    is_channel: bool = False
+    chat_username: str | None = None
+    media_type: str = "video"
+    keyword: str = ""
+    page_size: int = DEFAULT_PAGE_SIZE
+    page_num: int = 1
+    next_from_id: int = 0
+    entries: list[dict[str, object]] = field(default_factory=list)
+    preview_items: list[dict[str, object]] = field(default_factory=list)
+    sponsored_notes: list[dict[str, object]] = field(default_factory=list)
+
+
+class TelegramService:
+    """管理本进程内唯一的 TDLib 客户端、`login` / `browse` 会话状态与下载任务。"""
+
+    def __init__(self, transport_factory: Callable[[], TdTransport] | None = None) -> None:
+        """初始化服务状态（在收到需要通信的业务请求前不创建 TDLib 实例）。"""
+        self._transport_factory = transport_factory or _load_real_transport
+        self._lock = threading.RLock()
+        self._client: TdClient | None = None
+        self._data_dir = ""
+        self._cache_dir = ""
+        self._settings: dict[str, object] = {}
+        self._session_role = "worker"
+        self._proxy = ""
+
+        self._login_flows: dict[str, _LoginFlowState] = {}
+        self._browse_flows: dict[str, _BrowseFlowState] = {}
+        self._me_cache: dict[str, object] | None = None
+
+    def configure_hello(self, ctx: solen_plugin.Context) -> str:
+        """响应 `hello` 自检：仅验证 `tdjson` 可加载并记录环境，`quick` 槽零锁不开库。"""
+        transport = self._transport_factory()
+        with self._lock:
+            self._data_dir = ctx.data_dir
+            self._cache_dir = ctx.cache_dir
+            self._settings = dict(ctx.settings)
+            self._session_role = ctx.session_role
+            self._proxy = ctx.proxy
+        return transport.version
+
+    def handle_control(self, update: solen_plugin.ControlUpdate) -> None:
+        """响应宿主 `op: "control"`，实时将代理变更下发至运行中的 TDLib 实例。"""
+        with self._lock:
+            self._proxy = update.proxy
+            client = self._client
+        if client is not None:
+            client.apply_proxy(update.proxy)
+
+    def handle_shutdown(self) -> None:
+        """响应宿主 `op: "shutdown"` 或断连，先等待 `authorizationStateClosed` 再收尾。"""
+        with self._lock:
+            client = self._client
+            self._client = None
+            self._login_flows.clear()
+            self._browse_flows.clear()
+            self._me_cache = None
+        if client is not None:
+            client.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
+
+    def _ensure_client(self, ctx: solen_plugin.Context, *, proxy_override: str | None = None) -> TdClient:
+        if ctx.session_role == "quick":
+            solen_plugin.fail("unsupported", "快速查询槽不打开 TDLib 会话")
+        api_id, api_hash = _resolve_credentials(ctx.settings or self._settings)
+        with self._lock:
+            effective_proxy = proxy_override if proxy_override is not None else (ctx.proxy or self._proxy)
+            if self._client is not None:
+                if proxy_override is not None:
+                    self._proxy = effective_proxy
+                    self._client.apply_proxy(effective_proxy)
+                return self._client
+            transport = self._transport_factory()
+            client = TdClient(transport)
+            client.start(
+                data_dir=ctx.data_dir or self._data_dir,
+                cache_dir=ctx.cache_dir or self._cache_dir,
+                api_id=api_id,
+                api_hash=api_hash,
+                proxy=effective_proxy,
+            )
+            self._client = client
+            return client
+
+    def _require_ready_client(
+        self,
+        ctx: solen_plugin.Context,
+        *,
+        proxy_override: str | None = None,
+    ) -> TdClient:
+        if ctx.account_id is None:
+            solen_plugin.fail("account_required", "此内容需要登录 Telegram 账号后才能访问", reason="missing")
+        client = self._ensure_client(ctx, proxy_override=proxy_override)
+        state = client.auth_state_type
+        if state != "authorizationStateReady":
+            # 若刚启动仍在过渡态，短等片刻确认是否能进入 Ready
+            settled = client.wait_auth_not_in({"", "authorizationStateWaitTdlibParameters"}, timeout=5.0)
+            state = _as_str(settled.get("@type"))
+        if state != "authorizationStateReady":
+            solen_plugin.fail(
+                "account_required",
+                "当前 Telegram 账号登录状态已失效，请重新登录",
+                reason="expired",
+                account_id=ctx.account_id,
+            )
+        return client
+
+    def _get_me(self, client: TdClient, account_id: str | None) -> dict[str, object]:
+        with self._lock:
+            if self._me_cache is not None:
+                return dict(self._me_cache)
+        try:
+            me = client.call({"@type": "getMe"})
+        except TdCallError as err:
+            raise map_td_error(err, account_id=account_id) from err
+        with self._lock:
+            self._me_cache = dict(me)
+        return me
+
+    # --- login / logout ---
+
+    def handle_logout(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """注销服务端会话并等待 `authorizationStateClosed`。"""
+        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        with self._lock:
+            client = self._client
+        if client is None:
+            # 账号目录存在且有有效凭据时尝试按需拉起以便通知服务端吊销会话
+            db_dir = Path(ctx.data_dir or self._data_dir) / "db"
+            if db_dir.is_dir():
+                with contextlib.suppress(Exception):
+                    client = self._ensure_client(ctx, proxy_override=proxy_override)
+        if client is not None:
+            client.logout_and_close(timeout=TD_LOGOUT_TIMEOUT_SECONDS)
+            with self._lock:
+                if self._client is client:
+                    self._client = None
+                self._me_cache = None
+        return {}
+
+    def handle_login(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """分步登录入口：`open`、`poll`、`submit`、`cancel`。"""
+        flow_id = _as_str(req.get("flow")).strip()
+        event = _as_str(req.get("event")).strip()
+        if not flow_id:
+            solen_plugin.fail("other", "login 请求缺少 flow")
+        if event == "cancel":
+            with self._lock:
+                self._login_flows.pop(flow_id, None)
+            return {"cancelled": True}
+        if event == "open":
+            return self._login_open(ctx, req, flow_id)
+        if event == "poll":
+            return self._login_poll(ctx, req, flow_id)
+        if event == "submit":
+            return self._login_submit(ctx, req, flow_id)
+        msg = f"未知的 login 事件：{event}"
+        raise solen_plugin.PluginError(ERR_OTHER, msg)
+
+    def _login_open(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
+        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._ensure_client(ctx, proxy_override=proxy_override)
+        flow = _LoginFlowState()
+        with self._lock:
+            self._login_flows[flow_id] = flow
+
+        state = client.auth_state
+        stype = _as_str(state.get("@type"))
+        if stype == "authorizationStateReady":
+            return self._finish_login(client, flow_id)
+        if stype == "authorizationStateWaitPassword":
+            flow.password_hint = _as_str(state.get("password_hint"))
+            return self._render_password_view(flow)
+        return self._enter_qr_mode(client, flow, flow_id)
+
+    def _login_poll(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
+        flow = self._require_login_flow(flow_id, req)
+        client = self._ensure_client(ctx)
+        state = client.auth_state
+        stype = _as_str(state.get("@type"))
+
+        if stype == "authorizationStateReady":
+            return self._finish_login(client, flow_id)
+        if stype == "authorizationStateWaitPassword":
+            flow.password_hint = _as_str(state.get("password_hint"))
+            return self._render_password_view(flow)
+        if stype == "authorizationStateWaitOtherDeviceConfirmation":
+            link = _as_str(state.get("link")).strip()
+            if link and link != flow.last_qr_link:
+                flow.last_qr_link = link
+                return self._render_qr_view(flow, link)
+            return {"pending": True}
+        if stype == "authorizationStateWaitPhoneNumber":
+            return self._enter_qr_mode(client, flow, flow_id)
+        return {"pending": True}
+
+    def _login_submit(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
+        flow = self._require_login_flow(flow_id, req)
+        action = _as_str(req.get("action")).strip()
+        values = _as_dict(req.get("values"))
+        client = self._ensure_client(ctx)
+
+        if action == "use_phone":
+            flow.mode = "phone"
+            return self._render_phone_view(flow)
+        if action == "use_qr":
+            flow.mode = "qr"
+            return self._enter_qr_mode(client, flow, flow_id)
+        if action == "back_phone":
+            flow.mode = "phone"
+            return self._render_phone_view(flow)
+        if action == "send_code":
+            return self._submit_phone(client, flow, flow_id, _as_str(values.get("phone")).strip())
+        if action == "verify_code":
+            return self._submit_otp(client, flow, flow_id, _as_str(values.get("code")).strip())
+        if action == "verify_password":
+            # 协议约束：密码绝不 strip 首尾空格
+            return self._submit_password(client, flow, flow_id, _as_str(values.get("password")))
+        msg = f"未知的 login 动作：{action}"
+        raise solen_plugin.PluginError(ERR_OTHER, msg)
+
+    def _require_login_flow(self, flow_id: str, req: Mapping[str, object]) -> _LoginFlowState:
+        with self._lock:
+            flow = self._login_flows.get(flow_id)
+        if flow is None:
+            solen_plugin.fail("other", "登录会话不存在或已结束")
+        rev = _as_int(req.get("rev"), -1)
+        if rev >= 0 and rev != flow.rev:
+            solen_plugin.fail("other", f"登录视图版本不匹配（期望 {flow.rev}，收到 {rev}）")
+        return flow
+
+    def _enter_qr_mode(self, client: TdClient, flow: _LoginFlowState, flow_id: str) -> dict[str, object]:
+        prev = client.auth_state
+        try:
+            client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []})
+        except TdCallError as err:
+            # 若当前已处于确认态则直接读现有链接；其余失败回退到手机号表单
+            if _as_str(prev.get("@type")) != "authorizationStateWaitOtherDeviceConfirmation":
+                flow.mode = "phone"
+                return self._render_phone_view(flow, error_msg=f"获取登录二维码失败，可改用手机号登录：{err.message}")
+        state = client.wait_auth_change(prev, timeout=10.0)
+        stype = _as_str(state.get("@type"))
+        if stype == "authorizationStateReady":
+            return self._finish_login(client, flow_id)
+        if stype == "authorizationStateWaitPassword":
+            flow.password_hint = _as_str(state.get("password_hint"))
+            return self._render_password_view(flow)
+        link = _as_str(state.get("link")).strip()
+        if not link:
+            flow.mode = "phone"
+            return self._render_phone_view(flow, error_msg="未能获取登录二维码，请改用手机号登录或检查代理设置")
+        flow.mode = "qr"
+        flow.last_qr_link = link
+        return self._render_qr_view(flow, link)
+
+    def _submit_phone(
+        self,
+        client: TdClient,
+        flow: _LoginFlowState,
+        flow_id: str,
+        phone: str,
+    ) -> dict[str, object]:
+        flow.phone = phone
+        prev = client.auth_state
+        try:
+            client.call({"@type": "setAuthenticationPhoneNumber", "phone_number": phone})
+        except TdCallError as err:
+            return self._render_phone_view(flow, error_msg=f"手机号提交失败：{err.message}")
+        state = client.wait_auth_change(prev, timeout=15.0)
+        stype = _as_str(state.get("@type"))
+        if stype == "authorizationStateReady":
+            return self._finish_login(client, flow_id)
+        if stype == "authorizationStateWaitPassword":
+            flow.password_hint = _as_str(state.get("password_hint"))
+            return self._render_password_view(flow)
+        if stype == "authorizationStateWaitCode":
+            return self._render_otp_view(flow)
+        return self._render_phone_view(flow, error_msg="未能发送验证码，请检查手机号格式（含国际区号）后重试")
+
+    def _submit_otp(
+        self,
+        client: TdClient,
+        flow: _LoginFlowState,
+        flow_id: str,
+        code: str,
+    ) -> dict[str, object]:
+        prev = client.auth_state
+        try:
+            client.call({"@type": "checkAuthenticationCode", "code": code})
+        except TdCallError as err:
+            return self._render_otp_view(flow, error_msg=f"验证码校验失败：{err.message}")
+        state = client.wait_auth_change(prev, timeout=15.0)
+        stype = _as_str(state.get("@type"))
+        if stype == "authorizationStateReady":
+            return self._finish_login(client, flow_id)
+        if stype == "authorizationStateWaitPassword":
+            flow.password_hint = _as_str(state.get("password_hint"))
+            return self._render_password_view(flow)
+        return self._render_otp_view(flow, error_msg="验证码未通过验证，请重新输入")
+
+    def _submit_password(
+        self,
+        client: TdClient,
+        flow: _LoginFlowState,
+        flow_id: str,
+        password: str,
+    ) -> dict[str, object]:
+        prev = client.auth_state
+        try:
+            client.call({"@type": "checkAuthenticationPassword", "password": password})
+        except TdCallError as err:
+            return self._render_password_view(flow, error_msg=f"两步验证密码错误：{err.message}")
+        state = client.wait_auth_change(prev, timeout=15.0)
+        if _as_str(state.get("@type")) == "authorizationStateReady":
+            return self._finish_login(client, flow_id)
+        return self._render_password_view(flow, error_msg="两步验证未完成，请重试")
+
+    def _finish_login(self, client: TdClient, flow_id: str) -> dict[str, object]:
+        me = self._get_me(client, account_id=None)
+        account = build_account_meta(me)
+        with self._lock:
+            self._login_flows.pop(flow_id, None)
+        return {"account": account}
+
+    def _render_qr_view(self, flow: _LoginFlowState, link: str) -> dict[str, object]:
+        flow.rev += 1
+        return {
+            "view": {
+                "rev": flow.rev,
+                "title": "扫码登录 Telegram（非官方）",
+                "title_i18n": _i18n(
+                    "扫码登录 Telegram（非官方）",
+                    "掃碼登入 Telegram（非官方）",
+                    "Scan QR to sign in to Telegram (Unofficial)",
+                ),
+                "blocks": [
+                    {
+                        "type": "qr",
+                        "payload": link,
+                        "expires_in": MIN_QR_EXPIRES_SECONDS,
+                        "poll_ms": QR_POLL_MS,
+                        "caption": "请使用手机端 Telegram 扫描二维码",
+                        "caption_i18n": _i18n(
+                            "请使用手机端 Telegram 扫描二维码",
+                            "請使用手機端 Telegram 掃描二維碼",
+                            "Scan with Telegram on your mobile device",
+                        ),
+                    },
+                    {
+                        "type": "note",
+                        "text": "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；过期后会自动刷新。",
+                        "text_i18n": _i18n(
+                            "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；过期后会自动刷新。",
+                            "開啟手機 Telegram → 設定 → 裝置 → 連結桌面裝置，掃描上方二維碼；過期後會自動重新整理。",
+                            "Open Telegram on your phone -> Settings -> Devices -> Link Desktop Device. "
+                            "The QR code refreshes automatically when expired.",
+                        ),
+                    },
+                ],
+                "actions": [
+                    {
+                        "id": "use_phone",
+                        "label": "使用手机号登录",
+                        "label_i18n": _i18n("使用手机号登录", "使用手機號碼登入", "Sign in with phone number"),
+                        "send": [],
+                    }
+                ],
+            }
+        }
+
+    def _render_phone_view(self, flow: _LoginFlowState, *, error_msg: str | None = None) -> dict[str, object]:
+        flow.rev += 1
+        blocks: list[dict[str, object]] = []
+        if error_msg:
+            blocks.append({"type": "note", "text": _multiline_note(error_msg), "tone": "error"})
+        blocks.append(
+            {
+                "type": "form",
+                "fields": [
+                    {
+                        "type": "text",
+                        "key": "phone",
+                        "label": "手机号（含国际区号）",
+                        "label_i18n": _i18n(
+                            "手机号（含国际区号）",
+                            "手機號碼（含國碼）",
+                            "Phone number (with country code)",
+                        ),
+                        "placeholder": "+86 13800138000",
+                        "value": flow.phone,
+                        "required": True,
+                    }
+                ],
+            }
+        )
+        return {
+            "view": {
+                "rev": flow.rev,
+                "title": "手机号登录 Telegram（非官方）",
+                "title_i18n": _i18n(
+                    "手机号登录 Telegram（非官方）",
+                    "手機號碼登入 Telegram（非官方）",
+                    "Sign in with phone (Unofficial)",
+                ),
+                "blocks": blocks,
+                "actions": [
+                    {
+                        "id": "send_code",
+                        "label": "发送验证码",
+                        "label_i18n": _i18n("发送验证码", "傳送驗證碼", "Send code"),
+                        "send": ["phone"],
+                    },
+                    {
+                        "id": "use_qr",
+                        "label": "改用扫码登录",
+                        "label_i18n": _i18n("改用扫码登录", "改用掃碼登入", "Use QR code"),
+                        "send": [],
+                    },
+                ],
+            }
+        }
+
+    def _render_otp_view(self, flow: _LoginFlowState, *, error_msg: str | None = None) -> dict[str, object]:
+        flow.rev += 1
+        blocks: list[dict[str, object]] = []
+        if error_msg:
+            blocks.append({"type": "note", "text": _multiline_note(error_msg), "tone": "error"})
+        else:
+            blocks.append(
+                {
+                    "type": "note",
+                    "text": "验证码已发送至你的 Telegram 客户端或短信，请输入收到的数字验证码。",
+                    "text_i18n": _i18n(
+                        "验证码已发送至你的 Telegram 客户端或短信，请输入收到的数字验证码。",
+                        "驗證碼已傳送至你的 Telegram 用戶端或簡訊，請輸入收到的數字驗證碼。",
+                        "A verification code was sent to your Telegram app or via SMS. Enter it below.",
+                    ),
+                }
+            )
+        blocks.append(
+            {
+                "type": "form",
+                "fields": [
+                    {
+                        "type": "otp",
+                        "key": "code",
+                        "label": "验证码",
+                        "label_i18n": _i18n("验证码", "驗證碼", "Verification code"),
+                        "length": OTP_MAX_LENGTH,
+                        "required": True,
+                    }
+                ],
+            }
+        )
+        return {
+            "view": {
+                "rev": flow.rev,
+                "title": "输入验证码",
+                "title_i18n": _i18n("输入验证码", "輸入驗證碼", "Enter verification code"),
+                "blocks": blocks,
+                "actions": [
+                    {
+                        "id": "verify_code",
+                        "label": "验证并登录",
+                        "label_i18n": _i18n("验证并登录", "驗證並登入", "Verify"),
+                        "send": ["code"],
+                    },
+                    {
+                        "id": "back_phone",
+                        "label": "返回修改手机号",
+                        "label_i18n": _i18n("返回修改手机号", "返回修改手機號碼", "Change phone"),
+                        "send": [],
+                    },
+                    {
+                        "id": "use_qr",
+                        "label": "改用扫码登录",
+                        "label_i18n": _i18n("改用扫码登录", "改用掃碼登入", "Use QR code"),
+                        "send": [],
+                    },
+                ],
+            }
+        }
+
+    def _render_password_view(self, flow: _LoginFlowState, *, error_msg: str | None = None) -> dict[str, object]:
+        flow.rev += 1
+        blocks: list[dict[str, object]] = []
+        if error_msg:
+            blocks.append({"type": "note", "text": _multiline_note(error_msg), "tone": "error"})
+        if flow.password_hint:
+            hint_safe = _single_line(flow.password_hint, MAX_LABEL_BYTES)
+            blocks.append(
+                {
+                    "type": "note",
+                    "text": f"密码提示：{hint_safe}",
+                    "text_i18n": _i18n(f"密码提示：{hint_safe}", f"密碼提示：{hint_safe}", f"Hint: {hint_safe}"),
+                }
+            )
+        blocks.append(
+            {
+                "type": "form",
+                "fields": [
+                    {
+                        "type": "password",
+                        "key": "password",
+                        "label": "两步验证密码",
+                        "label_i18n": _i18n("两步验证密码", "兩步驟驗證密碼", "Two-step verification password"),
+                        "required": True,
+                    }
+                ],
+            }
+        )
+        return {
+            "view": {
+                "rev": flow.rev,
+                "title": "两步验证",
+                "title_i18n": _i18n("两步验证", "兩步驟驗證", "Two-step verification"),
+                "blocks": blocks,
+                "actions": [
+                    {
+                        "id": "verify_password",
+                        "label": "验证",
+                        "label_i18n": _i18n("验证", "驗證", "Verify"),
+                        "send": ["password"],
+                    },
+                    {
+                        "id": "use_qr",
+                        "label": "重新扫码",
+                        "label_i18n": _i18n("重新扫码", "重新掃碼", "Restart QR"),
+                        "send": [],
+                    },
+                ],
+            }
+        }
+
+    # --- resolve ---
+
+    def handle_resolve(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """解析单条 Telegram 消息链接，产出跨进程稳定的 `media.id` 与 `format.id`。"""
+        raw_url = _as_str(req.get("url")).strip()
+        if not raw_url:
+            solen_plugin.fail("unsupported", "resolve 请求缺少 url")
+        link = parse_telegram_url(raw_url)
+        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._require_ready_client(ctx, proxy_override=proxy_override)
+
+        expected_id = _as_str(req.get("expected_id")).strip()
+        message, chat_info = self._resolve_message(client, ctx, link, expected_id)
+        chat_id = _as_int(message.get("chat_id"))
+        message_id = _as_int(message.get("id"))
+
+        self._enforce_protected_policy(client, ctx, message, chat_info)
+        extracted = extract_media_from_message(message)
+        if extracted is None:
+            solen_plugin.fail("unavailable", "此消息不包含可下载的视频、音频或文件")
+
+        canonical_url = self._canonical_message_url(client, chat_id, message_id, link.canonical_url, chat_info)
+        fmt = _build_wire_format(extracted, canonical_url)
+        media_out: dict[str, object] = {
+            "source": PLUGIN_ID,
+            "id": f"{chat_id}:{message_id}",
+            "title": extracted.title,
+            "page_url": canonical_url,
+            "formats": [fmt],
+        }
+        if extracted.duration is not None:
+            media_out["duration"] = extracted.duration
+        chat_title = _as_str(chat_info.get("title")).strip()
+        if chat_title:
+            media_out["uploader"] = _single_line(chat_title, MAX_LABEL_BYTES)
+        return {"media": media_out}
+
+    def _resolve_message(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        link: ParsedLink,
+        expected_id: str,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        # 已定稿任务续传/恢复身份核对时优先按稳定坐标精确拉取
+        coords = parse_media_id(expected_id) if expected_id else None
+        if coords is not None:
+            chat_id, message_id = coords
+            try:
+                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id})
+                chat = self._fetch_chat_safe(client, chat_id)
+            except TdCallError as err:
+                raise map_td_error(
+                    err,
+                    account_id=ctx.account_id,
+                    private_context=link.kind == "private",
+                ) from err
+            return msg, chat
+
+        try:
+            info = client.call({"@type": "getMessageLinkInfo", "url": link.canonical_url})
+        except TdCallError as err:
+            # Saved Messages 或私聊/基础群规范链接回退按坐标查 getMessage
+            fallback = self._fallback_private_message(client, ctx, link)
+            if fallback is not None:
+                return fallback
+            raise map_td_error(
+                err,
+                account_id=ctx.account_id,
+                private_context=link.kind == "private",
+            ) from err
+
+        msg = _as_dict(info.get("message"))
+        chat_id = _as_int(info.get("chat_id"))
+        if not msg and chat_id != 0:
+            msg = self._fetch_message_by_candidates(client, chat_id, link.msg_num) or {}
+        if not msg:
+            fallback = self._fallback_private_message(client, ctx, link)
+            if fallback is not None:
+                return fallback
+            if link.kind == "private" and not info.get("is_public", False):
+                solen_plugin.fail(
+                    "account_required",
+                    "当前账号无权访问此私有频道或群组的消息",
+                    reason="forbidden",
+                    account_id=ctx.account_id,
+                )
+            solen_plugin.fail("unavailable", "未能找到此 Telegram 消息")
+        resolved_chat_id = _as_int(msg.get("chat_id")) or chat_id
+        chat = self._fetch_chat_safe(client, resolved_chat_id)
+        return msg, chat
+
+    def _fallback_private_message(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        link: ParsedLink,
+    ) -> tuple[dict[str, object], dict[str, object]] | None:
+        if link.kind != "private" or link.chat_ref is None:
+            return None
+        me = self._get_me(client, ctx.account_id)
+        my_id = _as_int(me.get("id"))
+        candidate_chat_ids = [int(f"-100{link.chat_ref}"), -link.chat_ref]
+        if link.chat_ref == my_id:
+            candidate_chat_ids.insert(0, my_id)
+        for cid in candidate_chat_ids:
+            msg = self._fetch_message_by_candidates(client, cid, link.msg_num)
+            if msg is not None:
+                return msg, self._fetch_chat_safe(client, cid)
+        return None
+
+    def _fetch_message_by_candidates(self, client: TdClient, chat_id: int, msg_num: int) -> dict[str, object] | None:
+        for td_mid in _candidate_td_message_ids(msg_num):
+            try:
+                return client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": td_mid})
+            except TdCallError:
+                continue
+        return None
+
+    def _fetch_chat_safe(self, client: TdClient, chat_id: int) -> dict[str, object]:
+        if chat_id == 0:
+            return {}
+        try:
+            return client.call({"@type": "getChat", "chat_id": chat_id})
+        except TdCallError:
+            return {}
+
+    def _enforce_protected_policy(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        message: Mapping[str, object],
+        chat_info: Mapping[str, object],
+    ) -> None:
+        settings = ctx.settings or self._settings
+        if bool(settings.get("save_protected", False)):
+            return
+        chat_protected = bool(chat_info.get("has_protected_content", False))
+        msg_can_save = message.get("can_be_saved")
+        if msg_can_save is False:
+            protected = True
+        else:
+            protected = chat_protected
+            chat_id = _as_int(message.get("chat_id"))
+            msg_id = _as_int(message.get("id"))
+            if not protected and chat_id != 0 and msg_id != 0:
+                with contextlib.suppress(TdCallError):
+                    props = client.call({"@type": "getMessageProperties", "chat_id": chat_id, "message_id": msg_id})
+                    if props.get("can_be_saved") is False:
+                        protected = True
+        if protected:
+            solen_plugin.fail(
+                "blocked",
+                "此消息所在频道或群组限制保存内容；若你拥有合法下载权限，可在插件设置中开启「允许下载受保存限制的内容」（需自行承担相应责任与账号风险）",
+            )
+
+    def _canonical_message_url(
+        self,
+        client: TdClient,
+        chat_id: int,
+        message_id: int,
+        fallback_url: str,
+        chat_info: Mapping[str, object],
+    ) -> str:
+        with contextlib.suppress(TdCallError):
+            res = client.call({"@type": "getMessageLink", "chat_id": chat_id, "message_id": message_id})
+            link = _as_str(res.get("link")).strip()
+            if link.startswith(("https://t.me/", "http://t.me/")):
+                return link
+        if fallback_url.startswith(("https://", "http://")):
+            return fallback_url
+        return self._synthesize_message_url(chat_id, message_id, _chat_username(chat_info))
+
+    def _synthesize_message_url(self, chat_id: int, message_id: int, username: str | None) -> str:
+        msg_num = _to_telegram_msg_num(message_id)
+        if username:
+            return f"https://t.me/{username}/{msg_num}"
+        chat_str = str(chat_id)
+        if chat_str.startswith("-100"):
+            return f"https://t.me/c/{chat_str[4:]}/{msg_num}"
+        return f"https://t.me/c/{abs(chat_id)}/{msg_num}"
+
+    # --- browse ---
+
+    def handle_browse(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """分步浏览频道与已保存消息：筛选、分页、展示频道官方赞助消息并导出 `entries`。"""
+        flow_id = _as_str(req.get("flow")).strip()
+        event = _as_str(req.get("event")).strip()
+        if not flow_id:
+            solen_plugin.fail("other", "browse 请求缺少 flow")
+        if event == "cancel":
+            with self._lock:
+                self._browse_flows.pop(flow_id, None)
+            return {"cancelled": True}
+        if event == "open":
+            return self._browse_open(ctx, req, flow_id)
+        if event == "submit":
+            return self._browse_submit(ctx, req, flow_id)
+        msg = f"未知的 browse 事件：{event}"
+        raise solen_plugin.PluginError(ERR_OTHER, msg)
+
+    def _browse_open(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
+        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._require_ready_client(ctx, proxy_override=proxy_override)
+        entry = _as_str(req.get("entry")).strip() or "channels"
+        if entry not in {"channels", "saved"}:
+            solen_plugin.fail("other", f"未知的 browse 入口：{entry}")
+
+        flow = _BrowseFlowState()
+        with self._lock:
+            self._browse_flows[flow_id] = flow
+
+        if entry == "saved":
+            me = self._get_me(client, ctx.account_id)
+            my_id = _as_int(me.get("id"))
+            flow.chat_id = my_id
+            flow.chat_title = "已保存的消息"
+            flow.is_channel = False
+            flow.chat_username = None
+            return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
+
+        flow.chats = self._list_browse_chats(client, ctx.account_id)
+        return self._render_chat_picker(flow)
+
+    def _browse_submit(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
+        flow = self._require_browse_flow(flow_id, req)
+        client = self._require_ready_client(ctx)
+        action = _as_str(req.get("action")).strip()
+        values = _as_dict(req.get("values"))
+
+        if action == "open_chat":
+            return self._browse_open_selected_chat(client, ctx, flow, values)
+        if action == "search":
+            return self._browse_apply_search(client, ctx, flow, values)
+        if action == "next_page":
+            return self._browse_next_page(client, ctx, flow)
+        if action == "import_page":
+            return self._browse_import_page(flow, flow_id)
+        if action == "back_chats":
+            if not flow.chats:
+                flow.chats = self._list_browse_chats(client, ctx.account_id)
+            return self._render_chat_picker(flow)
+        msg = f"未知的 browse 动作：{action}"
+        raise solen_plugin.PluginError(ERR_OTHER, msg)
+
+    def _require_browse_flow(self, flow_id: str, req: Mapping[str, object]) -> _BrowseFlowState:
+        with self._lock:
+            flow = self._browse_flows.get(flow_id)
+        if flow is None:
+            solen_plugin.fail("other", "浏览会话不存在或已结束")
+        rev = _as_int(req.get("rev"), -1)
+        if rev >= 0 and rev != flow.rev:
+            solen_plugin.fail("other", f"浏览视图版本不匹配（期望 {flow.rev}，收到 {rev}）")
+        return flow
+
+    def _browse_apply_search(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        flow: _BrowseFlowState,
+        values: Mapping[str, object],
+    ) -> dict[str, object]:
+        flow.media_type = _normalize_media_type(_as_str(values.get("media_type")))
+        flow.keyword = _as_str(values.get("keyword")).strip()
+        if "page_size" in values:
+            flow.page_size = _normalize_page_size(values.get("page_size"))
+        return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
+
+    def _browse_next_page(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        flow: _BrowseFlowState,
+    ) -> dict[str, object]:
+        if flow.next_from_id <= 0:
+            return self._render_media_results(flow, notice="已经是最后一页")
+        flow.page_num += 1
+        return self._load_browse_page(client, ctx, flow, from_message_id=flow.next_from_id, reset_page=False)
+
+    def _browse_import_page(self, flow: _BrowseFlowState, flow_id: str) -> dict[str, object]:
+        if not flow.entries:
+            return self._render_media_results(flow, notice="当前页没有可导入的媒体条目", error_notice=True)
+        entries = list(flow.entries)
+        with self._lock:
+            self._browse_flows.pop(flow_id, None)
+        return {"entries": entries}
+
+    def _browse_open_selected_chat(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        flow: _BrowseFlowState,
+        values: Mapping[str, object],
+    ) -> dict[str, object]:
+        selected = _as_str(values.get("chat")).strip()
+        chosen = next((c for c in flow.chats if str(c.chat_id) == selected), None)
+        if chosen is None:
+            solen_plugin.fail("other", f"未找到选中的会话：{selected}")
+        flow.chat_id = chosen.chat_id
+        flow.chat_title = chosen.title
+        flow.is_channel = chosen.is_channel
+        flow.chat_username = chosen.username
+        flow.media_type = _normalize_media_type(_as_str(values.get("media_type")))
+        flow.keyword = _as_str(values.get("keyword")).strip()
+        flow.page_size = _normalize_page_size(values.get("page_size"))
+        return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
+
+    def _list_browse_chats(self, client: TdClient, account_id: str | None) -> list[_BrowseChatInfo]:
+        me = self._get_me(client, account_id)
+        my_id = _as_int(me.get("id"))
+        chats: list[_BrowseChatInfo] = []
+        seen: set[int] = set()
+        if my_id > 0:
+            chats.append(
+                _BrowseChatInfo(
+                    chat_id=my_id,
+                    title="已保存的消息",
+                    detail="Saved Messages",
+                    is_channel=False,
+                    is_saved=True,
+                )
+            )
+            seen.add(my_id)
+
+        with contextlib.suppress(TdCallError):
+            client.call({"@type": "loadChats", "limit": MAX_LIST_ITEMS})
+        try:
+            res = client.call({"@type": "getChats", "limit": MAX_LIST_ITEMS})
+        except TdCallError as err:
+            raise map_td_error(err, account_id=account_id) from err
+
+        for raw_cid in _as_list(res.get("chat_ids")):
+            cid = _as_int(raw_cid)
+            if cid == 0 or cid in seen or len(chats) >= MAX_LIST_ITEMS:
+                continue
+            seen.add(cid)
+            chat_obj = self._fetch_chat_safe(client, cid)
+            if not chat_obj:
+                continue
+            ctype = _as_dict(chat_obj.get("type"))
+            type_name = _as_str(ctype.get("@type"))
+            is_channel = type_name == "chatTypeSupergroup" and bool(ctype.get("is_channel", False))
+            username = _chat_username(chat_obj)
+            if not username and type_name == "chatTypeSupergroup":
+                sg_id = _as_int(ctype.get("supergroup_id"))
+                if sg_id > 0:
+                    username = self._fetch_supergroup_username(client, sg_id)
+            title = _single_line(_as_str(chat_obj.get("title")) or f"Chat {cid}", MAX_LABEL_BYTES)
+            kind_detail = "频道" if is_channel else ("超级群" if type_name == "chatTypeSupergroup" else "对话")
+            detail = f"{kind_detail} · @{username}" if username else kind_detail
+            chats.append(
+                _BrowseChatInfo(
+                    chat_id=cid,
+                    title=title,
+                    detail=_single_line(detail, MAX_LABEL_BYTES),
+                    is_channel=is_channel,
+                    username=username,
+                )
+            )
+        return chats
+
+    def _fetch_supergroup_username(self, client: TdClient, supergroup_id: int) -> str | None:
+        with contextlib.suppress(TdCallError):
+            sg = client.call({"@type": "getSupergroup", "supergroup_id": supergroup_id})
+            return _chat_username(sg)
+        return None
+
+    def _fetch_sponsored_notes(self, client: TdClient, chat_id: int) -> list[dict[str, object]]:
+        """遵守 Telegram API 条款第 3.3 条：频道浏览必须调用并如实展示官方赞助消息。"""
+        notes: list[dict[str, object]] = []
+        try:
+            resp = client.call({"@type": "getChatSponsoredMessages", "chat_id": chat_id})
+        except TdCallError:
+            return notes
+        for raw in _as_list(resp.get("messages")):
+            msg = _as_dict(raw)
+            text = _extract_sponsored_text(msg)
+            if not text:
+                continue
+            zh_hans = _multiline_note(f"官方赞助消息：{text}")
+            zh_hant = _multiline_note(f"官方贊助訊息：{text}")
+            en = _multiline_note(f"Sponsored message: {text}")
+            notes.append({"type": "note", "text": zh_hans, "text_i18n": _i18n(zh_hans, zh_hant, en)})
+        return notes
+
+    def _load_browse_page(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        flow: _BrowseFlowState,
+        *,
+        from_message_id: int,
+        reset_page: bool,
+    ) -> dict[str, object]:
+        if reset_page:
+            flow.page_num = 1
+        flow.step = "results"
+        flow.sponsored_notes = self._fetch_sponsored_notes(client, flow.chat_id) if flow.is_channel else []
+
+        messages, next_id = self._fetch_browse_messages(client, ctx, flow, from_message_id)
+        flow.next_from_id = next_id
+        flow.entries, flow.preview_items = self._build_browse_entries(flow, messages)
+        return self._render_media_results(flow)
+
+    def _fetch_browse_messages(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        flow: _BrowseFlowState,
+        from_message_id: int,
+    ) -> tuple[list[dict[str, object]], int]:
+        filter_name = MEDIA_TYPE_FILTERS.get(flow.media_type, "searchMessagesFilterVideo")
+        try:
+            if filter_name == "searchMessagesFilterEmpty" and not flow.keyword:
+                resp = client.call(
+                    {
+                        "@type": "getChatHistory",
+                        "chat_id": flow.chat_id,
+                        "from_message_id": from_message_id,
+                        "offset": 0,
+                        "limit": flow.page_size,
+                        "only_local": False,
+                    }
+                )
+            else:
+                resp = client.call(
+                    {
+                        "@type": "searchChatMessages",
+                        "chat_id": flow.chat_id,
+                        "query": flow.keyword,
+                        "from_message_id": from_message_id,
+                        "offset": 0,
+                        "limit": flow.page_size,
+                        "filter": {"@type": filter_name},
+                    }
+                )
+        except TdCallError as err:
+            raise map_td_error(err, account_id=ctx.account_id) from err
+
+        messages = [_as_dict(m) for m in _as_list(resp.get("messages"))]
+        next_id = _as_int(resp.get("next_from_message_id"))
+        if next_id == 0 and len(messages) >= flow.page_size:
+            last_id = _as_int(messages[-1].get("id"))
+            if last_id > 0 and last_id != from_message_id:
+                next_id = last_id
+        return messages, next_id
+
+    def _build_browse_entries(
+        self,
+        flow: _BrowseFlowState,
+        messages: Sequence[Mapping[str, object]],
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        entries: list[dict[str, object]] = []
+        preview_items: list[dict[str, object]] = []
+        for msg in messages:
+            extracted = extract_media_from_message(msg)
+            cid = _as_int(msg.get("chat_id")) or flow.chat_id
+            mid = _as_int(msg.get("id"))
+            if extracted is None or mid <= 0:
+                continue
+            entry_id = f"{cid}:{mid}"
+            entry: dict[str, object] = {
+                "id": entry_id,
+                "title": extracted.title,
+                "url": self._synthesize_message_url(cid, mid, flow.chat_username),
+            }
+            if extracted.duration is not None:
+                entry["duration"] = extracted.duration
+            if extracted.size is not None:
+                entry["size"] = extracted.size
+            entries.append(entry)
+            if len(preview_items) < MAX_LIST_ITEMS:
+                preview_items.append(_make_preview_item(entry_id, extracted))
+        return entries, preview_items
+
+    def _render_chat_picker(self, flow: _BrowseFlowState) -> dict[str, object]:
+        flow.rev += 1
+        flow.step = "chats"
+        list_items = [
+            {
+                "id": str(chat.chat_id),
+                "title": chat.title,
+                "detail": chat.detail,
+            }
+            for chat in flow.chats[:MAX_LIST_ITEMS]
+        ]
+        blocks: list[dict[str, object]] = []
+        if list_items:
+            blocks.append(
+                {
+                    "type": "list",
+                    "key": "chat",
+                    "label": "选择频道或会话",
+                    "label_i18n": _i18n("选择频道或会话", "選擇頻道或對話", "Select chat or channel"),
+                    "items": list_items,
+                    "value": list_items[0]["id"],
+                }
+            )
+            blocks.append({"type": "form", "fields": _filter_form_fields(flow, include_page_size=True)})
+            actions: list[dict[str, object]] = [
+                {
+                    "id": "open_chat",
+                    "label": "查找媒体",
+                    "label_i18n": _i18n("查找媒体", "查找媒體", "Find media"),
+                    "send": ["chat", "media_type", "keyword", "page_size"],
+                }
+            ]
+        else:
+            blocks.append(
+                {
+                    "type": "note",
+                    "tone": "error",
+                    "text": "当前账号下未找到可浏览的频道或会话。",
+                    "text_i18n": _i18n(
+                        "当前账号下未找到可浏览的频道或会话。",
+                        "目前帳號下找不到可瀏覽的頻道或對話。",
+                        "No browsable chats or channels were found for this account.",
+                    ),
+                }
+            )
+            actions = [
+                {
+                    "id": "back_chats",
+                    "label": "刷新列表",
+                    "label_i18n": _i18n("刷新列表", "重新整理清單", "Refresh"),
+                    "send": [],
+                }
+            ]
+        return {
+            "view": {
+                "rev": flow.rev,
+                "title": "浏览 Telegram 频道与会话",
+                "title_i18n": _i18n(
+                    "浏览 Telegram 频道与会话",
+                    "瀏覽 Telegram 頻道與對話",
+                    "Browse Telegram chats & channels",
+                ),
+                "blocks": blocks,
+                "actions": actions,
+            }
+        }
+
+    def _render_media_results(
+        self,
+        flow: _BrowseFlowState,
+        *,
+        notice: str | None = None,
+        error_notice: bool = False,
+    ) -> dict[str, object]:
+        flow.rev += 1
+        blocks: list[dict[str, object]] = []
+        # 频道官方赞助消息置顶如实展示（Telegram Terms 3.3）
+        blocks.extend(flow.sponsored_notes[:4])
+
+        if notice:
+            note_block: dict[str, object] = {"type": "note", "text": _multiline_note(notice)}
+            if error_notice:
+                note_block["tone"] = "error"
+            blocks.append(note_block)
+
+        count = len(flow.entries)
+        summary_hans = f"{flow.chat_title} · 第 {flow.page_num} 页，找到 {count} 条可下载媒体"
+        summary_hant = f"{flow.chat_title} · 第 {flow.page_num} 頁，找到 {count} 條可下載媒體"
+        summary_en = f"{flow.chat_title} · Page {flow.page_num}, {count} downloadable item(s)"
+        blocks.append(
+            {
+                "type": "note",
+                "text": _multiline_note(summary_hans),
+                "text_i18n": _i18n(
+                    _multiline_note(summary_hans),
+                    _multiline_note(summary_hant),
+                    _multiline_note(summary_en),
+                ),
+            }
+        )
+        blocks.append({"type": "form", "fields": _filter_form_fields(flow, include_page_size=False)})
+
+        if flow.preview_items:
+            blocks.append(
+                {
+                    "type": "list",
+                    "key": "preview",
+                    "label": "本页媒体预览（点击导入进入批量多选）",
+                    "label_i18n": _i18n(
+                        "本页媒体预览（点击导入进入批量多选）",
+                        "本頁媒體預覽（點擊匯入進入批次多選）",
+                        "Media on this page (import to select in batch preview)",
+                    ),
+                    "items": flow.preview_items,
+                    "value": flow.preview_items[0]["id"],
+                }
+            )
+        else:
+            blocks.append(
+                {
+                    "type": "note",
+                    "tone": "error",
+                    "text": "当前筛选条件下未找到可下载的媒体，可调整类型或关键词后重新筛选。",
+                    "text_i18n": _i18n(
+                        "当前筛选条件下未找到可下载的媒体，可调整类型或关键词后重新筛选。",
+                        "目前篩選條件下找不到可下載的媒體，可調整類型或關鍵字後重新篩選。",
+                        "No downloadable media matched the current filter. Adjust the filter and search again.",
+                    ),
+                }
+            )
+
+        actions: list[dict[str, object]] = []
+        if count > 0:
+            actions.append(
+                {
+                    "id": "import_page",
+                    "label": f"导入本页全部（{count}）",
+                    "label_i18n": _i18n(
+                        f"导入本页全部（{count}）",
+                        f"匯入本頁全部（{count}）",
+                        f"Import page ({count})",
+                    ),
+                    "send": [],
+                }
+            )
+        actions.append(
+            {
+                "id": "search",
+                "label": "应用筛选",
+                "label_i18n": _i18n("应用筛选", "套用篩選", "Apply filter"),
+                "send": ["media_type", "keyword"],
+            }
+        )
+        if flow.next_from_id > 0:
+            actions.append(
+                {
+                    "id": "next_page",
+                    "label": "下一页",
+                    "label_i18n": _i18n("下一页", "下一頁", "Next page"),
+                    "send": [],
+                }
+            )
+        actions.append(
+            {
+                "id": "back_chats",
+                "label": "切换频道",
+                "label_i18n": _i18n("切换频道", "切換頻道", "Change chat"),
+                "send": [],
+            }
+        )
+        return {
+            "view": {
+                "rev": flow.rev,
+                "title": _single_line(flow.chat_title or "浏览媒体", MAX_LABEL_BYTES),
+                "blocks": blocks,
+                "actions": actions,
+            }
+        }
+
+    # --- download / cleanup ---
+
+    def handle_download(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """经 TDLib 下载或续传文件：刷新 `file_id`、限速与协作取消、落盘并释放内部缓存确保 `nlink == 1`。"""
+        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._require_ready_client(ctx, proxy_override=proxy_override)
+        out_dir = Path(_as_str(req.get("dir")))
+        out_name = _as_str(req.get("name"))
+        if not out_name:
+            solen_plugin.fail("other", "download 请求缺少输出文件名")
+
+        fmt = _as_dict(req.get("format"))
+        expected_uid = _as_str(fmt.get("id")).strip()
+        media_id = _as_str(req.get("media_id")).strip()
+        raw_url = _as_str(req.get("url")).strip()
+
+        message, chat_info = self._refresh_message_for_transfer(client, ctx, media_id, raw_url)
+        self._enforce_protected_policy(client, ctx, message, chat_info)
+        extracted = extract_media_from_message(message)
+        if extracted is None:
+            solen_plugin.fail("unavailable", "原消息不再包含可下载的媒体文件")
+        if expected_uid and extracted.unique_id != expected_uid:
+            solen_plugin.fail("changed", "远端消息关联的文件已变更，请重新解析")
+
+        file_id = extracted.file_id
+        total_size = extracted.size
+        ctx.on_cancel(
+            lambda: client.send_nowait({"@type": "cancelDownloadFile", "file_id": file_id, "only_if_pending": False})
+        )
+
+        ctx.stage("downloading")
+        local_path = self._pull_file_with_throttle(client, ctx, file_id, total_size)
+        self._materialize_and_release_cache(client, file_id, Path(local_path), out_dir / out_name)
+        return {}
+
+    def _refresh_message_for_transfer(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        media_id: str,
+        raw_url: str,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        coords = parse_media_id(media_id)
+        if coords is not None:
+            chat_id, message_id = coords
+            try:
+                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id})
+                return msg, self._fetch_chat_safe(client, chat_id)
+            except TdCallError as err:
+                raise map_td_error(err, account_id=ctx.account_id, private_context=True) from err
+        if raw_url:
+            link = parse_telegram_url(raw_url)
+            return self._resolve_message(client, ctx, link, "")
+        msg_err = "download 请求缺少有效的 media_id 与 url"
+        raise solen_plugin.PluginError(ERR_OTHER, msg_err)
+
+    def _pull_file_with_throttle(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        file_id: int,
+        total_size: int | None,
+    ) -> str:
+        ctx.check_cancelled()
+        current = self._query_file_state(client, file_id, ctx.account_id)
+        local = _as_dict(current.get("local"))
+        transfer = _TransferState(
+            file_id=file_id,
+            total_size=total_size,
+            current=current,
+            last_reported=_downloaded_bytes(local),
+        )
+        eff_total = _effective_total(transfer.current, transfer.total_size)
+        if transfer.last_reported > 0:
+            ctx.progress(float(transfer.last_reported), float(eff_total) if eff_total else None)
+
+        while not bool(local.get("is_downloading_completed", False)):
+            ctx.check_cancelled()
+            speed_limit = ctx.speed_limit
+            if speed_limit is not None:
+                self._pull_throttled_chunk(client, ctx, transfer, speed_limit)
+            else:
+                self._pull_unthrottled_until_done_or_limited(client, ctx, transfer)
+            local = _as_dict(transfer.current.get("local"))
+
+        local_path = _as_str(local.get("path")).strip()
+        if not local_path or not Path(local_path).is_file():
+            solen_plugin.fail("disk", "TDLib 报告下载完成但本地缓存文件不存在")
+        final_total = _effective_total(transfer.current, transfer.total_size) or Path(local_path).stat().st_size
+        ctx.progress(float(final_total), float(final_total))
+        return local_path
+
+    def _pull_throttled_chunk(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        transfer: _TransferState,
+        speed_limit: int,
+    ) -> None:
+        local = _as_dict(transfer.current.get("local"))
+        offset = _as_int(local.get("downloaded_prefix_size"))
+        chunk = max(MIN_CHUNK_BYTES, min(MAX_CHUNK_BYTES, max(speed_limit // 2, MIN_CHUNK_BYTES)))
+        try:
+            updated = client.call(
+                {
+                    "@type": "downloadFile",
+                    "file_id": transfer.file_id,
+                    "priority": 32,
+                    "offset": offset,
+                    "limit": chunk,
+                    "synchronous": True,
+                },
+                timeout=120.0,
+            )
+        except TdCallError as err:
+            ctx.check_cancelled()
+            raise map_td_error(err, default_kind="network", account_id=ctx.account_id) from err
+        client.seed_file_snapshot(updated)
+        transfer.current = updated
+        new_local = _as_dict(updated.get("local"))
+        done = _downloaded_bytes(new_local)
+        delta = max(0, done - transfer.last_reported)
+        if delta > 0:
+            eff_total = _effective_total(updated, transfer.total_size)
+            ctx.progress(float(done), float(eff_total) if eff_total else None)
+            ctx.throttle(delta)
+            transfer.last_reported = done
+        elif not bool(new_local.get("is_downloading_completed", False)):
+            ctx.check_cancelled()
+            time.sleep(0.05)
+
+    def _pull_unthrottled_until_done_or_limited(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        transfer: _TransferState,
+    ) -> None:
+        try:
+            started = client.call(
+                {
+                    "@type": "downloadFile",
+                    "file_id": transfer.file_id,
+                    "priority": 32,
+                    "offset": 0,
+                    "limit": 0,
+                    "synchronous": False,
+                }
+            )
+        except TdCallError as err:
+            ctx.check_cancelled()
+            raise map_td_error(err, default_kind="network", account_id=ctx.account_id) from err
+        client.seed_file_snapshot(started)
+        snapshot = started
+        while True:
+            ctx.check_cancelled()
+            local = _as_dict(snapshot.get("local"))
+            done = _downloaded_bytes(local)
+            eff_total = _effective_total(snapshot, transfer.total_size)
+            if done > transfer.last_reported:
+                ctx.progress(float(done), float(eff_total) if eff_total else None)
+                transfer.last_reported = done
+            if bool(local.get("is_downloading_completed", False)):
+                transfer.current = snapshot
+                return
+            # 运行中途宿主开启限速时，协作取消无限制拉取并切回分块限速模式
+            if ctx.speed_limit is not None:
+                client.send_nowait(
+                    {"@type": "cancelDownloadFile", "file_id": transfer.file_id, "only_if_pending": False}
+                )
+                transfer.current = self._query_file_state(client, transfer.file_id, ctx.account_id)
+                return
+            if not bool(local.get("is_downloading_active", False)):
+                refreshed = self._query_file_state(client, transfer.file_id, ctx.account_id)
+                ref_local = _as_dict(refreshed.get("local"))
+                if bool(ref_local.get("is_downloading_completed", False)):
+                    transfer.current = refreshed
+                    transfer.last_reported = max(transfer.last_reported, _downloaded_bytes(ref_local))
+                    return
+                if not bool(ref_local.get("is_downloading_active", False)):
+                    ctx.check_cancelled()
+                    solen_plugin.fail("network", "TDLib 文件下载意外中断")
+                snapshot = refreshed
+                continue
+            updated = client.wait_file_update(
+                transfer.file_id,
+                prev_snapshot=snapshot,
+                timeout=TD_DOWNLOAD_POLL_INTERVAL,
+            )
+            if updated is not None:
+                snapshot = updated
+
+    def _query_file_state(self, client: TdClient, file_id: int, account_id: str | None) -> dict[str, object]:
+        try:
+            fobj = client.call({"@type": "getFile", "file_id": file_id})
+        except TdCallError as err:
+            raise map_td_error(err, default_kind="network", account_id=account_id) from err
+        client.seed_file_snapshot(fobj)
+        return fobj
+
+    def _materialize_and_release_cache(
+        self,
+        client: TdClient,
+        file_id: int,
+        src: Path,
+        dst: Path,
+    ) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        linked = False
+        try:
+            os.link(src, dst)
+            linked = True
+        except OSError:
+            _copy_atomic(src, dst)
+
+        # 返回 ok 之前通知 TDLib 释放内部缓存，避免双份占盘并保证 nlink == 1
+        with contextlib.suppress(Exception):
+            client.call({"@type": "deleteFile", "file_id": file_id}, timeout=5.0)
+
+        if linked and dst.stat().st_nlink > 1:
+            # 兜底：若 TDLib 尚未删除旧目录项导致 nlink > 1，复制出独立 inode 以严格满足宿主同句柄校验
+            _copy_atomic(dst, dst)
+            if src.exists() and not src.samefile(dst):
+                with contextlib.suppress(OSError):
+                    src.unlink()
+
+    def handle_cleanup(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """放弃未完成任务时尽最大努力清理 TDLib 内部未完成缓存文件。"""
+        if ctx.session_role == "quick":
+            return {}
+        with self._lock:
+            client = self._client
+        if client is None or client.auth_state_type != "authorizationStateReady":
+            return {}
+        coords = parse_media_id(_as_str(req.get("media_id")).strip())
+        if coords is None:
+            return {}
+        chat_id, message_id = coords
+        with contextlib.suppress(Exception):
+            msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id}, timeout=3.0)
+            extracted = extract_media_from_message(msg)
+            if extracted is not None:
+                client.send_nowait(
+                    {"@type": "cancelDownloadFile", "file_id": extracted.file_id, "only_if_pending": False}
+                )
+                client.call({"@type": "deleteFile", "file_id": extracted.file_id}, timeout=3.0)
+        return {}
+
+
+@dataclass
+class _TransferState:
+    file_id: int
+    total_size: int | None
+    current: dict[str, object]
+    last_reported: int
+
+
+def _build_wire_format(extracted: ExtractedMedia, canonical_url: str) -> dict[str, object]:
+    fmt: dict[str, object] = {
+        "id": extracted.unique_id,
+        "url": canonical_url,
+        "protocol": "mtproto",
+        "download": "plugin",
+    }
+    if extracted.ext is not None:
+        fmt["ext"] = extracted.ext
+    if extracted.video is not None:
+        fmt["video"] = extracted.video
+    if extracted.audio is not None:
+        fmt["audio"] = extracted.audio
+    if extracted.width is not None:
+        fmt["width"] = extracted.width
+    if extracted.height is not None:
+        fmt["height"] = extracted.height
+    if extracted.size is not None:
+        fmt["size"] = {"bytes": extracted.size, "exact": extracted.exact_size}
+    return fmt
+
+
+def _make_preview_item(entry_id: str, extracted: ExtractedMedia) -> dict[str, object]:
+    meta_parts = [extracted.kind_label]
+    if extracted.size:
+        meta_parts.append(_format_bytes(extracted.size))
+    dur_str = _format_duration(extracted.duration)
+    if dur_str:
+        meta_parts.append(dur_str)
+    return {
+        "id": entry_id,
+        "title": _single_line(extracted.title, MAX_LABEL_BYTES),
+        "detail": _single_line(" · ".join(meta_parts), MAX_LABEL_BYTES),
+    }
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+    try:
+        with src.open("rb") as rf, tmp.open("wb") as wf:
+            shutil.copyfileobj(rf, wf, length=COPY_BUF_BYTES)
+            wf.flush()
+            os.fsync(wf.fileno())
+        tmp.replace(dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _downloaded_bytes(local: Mapping[str, object]) -> int:
+    return max(_as_int(local.get("downloaded_size")), _as_int(local.get("downloaded_prefix_size")))
+
+
+def _effective_total(file_obj: Mapping[str, object], fallback: int | None) -> int | None:
+    size = _as_int(file_obj.get("size")) or _as_int(file_obj.get("expected_size"))
+    if size > 0:
+        return size
+    return fallback
+
+
+def _chat_username(obj: Mapping[str, object]) -> str | None:
+    usernames = _as_dict(obj.get("usernames"))
+    editable = _as_str(usernames.get("editable_username")).strip()
+    if editable:
+        return editable
+    for item in _as_list(usernames.get("active_usernames")):
+        u = _as_str(item).strip()
+        if u:
+            return u
+    legacy = _as_str(obj.get("username")).strip()
+    return legacy or None
+
+
+def _normalize_media_type(raw: str) -> str:
+    return raw if raw in MEDIA_TYPE_FILTERS else "video"
+
+
+def _normalize_page_size(raw: object) -> int:
+    parsed = _as_int(raw, DEFAULT_PAGE_SIZE)
+    if parsed in {20, 50, 100}:
+        return parsed
+    return DEFAULT_PAGE_SIZE
+
+
+def _filter_form_fields(flow: _BrowseFlowState, *, include_page_size: bool) -> list[dict[str, object]]:
+    fields: list[dict[str, object]] = [
+        {
+            "type": "enum",
+            "key": "media_type",
+            "label": "媒体类型",
+            "label_i18n": _i18n("媒体类型", "媒體類型", "Media type"),
+            "options": [
+                {"value": "video", "label": "视频", "label_i18n": _i18n("视频", "影片", "Videos")},
+                {"value": "audio", "label": "音频", "label_i18n": _i18n("音频", "音訊", "Audio")},
+                {"value": "document", "label": "文件", "label_i18n": _i18n("文件", "檔案", "Documents")},
+                {"value": "all", "label": "全部媒体", "label_i18n": _i18n("全部媒体", "全部媒體", "All media")},
+            ],
+            "value": flow.media_type,
+        },
+        {
+            "type": "text",
+            "key": "keyword",
+            "label": "关键词（可选）",
+            "label_i18n": _i18n("关键词（可选）", "關鍵字（選填）", "Keyword (optional)"),
+            "placeholder": "按标题或说明筛选",
+            "placeholder_i18n": _i18n("按标题或说明筛选", "依標題或說明篩選", "Filter by title or caption"),
+            "value": flow.keyword,
+        },
+    ]
+    if include_page_size:
+        fields.append(
+            {
+                "type": "enum",
+                "key": "page_size",
+                "label": "每页数量",
+                "label_i18n": _i18n("每页数量", "每頁數量", "Items per page"),
+                "options": [
+                    {"value": "20", "label": "20 条", "label_i18n": _i18n("20 条", "20 條", "20 items")},
+                    {"value": "50", "label": "50 条", "label_i18n": _i18n("50 条", "50 條", "50 items")},
+                    {"value": "100", "label": "100 条", "label_i18n": _i18n("100 条", "100 條", "100 items")},
+                ],
+                "value": str(flow.page_size),
+            }
+        )
+    return fields
+
+
+def create_plugin(
+    transport_factory: Callable[[], TdTransport] | None = None,
+) -> tuple[solen_plugin.Plugin, TelegramService]:
+    """构造绑定到指定传输工厂的 `Plugin` 与 `TelegramService`（方便单元测试注入 mock）。"""
+    app = solen_plugin.Plugin.from_manifest(MANIFEST_PATH)
+    svc = TelegramService(transport_factory)
+
+    @app.on_hello
+    def on_hello(ctx: solen_plugin.Context) -> str:
+        return svc.configure_hello(ctx)
+
+    @app.on_control
+    def on_control(update: solen_plugin.ControlUpdate) -> None:
+        svc.handle_control(update)
+
+    @app.on_shutdown
+    def on_shutdown() -> None:
+        svc.handle_shutdown()
+
+    @app.on("login")
+    def on_login(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return svc.handle_login(ctx, req)
+
+    @app.on("logout")
+    def on_logout(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return svc.handle_logout(ctx, req)
+
+    @app.on("browse")
+    def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return svc.handle_browse(ctx, req)
+
+    @app.on("resolve")
+    def on_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return svc.handle_resolve(ctx, req)
+
+    @app.on("download")
+    def on_download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return svc.handle_download(ctx, req)
+
+    @app.on("cleanup")
+    def on_cleanup(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return svc.handle_cleanup(ctx, req)
+
+    return app, svc
+
+
+plugin, service = create_plugin()
+PLUGIN_VERSION = plugin.version
+
+
+if __name__ == "__main__":
+    plugin.run()

@@ -1,0 +1,20 @@
+[
+  { "url": "https://t.me/telegram/200", "expect": "claim" },
+  { "url": "https://t.me/durov/123?single", "expect": "claim" },
+  { "url": "https://t.me/public_forum/15/42", "expect": "claim" },
+  { "url": "https://telegram.me/public_channel/99", "expect": "claim" },
+  { "url": "https://telegram.dog/some_channel/10", "expect": "claim" },
+  { "url": "https://t.me/s/telegram/200", "expect": "claim" },
+  { "url": "https://t.me/c/1234567890/42", "expect": "claim" },
+  { "url": "https://t.me/c/1234567890/15/42", "expect": "claim" },
+  { "url": "https://t.me/c/1234567890/42?thread=15", "expect": "claim" },
+  { "url": "https://t.me/", "expect": "none" },
+  { "url": "https://t.me/telegram", "expect": "none" },
+  { "url": "https://t.me/s/telegram", "expect": "none" },
+  { "url": "https://t.me/+AbCdEfGhIjKlMn", "expect": "none" },
+  { "url": "https://t.me/joinchat/123456", "expect": "none" },
+  { "url": "https://t.me/addstickers/12345", "expect": "none" },
+  { "url": "https://t.me/proxy/12345", "expect": "none" },
+  { "url": "https://t.me/c/1234567890", "expect": "none" },
+  { "url": "https://example.com/telegram/200", "expect": "none" }
+]

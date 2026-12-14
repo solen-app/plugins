@@ -1,0 +1,103 @@
+{
+  "protocol": 2,
+  "id": "telegram",
+  "min_solen_version": "0.7.0",
+  "name": "Telegram（非官方）",
+  "name_i18n": {
+    "zh-Hans": "Telegram（非官方）",
+    "zh-Hant": "Telegram（非官方）",
+    "en": "Telegram (Unofficial)"
+  },
+  "version": "0.1.0",
+  "description": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",
+  "description_i18n": {
+    "zh-Hans": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",
+    "zh-Hant": "基於 Telegram API（TDLib）的非官方影片與媒體下載外掛，支援掃碼或驗證碼登入、頻道瀏覽與斷點續傳",
+    "en": "Unofficial Telegram API (TDLib) media downloader plugin with QR or code login, channel browsing, and resumable transfers"
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+  "runtimes": ["python"],
+  "requires": ["tdjson==1.8.72"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "multiplex",
+    "scope": "account"
+  },
+  "ui": {
+    "version": 1,
+    "entries": [
+      {
+        "key": "channels",
+        "op": "browse",
+        "label": "浏览频道与会话",
+        "label_i18n": {
+          "zh-Hans": "浏览频道与会话",
+          "zh-Hant": "瀏覽頻道與對話",
+          "en": "Browse chats & channels"
+        }
+      },
+      {
+        "key": "saved",
+        "op": "browse",
+        "label": "已保存的消息",
+        "label_i18n": {
+          "zh-Hans": "已保存的消息",
+          "zh-Hant": "已儲存的訊息",
+          "en": "Saved Messages"
+        }
+      }
+    ]
+  },
+  "settings": [
+    {
+      "key": "api_id",
+      "title": "Telegram API ID",
+      "title_i18n": {
+        "zh-Hans": "Telegram API ID",
+        "zh-Hant": "Telegram API ID",
+        "en": "Telegram API ID"
+      },
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "api_hash",
+      "title": "Telegram API Hash",
+      "title_i18n": {
+        "zh-Hans": "Telegram API Hash",
+        "zh-Hant": "Telegram API Hash",
+        "en": "Telegram API Hash"
+      },
+      "type": "secret"
+    },
+    {
+      "key": "save_protected",
+      "title": "允许下载受保存限制的内容",
+      "title_i18n": {
+        "zh-Hans": "允许下载受保存限制的内容",
+        "zh-Hant": "允許下載受儲存限制的內容",
+        "en": "Allow downloading restricted content"
+      },
+      "type": "bool",
+      "default": false
+    }
+  ],
+  "claims": [
+    {
+      "hosts": ["t.me", "telegram.me", "telegram.dog"],
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+(?:/[0-9]+)?/[0-9]+(?:[/?#].*)?$"
+    },
+    {
+      "hosts": ["t.me", "telegram.me", "telegram.dog"],
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/s/[A-Za-z][A-Za-z0-9_]{3,31}/[0-9]+(?:[/?#].*)?$"
+    },
+    {
+      "hosts": ["t.me", "telegram.me", "telegram.dog"],
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?!(?:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)/)[A-Za-z][A-Za-z0-9_]{3,31}(?:/[0-9]+)?/[0-9]+(?:[/?#].*)?$"
+    }
+  ]
+}
