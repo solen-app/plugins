@@ -46,7 +46,7 @@ MAX_UI_ENTRIES = 16
 MAX_UI_ENTRY_LABEL_BYTES = 64
 UI_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 UI_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "entries"})
-UI_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset({"key", "op", "label", "label_i18n"})
+UI_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset({"key", "op", "label", "label_i18n", "requires_account"})
 SESSION_ALLOWED_KEYS: frozenset[str] = frozenset({"mode", "scope"})
 TRANSPORT_PRIMITIVES: frozenset[str] = frozenset({"hello", "cancel", "control", "shutdown"})
 V2_ONLY_OPS: frozenset[str] = frozenset({"login", "browse", "logout", "cleanup"})
@@ -159,10 +159,10 @@ def _parse_manifest_min_version(manifest: Mapping[str, object]) -> str | None:
     return raw_min
 
 
-def _parse_manifest_ui(manifest: Mapping[str, object]) -> tuple[int | None, int]:
-    """解析并严格校验 `ui` 字段，返回 `(ui_version, browse_entry_count)`。"""
+def _parse_manifest_ui(manifest: Mapping[str, object]) -> tuple[int | None, int, bool]:
+    """解析并严格校验 `ui` 字段，返回 `(ui_version, browse_entry_count, any_requires_account)`。"""
     if "ui" not in manifest:
-        return None, 0
+        return None, 0, False
     ui_obj = as_dict(manifest.get("ui"))
     if ui_obj is None:
         msg = "plugin.json 的 ui 须为 JSON 对象"
@@ -183,45 +183,58 @@ def _parse_manifest_ui(manifest: Mapping[str, object]) -> tuple[int | None, int]
     if len(entries) > MAX_UI_ENTRIES:
         msg = f"ui.entries 最多允许 {MAX_UI_ENTRIES} 项，当前为 {len(entries)} 项"
         raise RegistryError(msg)
-    browse_count = _validate_ui_entries(entries)
-    return raw_ui_ver, browse_count
+    browse_count, any_requires_account = _validate_ui_entries(entries)
+    return raw_ui_ver, browse_count, any_requires_account
 
 
-def _validate_ui_entries(entries: Sequence[object]) -> int:
+def _validate_single_ui_entry(item: object, seen_keys: set[str]) -> bool:
+    entry = as_dict(item)
+    if entry is None:
+        msg = "plugin.json 的 ui.entries 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_entry = set(entry) - UI_ENTRY_ALLOWED_KEYS
+    if unknown_entry:
+        msg = f"plugin.json 的 ui.entries[] 包含未知字段：{sorted(unknown_entry)}"
+        raise RegistryError(msg)
+    raw_key = entry.get("key")
+    if not isinstance(raw_key, str) or not UI_KEY_RE.match(raw_key):
+        msg = f"ui.entries[].key 不合法：{raw_key!r}"
+        raise RegistryError(msg)
+    if raw_key in seen_keys:
+        msg = f"ui.entries 中 key 重复：{raw_key}"
+        raise RegistryError(msg)
+    seen_keys.add(raw_key)
+    raw_op = entry.get("op")
+    if raw_op != "browse":
+        msg = f"ui.entries[{raw_key}] 的 op 须为 browse，收到 {raw_op!r}"
+        raise RegistryError(msg)
+    raw_label = entry.get("label")
+    if (
+        not isinstance(raw_label, str)
+        or not raw_label.strip()
+        or len(raw_label.encode("utf-8")) > MAX_UI_ENTRY_LABEL_BYTES
+        or any(unicodedata.category(ch) == "Cc" for ch in raw_label)
+    ):
+        msg = f"ui.entries[{raw_key}] 的 label 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_BYTES} 字节"
+        raise RegistryError(msg)
+    if "requires_account" not in entry:
+        return False
+    raw_req_acc = entry["requires_account"]
+    if not isinstance(raw_req_acc, bool):
+        msg = f"ui.entries[{raw_key}] 的 requires_account 须为布尔值，收到 {raw_req_acc!r}"
+        raise RegistryError(msg)
+    return raw_req_acc
+
+
+def _validate_ui_entries(entries: Sequence[object]) -> tuple[int, bool]:
     seen_keys: set[str] = set()
     browse_count = 0
+    any_requires_account = False
     for item in entries:
-        entry = as_dict(item)
-        if entry is None:
-            msg = "plugin.json 的 ui.entries 元素须为 JSON 对象"
-            raise RegistryError(msg)
-        unknown_entry = set(entry) - UI_ENTRY_ALLOWED_KEYS
-        if unknown_entry:
-            msg = f"plugin.json 的 ui.entries[] 包含未知字段：{sorted(unknown_entry)}"
-            raise RegistryError(msg)
-        raw_key = entry.get("key")
-        if not isinstance(raw_key, str) or not UI_KEY_RE.match(raw_key):
-            msg = f"ui.entries[].key 不合法：{raw_key!r}"
-            raise RegistryError(msg)
-        if raw_key in seen_keys:
-            msg = f"ui.entries 中 key 重复：{raw_key}"
-            raise RegistryError(msg)
-        seen_keys.add(raw_key)
-        raw_op = entry.get("op")
-        if raw_op != "browse":
-            msg = f"ui.entries[{raw_key}] 的 op 须为 browse，收到 {raw_op!r}"
-            raise RegistryError(msg)
-        raw_label = entry.get("label")
-        if (
-            not isinstance(raw_label, str)
-            or not raw_label.strip()
-            or len(raw_label.encode("utf-8")) > MAX_UI_ENTRY_LABEL_BYTES
-            or any(unicodedata.category(ch) == "Cc" for ch in raw_label)
-        ):
-            msg = f"ui.entries[{raw_key}] 的 label 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_BYTES} 字节"
-            raise RegistryError(msg)
+        if _validate_single_ui_entry(item, seen_keys):
+            any_requires_account = True
         browse_count += 1
-    return browse_count
+    return browse_count, any_requires_account
 
 
 def _parse_manifest_session(manifest: Mapping[str, object]) -> tuple[str, str | None]:
@@ -285,11 +298,11 @@ def _parse_manifest_ops(manifest: Mapping[str, object], protocol: int) -> list[s
 
 def _validate_v2_capability_matrix(
     ops: Sequence[str],
-    ui_version: int | None,
-    browse_entry_count: int,
-    session_mode: str,
-    session_scope: str | None,
+    ui_info: tuple[int | None, int, bool],
+    session_info: tuple[str, str | None],
 ) -> None:
+    ui_version, browse_entry_count, any_requires_account = ui_info
+    session_mode, session_scope = session_info
     op_set = set(ops)
     has_login = "login" in op_set
     has_browse = "browse" in op_set
@@ -308,6 +321,9 @@ def _validate_v2_capability_matrix(
         raise RegistryError(msg)
     if browse_entry_count > 0 and not has_browse:
         msg = "ui.entries 包含 browse 入口时，ops 必须声明 browse"
+        raise RegistryError(msg)
+    if any_requires_account and not has_login:
+        msg = "ui.entries 声明 requires_account 时，ops 必须包含 login"
         raise RegistryError(msg)
     if has_logout and not has_login:
         msg = "ops 声明 logout 时必须同时声明 login"
@@ -334,10 +350,11 @@ def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str |
         raise RegistryError(msg)
 
     min_ver_str = _parse_manifest_min_version(manifest)
-    ui_version, browse_entry_count = _parse_manifest_ui(manifest)
-    session_mode, session_scope = _parse_manifest_session(manifest)
+    ui_info = _parse_manifest_ui(manifest)
+    ui_version = ui_info[0]
+    session_info = _parse_manifest_session(manifest)
     ops = _parse_manifest_ops(manifest, protocol)
-    _validate_v2_capability_matrix(ops, ui_version, browse_entry_count, session_mode, session_scope)
+    _validate_v2_capability_matrix(ops, ui_info, session_info)
 
     uses_i18n = manifest_uses_i18n(manifest)
     min_label = ".".join(str(x) for x in MIN_CAPABILITY_SOLEN_VERSION)

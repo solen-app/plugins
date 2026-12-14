@@ -823,3 +823,39 @@ def test_legacy_v1_preserved_when_070_upgrade_changes_channels(tmp_path: Path) -
     assert v1_plugin["default_channel"] == "alpha"
     v1_channels = as_dict(v1_plugin["channels"]) or {}
     assert set(v1_channels) == {"alpha", "beta"}
+
+
+def test_ui_entry_requires_account_validation() -> None:
+    base_v2: dict[str, object] = {
+        "protocol": 2,
+        "id": "demo-v2",
+        "min_solen_version": "0.7.0",
+        "name": "Demo V2",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "login", "logout", "browse"],
+        "runtimes": ["python"],
+        "ui": {
+            "version": 1,
+            "entries": [
+                {"key": "channels", "op": "browse", "label": "浏览频道", "requires_account": True},
+            ],
+        },
+    }
+    assert validate_manifest_compat(base_v2) == (2, "0.7.0", 1, False)
+
+    no_login = {**base_v2, "ops": ["resolve", "browse"]}
+    with pytest.raises(RegistryError, match="requires_account"):
+        validate_manifest_compat(no_login)
+
+    bad_type = {
+        **base_v2,
+        "ui": {
+            "version": 1,
+            "entries": [
+                {"key": "channels", "op": "browse", "label": "浏览频道", "requires_account": "yes"},
+            ],
+        },
+    }
+    with pytest.raises(RegistryError, match="布尔值"):
+        validate_manifest_compat(bad_type)

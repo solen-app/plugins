@@ -38,7 +38,8 @@
           "zh-Hans": "浏览频道与会话",
           "zh-Hant": "瀏覽頻道與對話",
           "en": "Browse chats & channels"
-        }
+        },
+        "requires_account": true
       },
       {
         "key": "saved",
@@ -48,7 +49,8 @@
           "zh-Hans": "已保存的消息",
           "zh-Hant": "已儲存的訊息",
           "en": "Saved Messages"
-        }
+        },
+        "requires_account": true
       }
     ]
   },
