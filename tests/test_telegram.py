@@ -65,6 +65,7 @@ class FakeTdTransport:
     _client_id: int = 0
     _params_ready: bool = False
     _pre_params_queue: list[tuple[int, dict[str, object]]] = field(default_factory=list)
+    _auth_state_type: str = ""
 
     def create_client_id(self) -> int:
         """创建模拟客户端编号并推送初始 `WaitTdlibParameters` 事件。"""
@@ -72,6 +73,7 @@ class FakeTdTransport:
         self._client_id = self.created_clients
         self._params_ready = False
         self._pre_params_queue.clear()
+        self._auth_state_type = ""
         self.push_event(
             {
                 "@type": "updateAuthorizationState",
@@ -84,6 +86,11 @@ class FakeTdTransport:
         """向接收队列注入一条异步 TDLib 事件。"""
         wire = dict(payload)
         wire.setdefault("@client_id", self._client_id or 1)
+        if wire.get("@type") == "updateAuthorizationState":
+            auth = _obj(wire.get("authorization_state"))
+            auth_type = str(auth.get("@type") or "")
+            if auth_type:
+                self._auth_state_type = auth_type
         self._inbox.put(json.dumps(wire, ensure_ascii=False).encode("utf-8"))
 
     def execute(self, request: bytes) -> bytes | None:
@@ -105,6 +112,31 @@ class FakeTdTransport:
         for q_cid, q_req in queued:
             self._dispatch_request(q_cid, q_req)
 
+    def _check_auth_precondition(self, req_type: str) -> dict[str, object] | None:
+        if (
+            req_type in {"requestQrCodeAuthentication", "setAuthenticationPhoneNumber"}
+            and self._auth_state_type != "authorizationStateWaitPhoneNumber"
+        ):
+            return {"@type": "error", "code": 400, "message": f"Call to {req_type} unexpected"}
+        if (
+            req_type in {"checkAuthenticationCode", "resendAuthenticationCode"}
+            and self._auth_state_type != "authorizationStateWaitCode"
+        ):
+            return {"@type": "error", "code": 400, "message": f"Call to {req_type} unexpected"}
+        return None
+
+    def _emit_closed_async(self) -> None:
+        def emit_closed() -> None:
+            time.sleep(self.close_delay)
+            self.push_event(
+                {
+                    "@type": "updateAuthorizationState",
+                    "authorization_state": {"@type": "authorizationStateClosed"},
+                }
+            )
+
+        threading.Thread(target=emit_closed, daemon=True).start()
+
     def _dispatch_request(self, client_id: int, req: dict[str, object]) -> None:
         req_type = str(req.get("@type") or "")
         extra = req.get("@extra")
@@ -115,6 +147,11 @@ class FakeTdTransport:
             if extra is not None:
                 wire["@extra"] = extra
             self._inbox.put(json.dumps(wire, ensure_ascii=False).encode("utf-8"))
+
+        precond_err = self._check_auth_precondition(req_type)
+        if precond_err is not None:
+            reply(precond_err)
+            return
 
         custom = self.handlers.get(req_type)
         if custom is not None:
@@ -140,17 +177,7 @@ class FakeTdTransport:
         if req_type in {"close", "logOut"}:
             if extra is not None:
                 reply({"@type": "ok"})
-
-            def emit_closed() -> None:
-                time.sleep(self.close_delay)
-                self.push_event(
-                    {
-                        "@type": "updateAuthorizationState",
-                        "authorization_state": {"@type": "authorizationStateClosed"},
-                    }
-                )
-
-            threading.Thread(target=emit_closed, daemon=True).start()
+            self._emit_closed_async()
             return
         reply({"@type": "error", "code": 400, "message": f"Unhandled fake request: {req_type}"})
 
@@ -683,6 +710,7 @@ def test_login_phone_otp_and_idempotent_cancel(tmp_path: Path) -> None:
         )
         assert _obj(pipe.recv_terminal(4)[0]["ok"])["account"] == {"id": "5566", "name": "PhoneUser"}
         assert seen_codes == ["00421"]
+        assert fake.created_clients == EXPECTED_REV_2
 
         pipe.send({"id": 5, "op": "login", "flow": "f_ph", "event": "cancel", "rev": 3})
         assert pipe.recv_terminal(5)[0] == {"id": 5, "ok": {"cancelled": True}}
@@ -1345,3 +1373,189 @@ def test_start_pipelines_add_proxy_without_deadlock_and_propagates_proxy_error(t
         pipe_err.recv_terminal(2)
     finally:
         pipe_err.close()
+
+
+def _make_qr_to_phone_fake(
+    expected_secret: str,
+    expected_otp_len: int,
+) -> tuple[FakeTdTransport, list[str]]:
+    fake = FakeTdTransport()
+    seen_phones: list[str] = []
+
+    def handle_qr(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=QR_INITIAL",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_phone(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        phone = str(req.get("phone_number") or "")
+        seen_phones.append(phone)
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitCode",
+                    "code_info": {
+                        "@type": "authenticationCodeInfo",
+                        "phone_number": phone,
+                        "type": {"@type": "authenticationCodeTypeTelegramMessage", "length": expected_otp_len},
+                        "next_type": {"@type": "authenticationCodeTypeSms", "length": expected_otp_len},
+                    },
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_resend(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitCode",
+                    "code_info": {
+                        "@type": "authenticationCodeInfo",
+                        "type": {"@type": "authenticationCodeTypeSms", "length": expected_otp_len},
+                    },
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_code(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        if str(req.get("code") or "") != "54321":
+            return {"@type": "error", "code": 400, "message": "PHONE_CODE_INVALID"}
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateWaitPassword", "password_hint": "solen-hint"},
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_pwd(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        if str(req.get("password") or "") != expected_secret:
+            return {"@type": "error", "code": 400, "message": "PASSWORD_HASH_INVALID"}
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateReady"},
+            }
+        )
+        return {"@type": "ok"}
+
+    fake.handlers["requestQrCodeAuthentication"] = handle_qr
+    fake.handlers["setAuthenticationPhoneNumber"] = handle_phone
+    fake.handlers["resendAuthenticationCode"] = handle_resend
+    fake.handlers["checkAuthenticationCode"] = handle_code
+    fake.handlers["checkAuthenticationPassword"] = handle_pwd
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": 8899, "first_name": "ResetOk"}
+    return fake, seen_phones
+
+
+def test_login_qr_to_phone_reset_resend_change_phone_and_2fa(tmp_path: Path) -> None:
+    expected_secret = "  " + "two-step pass" + "  "
+    expected_otp_len = 5
+    expected_clients_after_change = 3
+    fake, seen_phones = _make_qr_to_phone_fake(expected_secret, expected_otp_len)
+
+    pipe, _ = _open_pipe(fake, tmp_path / "qr2phone", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_r", "event": "open", "proxy": ""})
+        assert _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])["rev"] == 1
+        assert fake.created_clients == 1
+
+        pipe.send(
+            {"id": 2, "op": "login", "flow": "f_r", "event": "submit", "rev": 1, "action": "use_phone", "values": {}}
+        )
+        assert _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])["rev"] == EXPECTED_REV_2
+
+        # 1. 从 QR 切手机号：重置临时客户端回到 WaitPhoneNumber，不触发 400 unexpected
+        pipe.send(
+            {
+                "id": 3,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": 2,
+                "action": "send_code",
+                "values": {"phone": "+8613800001111"},
+            }
+        )
+        v3 = _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])
+        assert fake.created_clients == EXPECTED_REV_2
+        otp_note = next(b for b in _items(v3["blocks"]) if b["type"] == "note")
+        assert "其他 Telegram 设备" in str(otp_note["text"])
+        otp_form = next(b for b in _items(v3["blocks"]) if b["type"] == "form")
+        assert _items(otp_form["fields"])[0]["length"] == expected_otp_len
+        assert any(a["id"] == "resend_code" for a in _items(v3["actions"]))
+
+        # 2. 重新发送验证码（切换为 SMS 通道且无 next_type）
+        pipe.send(
+            {"id": 4, "op": "login", "flow": "f_r", "event": "submit", "rev": 3, "action": "resend_code", "values": {}}
+        )
+        v4 = _obj(_obj(pipe.recv_terminal(4)[0]["ok"])["view"])
+        resent_note = next(b for b in _items(v4["blocks"]) if b["type"] == "note")
+        assert "已重新发送验证码" in str(resent_note["text"])
+        assert "短信" in str(resent_note["text"])
+        assert all(a["id"] != "resend_code" for a in _items(v4["actions"]))
+
+        # 3. 从 WaitCode 返回改手机号再次发送：再次重置临时客户端
+        pipe.send(
+            {"id": 5, "op": "login", "flow": "f_r", "event": "submit", "rev": 4, "action": "back_phone", "values": {}}
+        )
+        v5 = _obj(_obj(pipe.recv_terminal(5)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 6,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": v5["rev"],
+                "action": "send_code",
+                "values": {"phone": "+8613800002222"},
+            }
+        )
+        v6 = _obj(_obj(pipe.recv_terminal(6)[0]["ok"])["view"])
+        assert fake.created_clients == expected_clients_after_change
+        assert seen_phones == ["+8613800001111", "+8613800002222"]
+
+        # 4. 校验 OTP -> 进入 2FA（展示 password_hint 且保留密码首尾空格）-> 登录完成
+        pipe.send(
+            {
+                "id": 7,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": v6["rev"],
+                "action": "verify_code",
+                "values": {"code": "54321"},
+            }
+        )
+        v7 = _obj(_obj(pipe.recv_terminal(7)[0]["ok"])["view"])
+        hint_note = next(b for b in _items(v7["blocks"]) if b["type"] == "note")
+        assert "solen-hint" in str(hint_note["text"])
+
+        pipe.send(
+            {
+                "id": 8,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": v7["rev"],
+                "action": "verify_password",
+                "values": {"password": expected_secret},
+            }
+        )
+        assert _obj(pipe.recv_terminal(8)[0]["ok"])["account"] == {"id": "8899", "name": "ResetOk"}
+
+        pipe.send({"id": 9, "op": "shutdown"})
+        pipe.recv_terminal(9)
+    finally:
+        pipe.close()

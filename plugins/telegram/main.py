@@ -53,7 +53,9 @@ MAX_PAGE_SIZE = 100
 MIN_CHUNK_BYTES = 64 * 1024
 MAX_CHUNK_BYTES = 256 * 1024
 COPY_BUF_BYTES = 1024 * 1024
-OTP_MAX_LENGTH = 6
+OTP_MIN_LENGTH = 4
+OTP_DEFAULT_LENGTH = 6
+OTP_MAX_LENGTH = 12
 MIN_PORT = 1
 MAX_PORT = 65535
 ELLIPSIS_BYTES = 3
@@ -1411,6 +1413,79 @@ class _LoginFlowState:
     last_qr_link: str = ""
     phone: str = ""
     password_hint: str = ""
+    code_type: str = ""
+    next_code_type: str = ""
+    code_length: int = OTP_DEFAULT_LENGTH
+
+
+_OTP_CHANNEL_HINTS: dict[str, tuple[str, str, str]] = {
+    "authenticationCodeTypeTelegramMessage": (
+        "验证码已发送至你已登录的其他 Telegram 设备（请查看 Telegram 官方服务通知）。",
+        "驗證碼已傳送至你已登入的其他 Telegram 裝置（請查看 Telegram 官方服務通知）。",
+        "A verification code has been sent to your other Telegram app (check Telegram service notifications).",
+    ),
+    "authenticationCodeTypeSms": (
+        "验证码已通过手机短信发送，请查收并输入。",
+        "驗證碼已透過手機簡訊傳送，請查收並輸入。",
+        "A verification code has been sent via SMS. Please check your messages.",
+    ),
+    "authenticationCodeTypeCall": (
+        "Telegram 正在通过语音电话播报验证码，请接听后输入。",
+        "Telegram 正在透過語音電話播報驗證碼，請接聽後輸入。",
+        "Telegram is calling your phone to read the verification code.",
+    ),
+    "authenticationCodeTypeFlashCall": (
+        "Telegram 正在通过闪拨来电发送验证码，请输入来电号码中的验证数字。",
+        "Telegram 正在透過閃撥來電傳送驗證碼，請輸入來電號碼中的驗證數字。",
+        "Telegram is placing a flash call. Enter the digits from the incoming phone number.",
+    ),
+    "authenticationCodeTypeMissedCall": (
+        "Telegram 正在通过未接来电发送验证码，请输入来电号码末尾的验证数字。",
+        "Telegram 正在透過未接來電傳送驗證碼，請輸入來電號碼末尾的驗證數字。",
+        "Telegram is placing a missed call. Enter the last digits of the incoming phone number.",
+    ),
+    "authenticationCodeTypeFragment": (
+        "验证码已发送至 Fragment 平台，请在 Fragment 查看并输入。",
+        "驗證碼已傳送至 Fragment 平台，請在 Fragment 查看並輸入。",
+        "A verification code has been sent via Fragment.",
+    ),
+    "authenticationCodeTypeFirebaseAndroid": (
+        "验证码已通过手机短信发送，请查收并输入。",
+        "驗證碼已透過手機簡訊傳送，請查收並輸入。",
+        "A verification code has been sent via SMS. Please check your messages.",
+    ),
+    "authenticationCodeTypeFirebaseIos": (
+        "验证码已通过手机短信发送，请查收并输入。",
+        "驗證碼已透過手機簡訊傳送，請查收並輸入。",
+        "A verification code has been sent via SMS. Please check your messages.",
+    ),
+}
+_OTP_DEFAULT_HINT: tuple[str, str, str] = (
+    "验证码已发送，请查看已登录的 Telegram 客户端或手机短信。",
+    "驗證碼已傳送，請查看已登入的 Telegram 用戶端或手機簡訊。",
+    "A verification code has been sent. Check your Telegram app or SMS.",
+)
+
+
+def _update_flow_code_info(flow: _LoginFlowState, state: Mapping[str, object]) -> None:
+    code_info = _as_dict(state.get("code_info"))
+    cur_type = _as_dict(code_info.get("type"))
+    next_type = _as_dict(code_info.get("next_type"))
+    flow.code_type = _as_str(cur_type.get("@type"))
+    flow.next_code_type = _as_str(next_type.get("@type"))
+    raw_len = _as_int(cur_type.get("length"), 0)
+    flow.code_length = raw_len if OTP_MIN_LENGTH <= raw_len <= OTP_MAX_LENGTH else OTP_DEFAULT_LENGTH
+
+
+def _otp_delivery_hint(code_type: str, *, resent: bool = False) -> tuple[str, str, str]:
+    zh_hans, zh_hant, en = _OTP_CHANNEL_HINTS.get(code_type, _OTP_DEFAULT_HINT)
+    if not resent:
+        return zh_hans, zh_hant, en
+    return (
+        f"已重新发送验证码。{zh_hans}",
+        f"已重新傳送驗證碼。{zh_hant}",
+        f"Verification code resent. {en}",
+    )
 
 
 @dataclass
@@ -1514,6 +1589,32 @@ class TelegramService:
         api_id, api_hash = _resolve_credentials(settings_snapshot)
         with self._init_lock:
             return self._start_client_locked(ctx, api_id, api_hash, initial_proxy_hint)
+
+    def _reset_ephemeral_login_client(self, ctx: solen_plugin.Context) -> TdClient:
+        """在临时 `login` 槽内关闭旧客户端、清空临时 `db/` 并重启至 `authorizationStateWaitPhoneNumber`。"""
+        with self._state_lock:
+            if self._shutting_down:
+                raise solen_plugin.CancelledError
+            role = ctx.session_role or self._session_role
+            if role != "login":
+                solen_plugin.fail("other", "仅临时登录槽允许重置认证状态机")
+            settings_snapshot = dict(ctx.settings or self._settings)
+            data_dir = ctx.data_dir or self._data_dir
+
+        api_id, api_hash = _resolve_credentials(settings_snapshot)
+        with self._init_lock:
+            with self._state_lock:
+                if self._shutting_down:
+                    raise solen_plugin.CancelledError
+                old_client = self._client
+                self._client = None
+                self._me_cache = None
+            if old_client is not None:
+                old_client.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
+            db_dir = Path(data_dir) / "db"
+            if db_dir.exists():
+                shutil.rmtree(db_dir, ignore_errors=True)
+            return self._start_client_locked(ctx, api_id, api_hash, None)
 
     def _start_client_locked(
         self,
@@ -1706,7 +1807,7 @@ class TelegramService:
                 flow.last_qr_link = link
                 return self._render_qr_view(flow, link)
             return {"pending": True}
-        if stype == "authorizationStateWaitPhoneNumber":
+        if stype == "authorizationStateWaitPhoneNumber" and flow.mode == "qr":
             return self._enter_qr_mode(client, flow, flow_id, ctx)
         return {"pending": True}
 
@@ -1716,17 +1817,16 @@ class TelegramService:
         values = _as_dict(req.get("values"))
         client = self._ensure_client(ctx)
 
-        if action == "use_phone":
+        if action in {"use_phone", "back_phone"}:
             flow.mode = "phone"
             return self._render_phone_view(flow)
         if action == "use_qr":
             flow.mode = "qr"
             return self._enter_qr_mode(client, flow, flow_id, ctx)
-        if action == "back_phone":
-            flow.mode = "phone"
-            return self._render_phone_view(flow)
         if action == "send_code":
             return self._submit_phone(client, flow, flow_id, _as_str(values.get("phone")).strip(), ctx)
+        if action == "resend_code":
+            return self._resend_otp(client, flow, ctx)
         if action == "verify_code":
             return self._submit_otp(client, flow, flow_id, _as_str(values.get("code")).strip(), ctx)
         if action == "verify_password":
@@ -1745,6 +1845,28 @@ class TelegramService:
             solen_plugin.fail("other", f"登录视图版本不匹配（期望 {flow.rev}，收到 {rev}）")
         return flow
 
+    def _request_qr_auth(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+    ) -> tuple[TdClient, dict[str, object], str | None]:
+        prev = client.auth_state
+        if _as_str(prev.get("@type")) != "authorizationStateWaitPhoneNumber" and ctx.session_role == "login":
+            client = self._reset_ephemeral_login_client(ctx)
+            prev = client.auth_state
+        try:
+            client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []}, ctx=ctx)
+        except TdCallError as err:
+            if "unexpected" not in err.message.lower() or ctx.session_role != "login":
+                return client, prev, err.message
+            client = self._reset_ephemeral_login_client(ctx)
+            prev = client.auth_state
+            try:
+                client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []}, ctx=ctx)
+            except TdCallError as retry_err:
+                return client, prev, retry_err.message
+        return client, prev, None
+
     def _enter_qr_mode(
         self,
         client: TdClient,
@@ -1759,11 +1881,10 @@ class TelegramService:
                 flow.mode = "qr"
                 flow.last_qr_link = existing_link
                 return self._render_qr_view(flow, existing_link)
-        try:
-            client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []}, ctx=ctx)
-        except TdCallError as err:
+        client, prev, err_msg = self._request_qr_auth(client, ctx)
+        if err_msg is not None:
             flow.mode = "phone"
-            return self._render_phone_view(flow, error_msg=f"获取登录二维码失败，可改用手机号登录：{err.message}")
+            return self._render_phone_view(flow, error_msg=f"获取登录二维码失败，可改用手机号登录：{err_msg}")
         state = client.wait_auth_change(prev, timeout=10.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
@@ -1788,6 +1909,8 @@ class TelegramService:
         ctx: solen_plugin.Context,
     ) -> dict[str, object]:
         flow.phone = phone
+        if client.auth_state_type != "authorizationStateWaitPhoneNumber" and ctx.session_role == "login":
+            client = self._reset_ephemeral_login_client(ctx)
         prev = client.auth_state
         try:
             client.call({"@type": "setAuthenticationPhoneNumber", "phone_number": phone}, ctx=ctx)
@@ -1801,8 +1924,31 @@ class TelegramService:
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
         if stype == "authorizationStateWaitCode":
+            _update_flow_code_info(flow, state)
             return self._render_otp_view(flow)
         return self._render_phone_view(flow, error_msg="未能发送验证码，请检查手机号格式（含国际区号）后重试")
+
+    def _resend_otp(
+        self,
+        client: TdClient,
+        flow: _LoginFlowState,
+        ctx: solen_plugin.Context,
+    ) -> dict[str, object]:
+        prev = client.auth_state
+        try:
+            client.call(
+                {
+                    "@type": "resendAuthenticationCode",
+                    "reason": {"@type": "resendCodeReasonUserRequest"},
+                },
+                ctx=ctx,
+            )
+        except TdCallError as err:
+            return self._render_otp_view(flow, error_msg=f"重新发送验证码失败：{err.message}")
+        state = client.wait_auth_change(prev, timeout=5.0)
+        if _as_str(state.get("@type")) == "authorizationStateWaitCode":
+            _update_flow_code_info(flow, state)
+        return self._render_otp_view(flow, resent=True)
 
     def _submit_otp(
         self,
@@ -1877,12 +2023,18 @@ class TelegramService:
                     },
                     {
                         "type": "note",
-                        "text": "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；过期后会自动刷新。",
+                        "text": (
+                            "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；"
+                            "过期后会自动刷新。身边无手机设备时，可点击下方「使用手机号登录」。"
+                        ),
                         "text_i18n": _i18n(
-                            "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；过期后会自动刷新。",
-                            "開啟手機 Telegram → 設定 → 裝置 → 連結桌面裝置，掃描上方二維碼；過期後會自動重新整理。",
+                            "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；"
+                            "过期后会自动刷新。身边无手机设备时，可点击下方「使用手机号登录」。",
+                            "開啟手機 Telegram → 設定 → 裝置 → 連結桌面裝置，掃描上方二維碼；"
+                            "過期後會自動重新整理。身邊無手機裝置時，可點擊下方「使用手機號碼登入」。",
                             "Open Telegram on your phone -> Settings -> Devices -> Link Desktop Device. "
-                            "The QR code refreshes automatically when expired.",
+                            "The QR code refreshes automatically. "
+                            "If your phone is not nearby, click 'Sign in with phone number' below.",
                         ),
                     },
                 ],
@@ -1949,23 +2101,20 @@ class TelegramService:
             }
         }
 
-    def _render_otp_view(self, flow: _LoginFlowState, *, error_msg: str | None = None) -> dict[str, object]:
+    def _render_otp_view(
+        self,
+        flow: _LoginFlowState,
+        *,
+        error_msg: str | None = None,
+        resent: bool = False,
+    ) -> dict[str, object]:
         flow.rev += 1
         blocks: list[dict[str, object]] = []
         if error_msg:
             blocks.append({"type": "note", "text": _multiline_note(error_msg), "tone": "error"})
         else:
-            blocks.append(
-                {
-                    "type": "note",
-                    "text": "验证码已发送至你的 Telegram 客户端或短信，请输入收到的数字验证码。",
-                    "text_i18n": _i18n(
-                        "验证码已发送至你的 Telegram 客户端或短信，请输入收到的数字验证码。",
-                        "驗證碼已傳送至你的 Telegram 用戶端或簡訊，請輸入收到的數字驗證碼。",
-                        "A verification code was sent to your Telegram app or via SMS. Enter it below.",
-                    ),
-                }
-            )
+            zh_hans, zh_hant, en = _otp_delivery_hint(flow.code_type, resent=resent)
+            blocks.append({"type": "note", "text": zh_hans, "text_i18n": _i18n(zh_hans, zh_hant, en)})
         blocks.append(
             {
                 "type": "form",
@@ -1975,10 +2124,35 @@ class TelegramService:
                         "key": "code",
                         "label": "验证码",
                         "label_i18n": _i18n("验证码", "驗證碼", "Verification code"),
-                        "length": OTP_MAX_LENGTH,
+                        "length": flow.code_length,
                         "required": True,
                     }
                 ],
+            }
+        )
+        actions: list[dict[str, object]] = [
+            {
+                "id": "verify_code",
+                "label": "验证并登录",
+                "label_i18n": _i18n("验证并登录", "驗證並登入", "Verify"),
+                "send": ["code"],
+            },
+        ]
+        if flow.next_code_type:
+            actions.append(
+                {
+                    "id": "resend_code",
+                    "label": "重新发送验证码",
+                    "label_i18n": _i18n("重新发送验证码", "重新傳送驗證碼", "Resend code"),
+                    "send": [],
+                }
+            )
+        actions.append(
+            {
+                "id": "back_phone",
+                "label": "返回修改手机号",
+                "label_i18n": _i18n("返回修改手机号", "返回修改手機號碼", "Change phone"),
+                "send": [],
             }
         )
         return {
@@ -1987,20 +2161,7 @@ class TelegramService:
                 "title": "输入验证码",
                 "title_i18n": _i18n("输入验证码", "輸入驗證碼", "Enter verification code"),
                 "blocks": blocks,
-                "actions": [
-                    {
-                        "id": "verify_code",
-                        "label": "验证并登录",
-                        "label_i18n": _i18n("验证并登录", "驗證並登入", "Verify"),
-                        "send": ["code"],
-                    },
-                    {
-                        "id": "back_phone",
-                        "label": "返回修改手机号",
-                        "label_i18n": _i18n("返回修改手机号", "返回修改手機號碼", "Change phone"),
-                        "send": [],
-                    },
-                ],
+                "actions": actions,
             }
         }
 
