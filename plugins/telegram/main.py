@@ -377,8 +377,13 @@ def _system_version() -> str:
 
 
 def _resolve_credentials(settings: Mapping[str, object]) -> tuple[int, str]:
-    raw_id = _as_str(settings.get("api_id")).strip() or os.environ.get("SOLEN_TELEGRAM_API_ID", "").strip()
-    raw_hash = _as_str(settings.get("api_hash")).strip() or os.environ.get("SOLEN_TELEGRAM_API_HASH", "").strip()
+    set_id = _as_str(settings.get("api_id")).strip()
+    set_hash = _as_str(settings.get("api_hash")).strip()
+    if set_id or set_hash:
+        raw_id, raw_hash = set_id, set_hash
+    else:
+        raw_id = os.environ.get("SOLEN_TELEGRAM_API_ID", "").strip()
+        raw_hash = os.environ.get("SOLEN_TELEGRAM_API_HASH", "").strip()
     if not raw_id and not raw_hash:
         return DEFAULT_API_ID, DEFAULT_API_HASH
     if not raw_id or not raw_hash:
@@ -1474,7 +1479,32 @@ def _update_flow_code_info(flow: _LoginFlowState, state: Mapping[str, object]) -
     flow.code_type = _as_str(cur_type.get("@type"))
     flow.next_code_type = _as_str(next_type.get("@type"))
     raw_len = _as_int(cur_type.get("length"), 0)
-    flow.code_length = raw_len if OTP_MIN_LENGTH <= raw_len <= OTP_MAX_LENGTH else OTP_DEFAULT_LENGTH
+    if raw_len > OTP_MAX_LENGTH:
+        flow.code_length = OTP_MAX_LENGTH
+    elif raw_len >= OTP_MIN_LENGTH:
+        flow.code_length = raw_len
+    elif flow.code_type == "authenticationCodeTypeFlashCall":
+        flow.code_length = OTP_MAX_LENGTH
+    else:
+        flow.code_length = OTP_DEFAULT_LENGTH
+
+
+def _rmtree_with_retry(path: Path) -> None:
+    max_attempts = 5
+    last_err: OSError | None = None
+    for attempt in range(max_attempts):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+        except OSError as err:
+            last_err = err
+            if attempt + 1 < max_attempts:
+                time.sleep(0.05)
+        else:
+            return
+    if path.exists():
+        solen_plugin.fail("other", f"重置临时登录状态目录失败：{last_err}")
 
 
 def _otp_delivery_hint(code_type: str, *, resent: bool = False) -> tuple[str, str, str]:
@@ -1527,6 +1557,7 @@ class TelegramService:
         self._init_lock = threading.Lock()
         self._client: TdClient | None = None
         self._starting_client: TdClient | None = None
+        self._closing_client: TdClient | None = None
         self._shutting_down = False
         self._data_dir = ""
         self._cache_dir = ""
@@ -1560,13 +1591,15 @@ class TelegramService:
             client.apply_proxy(update.proxy, timeout=TD_CONTROL_PROXY_TIMEOUT_SECONDS)
 
     def handle_shutdown(self) -> None:
-        """响应宿主 `op: "shutdown"` 或断连，立即中断启动中或运行中客户端并等待 `authorizationStateClosed`。"""
+        """响应宿主 `op: "shutdown"` 或断连，立即中断启动中、关闭中或运行中客户端并等待 `authorizationStateClosed`。"""
         with self._state_lock:
             self._shutting_down = True
             client = self._client
             starting = self._starting_client
+            closing = self._closing_client
             self._client = None
             self._starting_client = None
+            self._closing_client = None
             self._login_flows.clear()
             self._browse_flows.clear()
             self._me_cache = None
@@ -1575,6 +1608,8 @@ class TelegramService:
             client.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
         if starting is not None and starting is not client:
             starting.close(timeout=min(1.0, TD_CLOSE_TIMEOUT_SECONDS))
+        if closing is not None and closing not in {client, starting}:
+            closing.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
 
     def _ensure_client(self, ctx: solen_plugin.Context, *, initial_proxy_hint: str | None = None) -> TdClient:
         if ctx.session_role == "quick":
@@ -1608,12 +1643,16 @@ class TelegramService:
                     raise solen_plugin.CancelledError
                 old_client = self._client
                 self._client = None
+                self._closing_client = old_client
                 self._me_cache = None
-            if old_client is not None:
-                old_client.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
-            db_dir = Path(data_dir) / "db"
-            if db_dir.exists():
-                shutil.rmtree(db_dir, ignore_errors=True)
+            try:
+                if old_client is not None:
+                    old_client.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
+            finally:
+                with self._state_lock:
+                    if self._closing_client is old_client:
+                        self._closing_client = None
+            _rmtree_with_retry(Path(data_dir) / "db")
             return self._start_client_locked(ctx, api_id, api_hash, None)
 
     def _start_client_locked(
@@ -1801,7 +1840,7 @@ class TelegramService:
         if stype == "authorizationStateWaitPassword":
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
-        if stype == "authorizationStateWaitOtherDeviceConfirmation":
+        if stype == "authorizationStateWaitOtherDeviceConfirmation" and flow.mode == "qr":
             link = _as_str(state.get("link")).strip()
             if link and link != flow.last_qr_link:
                 flow.last_qr_link = link
@@ -1845,9 +1884,10 @@ class TelegramService:
             solen_plugin.fail("other", f"登录视图版本不匹配（期望 {flow.rev}，收到 {rev}）")
         return flow
 
-    def _request_qr_auth(
+    def _call_wait_phone_auth(
         self,
         client: TdClient,
+        request: Mapping[str, object],
         ctx: solen_plugin.Context,
     ) -> tuple[TdClient, dict[str, object], str | None]:
         prev = client.auth_state
@@ -1855,17 +1895,39 @@ class TelegramService:
             client = self._reset_ephemeral_login_client(ctx)
             prev = client.auth_state
         try:
-            client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []}, ctx=ctx)
+            client.call(request, ctx=ctx)
         except TdCallError as err:
             if "unexpected" not in err.message.lower() or ctx.session_role != "login":
                 return client, prev, err.message
             client = self._reset_ephemeral_login_client(ctx)
             prev = client.auth_state
             try:
-                client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []}, ctx=ctx)
+                client.call(request, ctx=ctx)
             except TdCallError as retry_err:
                 return client, prev, retry_err.message
         return client, prev, None
+
+    def _resume_terminal_or_qr_state(
+        self,
+        client: TdClient,
+        flow: _LoginFlowState,
+        flow_id: str,
+        ctx: solen_plugin.Context,
+    ) -> dict[str, object] | None:
+        state = client.auth_state
+        stype = _as_str(state.get("@type"))
+        if stype == "authorizationStateReady":
+            return self._finish_login(client, flow_id, ctx)
+        if stype == "authorizationStateWaitPassword":
+            flow.password_hint = _as_str(state.get("password_hint"))
+            return self._render_password_view(flow)
+        if stype == "authorizationStateWaitOtherDeviceConfirmation":
+            existing_link = _as_str(state.get("link")).strip()
+            if existing_link:
+                flow.mode = "qr"
+                flow.last_qr_link = existing_link
+                return self._render_qr_view(flow, existing_link)
+        return None
 
     def _enter_qr_mode(
         self,
@@ -1874,14 +1936,14 @@ class TelegramService:
         flow_id: str,
         ctx: solen_plugin.Context,
     ) -> dict[str, object]:
-        prev = client.auth_state
-        if _as_str(prev.get("@type")) == "authorizationStateWaitOtherDeviceConfirmation":
-            existing_link = _as_str(prev.get("link")).strip()
-            if existing_link:
-                flow.mode = "qr"
-                flow.last_qr_link = existing_link
-                return self._render_qr_view(flow, existing_link)
-        client, prev, err_msg = self._request_qr_auth(client, ctx)
+        resumed = self._resume_terminal_or_qr_state(client, flow, flow_id, ctx)
+        if resumed is not None:
+            return resumed
+        client, prev, err_msg = self._call_wait_phone_auth(
+            client,
+            {"@type": "requestQrCodeAuthentication", "other_user_ids": []},
+            ctx,
+        )
         if err_msg is not None:
             flow.mode = "phone"
             return self._render_phone_view(flow, error_msg=f"获取登录二维码失败，可改用手机号登录：{err_msg}")
@@ -1909,13 +1971,13 @@ class TelegramService:
         ctx: solen_plugin.Context,
     ) -> dict[str, object]:
         flow.phone = phone
-        if client.auth_state_type != "authorizationStateWaitPhoneNumber" and ctx.session_role == "login":
-            client = self._reset_ephemeral_login_client(ctx)
-        prev = client.auth_state
-        try:
-            client.call({"@type": "setAuthenticationPhoneNumber", "phone_number": phone}, ctx=ctx)
-        except TdCallError as err:
-            return self._render_phone_view(flow, error_msg=f"手机号提交失败：{err.message}")
+        client, prev, err_msg = self._call_wait_phone_auth(
+            client,
+            {"@type": "setAuthenticationPhoneNumber", "phone_number": phone},
+            ctx,
+        )
+        if err_msg is not None:
+            return self._render_phone_view(flow, error_msg=f"手机号提交失败：{err_msg}")
         state = client.wait_auth_change(prev, timeout=15.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":

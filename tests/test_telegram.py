@@ -113,15 +113,14 @@ class FakeTdTransport:
             self._dispatch_request(q_cid, q_req)
 
     def _check_auth_precondition(self, req_type: str) -> dict[str, object] | None:
-        if (
-            req_type in {"requestQrCodeAuthentication", "setAuthenticationPhoneNumber"}
-            and self._auth_state_type != "authorizationStateWaitPhoneNumber"
-        ):
-            return {"@type": "error", "code": 400, "message": f"Call to {req_type} unexpected"}
-        if (
-            req_type in {"checkAuthenticationCode", "resendAuthenticationCode"}
-            and self._auth_state_type != "authorizationStateWaitCode"
-        ):
+        required_state = {
+            "requestQrCodeAuthentication": "authorizationStateWaitPhoneNumber",
+            "setAuthenticationPhoneNumber": "authorizationStateWaitPhoneNumber",
+            "checkAuthenticationCode": "authorizationStateWaitCode",
+            "resendAuthenticationCode": "authorizationStateWaitCode",
+            "checkAuthenticationPassword": "authorizationStateWaitPassword",
+        }.get(req_type)
+        if required_state is not None and self._auth_state_type != required_state:
             return {"@type": "error", "code": 400, "message": f"Call to {req_type} unexpected"}
         return None
 
@@ -1559,3 +1558,172 @@ def test_login_qr_to_phone_reset_resend_change_phone_and_2fa(tmp_path: Path) -> 
         pipe.recv_terminal(9)
     finally:
         pipe.close()
+
+
+def _assert_otp_code_length(tmp_path: Path, name: str, code_type_obj: dict[str, object], expected_len: int) -> None:
+    fake = FakeTdTransport()
+    fake.handlers["requestQrCodeAuthentication"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "NO_QR"}
+
+    def handle_phone(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitCode",
+                    "code_info": {"@type": "authenticationCodeInfo", "type": code_type_obj},
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    fake.handlers["setAuthenticationPhoneNumber"] = handle_phone
+    pipe, _ = _open_pipe(fake, tmp_path / name, _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_len", "event": "open", "proxy": ""})
+        v1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 2,
+                "op": "login",
+                "flow": "f_len",
+                "event": "submit",
+                "rev": v1["rev"],
+                "action": "send_code",
+                "values": {"phone": "+8613800004444"},
+            }
+        )
+        v2 = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
+        otp_form = next(b for b in _items(v2["blocks"]) if b["type"] == "form")
+        assert _items(otp_form["fields"])[0]["length"] == expected_len
+        pipe.send({"id": 3, "op": "shutdown"})
+        pipe.recv_terminal(3)
+    finally:
+        pipe.close()
+
+
+def test_review_edge_cases_flashcall_creds_layering_and_account_slot_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. OTP length 边界：FlashCall 无 length -> 12、过长 15 -> 12、过短 3 -> 默认 6
+    _assert_otp_code_length(
+        tmp_path, "len-flash", {"@type": "authenticationCodeTypeFlashCall", "pattern": "*"}, tg_mod.OTP_MAX_LENGTH
+    )
+    _assert_otp_code_length(
+        tmp_path, "len-hi", {"@type": "authenticationCodeTypeSms", "length": 15}, tg_mod.OTP_MAX_LENGTH
+    )
+    _assert_otp_code_length(
+        tmp_path, "len-lo", {"@type": "authenticationCodeTypeSms", "length": 3}, tg_mod.OTP_DEFAULT_LENGTH
+    )
+
+    # 2. 设置层半填不得静默混配环境变量层凭据
+    monkeypatch.setenv("SOLEN_TELEGRAM_API_ID", "99999")
+    monkeypatch.setenv("SOLEN_TELEGRAM_API_HASH", "envhashvalue")
+    fake_mix = FakeTdTransport()
+    pipe_mix, _ = _open_pipe(
+        fake_mix, tmp_path / "mixcred", _HelloOpts(role="login", account_id=None, settings={"api_id": "12345"})
+    )
+    try:
+        pipe_mix.send({"id": 1, "op": "login", "flow": "f_mix", "event": "open", "proxy": ""})
+        err_mix = _obj(pipe_mix.recv_terminal(1)[0]["error"])
+        assert "API" in str(err_mix["message"])
+        assert fake_mix.created_clients == 0
+        pipe_mix.send({"id": 2, "op": "shutdown"})
+        pipe_mix.recv_terminal(2)
+    finally:
+        pipe_mix.close()
+
+    # 3. WaitCode -> back_phone -> use_qr 切回扫码应触发临时客户端重置
+    _assert_wait_code_to_qr_reset(tmp_path)
+
+
+def _assert_wait_code_to_qr_reset(tmp_path: Path) -> None:
+    fake, _ = _make_qr_to_phone_fake("secret", 5)
+    pipe, _ = _open_pipe(fake, tmp_path / "code2qr", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_q", "event": "open", "proxy": ""})
+        pipe.recv_terminal(1)
+        pipe.send(
+            {"id": 2, "op": "login", "flow": "f_q", "event": "submit", "rev": 1, "action": "use_phone", "values": {}}
+        )
+        pipe.recv_terminal(2)
+        pipe.send(
+            {
+                "id": 3,
+                "op": "login",
+                "flow": "f_q",
+                "event": "submit",
+                "rev": 2,
+                "action": "send_code",
+                "values": {"phone": "+8613800003333"},
+            }
+        )
+        v3 = _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 4,
+                "op": "login",
+                "flow": "f_q",
+                "event": "submit",
+                "rev": v3["rev"],
+                "action": "back_phone",
+                "values": {},
+            }
+        )
+        v4 = _obj(_obj(pipe.recv_terminal(4)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 5,
+                "op": "login",
+                "flow": "f_q",
+                "event": "submit",
+                "rev": v4["rev"],
+                "action": "use_qr",
+                "values": {},
+            }
+        )
+        v5 = _obj(_obj(pipe.recv_terminal(5)[0]["ok"])["view"])
+        assert _items(v5["blocks"])[0]["type"] == "qr"
+        expected_clients = 3
+        assert fake.created_clients == expected_clients
+        pipe.send({"id": 6, "op": "shutdown"})
+        pipe.recv_terminal(6)
+    finally:
+        pipe.close()
+
+
+def test_account_slot_never_resets_or_deletes_db(tmp_path: Path) -> None:
+    acct_tmp = tmp_path / "acct_guard"
+    db_file = acct_tmp / "data" / "db" / "td.binlog"
+    db_file.parent.mkdir(parents=True)
+    db_file.write_bytes(b"real-session")
+    fake_acct = FakeTdTransport(
+        initial_auth_state={"@type": "authorizationStateWaitOtherDeviceConfirmation", "link": "tg://login?token=KEEP"}
+    )
+    pipe_a, _ = _open_pipe(fake_acct, acct_tmp, _HelloOpts(role="account", account_id="7001"))
+    try:
+        pipe_a.send({"id": 1, "op": "login", "flow": "f_a", "event": "open", "proxy": ""})
+        pipe_a.recv_terminal(1)
+        pipe_a.send(
+            {"id": 2, "op": "login", "flow": "f_a", "event": "submit", "rev": 1, "action": "use_phone", "values": {}}
+        )
+        v_ph = _obj(_obj(pipe_a.recv_terminal(2)[0]["ok"])["view"])
+        pipe_a.send(
+            {
+                "id": 3,
+                "op": "login",
+                "flow": "f_a",
+                "event": "submit",
+                "rev": v_ph["rev"],
+                "action": "send_code",
+                "values": {"phone": "+8613800005555"},
+            }
+        )
+        v_err = _obj(_obj(pipe_a.recv_terminal(3)[0]["ok"])["view"])
+        assert _items(v_err["blocks"])[0]["tone"] == "error"
+        assert fake_acct.created_clients == 1
+        assert db_file.exists()
+        pipe_a.send({"id": 4, "op": "shutdown"})
+        pipe_a.recv_terminal(4)
+    finally:
+        pipe_a.close()
