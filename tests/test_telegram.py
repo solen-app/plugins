@@ -63,11 +63,15 @@ class FakeTdTransport:
     executed_requests: list[dict[str, object]] = field(default_factory=list)
     _inbox: queue.Queue[bytes] = field(default_factory=queue.Queue)
     _client_id: int = 0
+    _params_ready: bool = False
+    _pre_params_queue: list[tuple[int, dict[str, object]]] = field(default_factory=list)
 
     def create_client_id(self) -> int:
         """创建模拟客户端编号并推送初始 `WaitTdlibParameters` 事件。"""
         self.created_clients += 1
         self._client_id = self.created_clients
+        self._params_ready = False
+        self._pre_params_queue.clear()
         self.push_event(
             {
                 "@type": "updateAuthorizationState",
@@ -95,10 +99,13 @@ class FakeTdTransport:
         except queue.Empty:
             return None
 
-    def send(self, client_id: int, request: bytes) -> None:
-        """路由并响应异步 `td_send` 请求。"""
-        req = _obj(json.loads(request.decode("utf-8")))
-        self.sent_requests.append(req)
+    def _flush_pre_params_queue(self) -> None:
+        queued = list(self._pre_params_queue)
+        self._pre_params_queue.clear()
+        for q_cid, q_req in queued:
+            self._dispatch_request(q_cid, q_req)
+
+    def _dispatch_request(self, client_id: int, req: dict[str, object]) -> None:
         req_type = str(req.get("@type") or "")
         extra = req.get("@extra")
 
@@ -117,6 +124,7 @@ class FakeTdTransport:
             return
 
         if req_type == "setTdlibParameters":
+            self._params_ready = True
             reply({"@type": "ok"})
             self.push_event(
                 {
@@ -124,6 +132,7 @@ class FakeTdTransport:
                     "authorization_state": dict(self.initial_auth_state),
                 }
             )
+            self._flush_pre_params_queue()
             return
         if req_type in {"addProxy", "disableProxy", "loadChats", "cancelDownloadFile", "deleteFile"}:
             reply({"@type": "ok"})
@@ -144,6 +153,16 @@ class FakeTdTransport:
             threading.Thread(target=emit_closed, daemon=True).start()
             return
         reply({"@type": "error", "code": 400, "message": f"Unhandled fake request: {req_type}"})
+
+    def send(self, client_id: int, request: bytes) -> None:
+        """路由并响应异步 `td_send` 请求；还原真实 TDLib 行为，在 `setTdlibParameters` 前暂存代理请求不提前回包。"""
+        req = _obj(json.loads(request.decode("utf-8")))
+        self.sent_requests.append(req)
+        req_type = str(req.get("@type") or "")
+        if not self._params_ready and req_type in {"addProxy", "disableProxy"}:
+            self._pre_params_queue.append((client_id, req))
+            return
+        self._dispatch_request(client_id, req)
 
 
 class _LivePipe:
@@ -1275,3 +1294,54 @@ def test_resolve_large_msg_num_and_private_1v1_fallback(tmp_path: Path) -> None:
         pipe.recv_terminal(2)
     finally:
         pipe.close()
+
+
+def test_start_pipelines_add_proxy_without_deadlock_and_propagates_proxy_error(tmp_path: Path) -> None:
+    fake_ok = FakeTdTransport(initial_auth_state={"@type": "authorizationStateWaitPhoneNumber"})
+
+    def _on_qr(transport: FakeTdTransport, _req: dict[str, object]) -> dict[str, object]:
+        transport.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=proxied",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    fake_ok.handlers["requestQrCodeAuthentication"] = _on_qr
+    pipe_ok, _ = _open_pipe(
+        fake_ok,
+        tmp_path / "proxy-ok",
+        _HelloOpts(role="login", account_id=None, proxy="http://127.0.0.1:7897"),
+    )
+    try:
+        pipe_ok.send({"id": 1, "op": "login", "flow": "fp1", "event": "open", "proxy": "http://127.0.0.1:7897"})
+        resp, _ = pipe_ok.recv_terminal(1, timeout=5.0)
+        assert "ok" in resp
+        types = [str(r.get("@type")) for r in fake_ok.sent_requests]
+        assert types.index("addProxy") < types.index("setTdlibParameters")
+        pipe_ok.send({"id": 2, "op": "shutdown"})
+        pipe_ok.recv_terminal(2)
+    finally:
+        pipe_ok.close()
+
+    # addProxy 返回错误时应以 kind="proxy" 上抛并关闭回收客户端
+    fake_err = FakeTdTransport(initial_auth_state={"@type": "authorizationStateWaitPhoneNumber"})
+    fake_err.handlers["addProxy"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "Proxy rejected"}
+    pipe_err, _ = _open_pipe(
+        fake_err,
+        tmp_path / "proxy-err",
+        _HelloOpts(role="login", account_id=None, proxy="http://127.0.0.1:7897"),
+    )
+    try:
+        pipe_err.send({"id": 1, "op": "login", "flow": "fp2", "event": "open", "proxy": "http://127.0.0.1:7897"})
+        err_resp, _ = pipe_err.recv_terminal(1, timeout=5.0)
+        assert _obj(err_resp["error"])["kind"] == "proxy"
+        assert any(r.get("@type") == "close" for r in fake_err.sent_requests)
+        pipe_err.send({"id": 2, "op": "shutdown"})
+        pipe_err.recv_terminal(2)
+    finally:
+        pipe_err.close()

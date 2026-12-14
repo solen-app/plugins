@@ -735,10 +735,15 @@ class TdClient:
         self._recv_thread = threading.Thread(target=self._recv_loop, name="tdlib-recv", daemon=True)
         self._recv_thread.start()
 
+        proxy_pending: tuple[str, _PendingCall, object] | None = None
         try:
-            # 先发代理配置，避免 setTdlibParameters 连接 DC 时出现直连泄漏窗口
-            if config.proxy.strip():
-                self.apply_proxy(config.proxy, ctx=ctx)
+            # 先将 addProxy 非阻塞入队（TDLib 在收到 setTdlibParameters 前不会回包），
+            # 既消除连接 DC 的直连泄漏窗口，又避免启动期死锁超时
+            normalized_proxy = config.proxy.strip()
+            if normalized_proxy:
+                proxy_payload = parse_proxy_to_tdlib(normalized_proxy)
+                proxy_extra, proxy_waiter = self._send_call(proxy_payload, ctx=ctx)
+                proxy_pending = (proxy_extra, proxy_waiter, proxy_payload.get("@type"))
             else:
                 self._applied_proxy = ""
 
@@ -763,9 +768,20 @@ class TdClient:
                 timeout=TD_START_TIMEOUT_SECONDS,
                 ctx=ctx,
             )
+            if proxy_pending is not None:
+                proxy_extra, proxy_waiter, proxy_req_type = proxy_pending
+                try:
+                    self._await_call(proxy_req_type, proxy_extra, proxy_waiter, timeout=10.0, ctx=ctx)
+                except TdCallError as err:
+                    raise map_td_error(err, default_kind="proxy") from err
+                self._applied_proxy = normalized_proxy
+                proxy_pending = None
             self._started = True
             self.wait_auth_not_in({"", "authorizationStateWaitTdlibParameters"}, timeout=TD_START_TIMEOUT_SECONDS)
         except BaseException:
+            if proxy_pending is not None:
+                with self._seq_lock:
+                    self._pending.pop(proxy_pending[0], None)
             self.close(timeout=1.0)
             raise
 
@@ -800,14 +816,12 @@ class TdClient:
         with contextlib.suppress(Exception):
             self._transport.send(cid, raw)
 
-    def call(
+    def _send_call(
         self,
         request: Mapping[str, object],
         *,
-        timeout: float = TD_CALL_TIMEOUT_SECONDS,
         ctx: solen_plugin.Context | None = None,
-    ) -> dict[str, object]:
-        """发送带唯一 `@extra` 的请求并阻塞等待匹配的 TDLib 响应（支持 `ctx` 协作取消即时唤醒）。"""
+    ) -> tuple[str, _PendingCall]:
         if ctx is not None:
             ctx.check_cancelled()
         cid = self._client_id
@@ -830,7 +844,17 @@ class TdClient:
             with self._seq_lock:
                 self._pending.pop(extra, None)
             solen_plugin.fail("other", f"发送 TDLib 请求失败：{err}", cause=err)
+        return extra, waiter
 
+    def _await_call(
+        self,
+        req_type: object,
+        extra: str,
+        waiter: _PendingCall,
+        *,
+        timeout: float,
+        ctx: solen_plugin.Context | None = None,
+    ) -> dict[str, object]:
         signalled = waiter.event.wait(timeout=timeout)
         if not signalled or waiter.response is None:
             with self._seq_lock:
@@ -839,12 +863,23 @@ class TdClient:
                 ctx.check_cancelled()
             if self._stop.is_set():
                 raise solen_plugin.CancelledError
-            solen_plugin.fail("network", f"TDLib 请求 {request.get('@type')} 超时（{timeout:.0f} 秒）")
+            solen_plugin.fail("network", f"TDLib 请求 {req_type} 超时（{timeout:.0f} 秒）")
 
         resp = waiter.response
         if resp.get("@type") == "error":
             raise TdCallError(_as_int(resp.get("code")), _as_str(resp.get("message")))
         return resp
+
+    def call(
+        self,
+        request: Mapping[str, object],
+        *,
+        timeout: float = TD_CALL_TIMEOUT_SECONDS,
+        ctx: solen_plugin.Context | None = None,
+    ) -> dict[str, object]:
+        """发送带唯一 `@extra` 的请求并阻塞等待匹配的 TDLib 响应（支持 `ctx` 协作取消即时唤醒）。"""
+        extra, waiter = self._send_call(request, ctx=ctx)
+        return self._await_call(request.get("@type"), extra, waiter, timeout=timeout, ctx=ctx)
 
     def wait_auth_not_in(self, excluded: set[str], *, timeout: float) -> dict[str, object]:
         """等待 `authorizationState` 离开 `excluded` 集合或超时。"""
