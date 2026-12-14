@@ -10,6 +10,7 @@ import contextlib
 import importlib
 import json
 import os
+import platform
 import re
 import shutil
 import threading
@@ -27,6 +28,9 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "telegram"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
+
+DEFAULT_API_ID = 2040
+DEFAULT_API_HASH = "b18441a1ff607e10a989891a5462e627"
 
 MIN_QR_EXPIRES_SECONDS = 60
 QR_POLL_MS = 1500
@@ -356,13 +360,29 @@ def _candidate_td_message_ids(msg_num: int) -> list[int]:
     return [shifted, msg_num] if shifted != msg_num else [msg_num]
 
 
+def _system_version() -> str:
+    sys_name = platform.system().strip()
+    if sys_name == "Darwin":
+        mac_ver = platform.mac_ver()[0].strip()
+        return f"macOS {mac_ver}" if mac_ver else f"macOS {platform.release()}".strip()
+    if sys_name == "Windows":
+        win_ver = platform.version().strip()
+        return f"Windows {win_ver}" if win_ver else "Windows"
+    release = platform.release().strip()
+    if sys_name and release:
+        return f"{sys_name} {release}"
+    return sys_name or "Desktop"
+
+
 def _resolve_credentials(settings: Mapping[str, object]) -> tuple[int, str]:
     raw_id = _as_str(settings.get("api_id")).strip() or os.environ.get("SOLEN_TELEGRAM_API_ID", "").strip()
     raw_hash = _as_str(settings.get("api_hash")).strip() or os.environ.get("SOLEN_TELEGRAM_API_HASH", "").strip()
+    if not raw_id and not raw_hash:
+        return DEFAULT_API_ID, DEFAULT_API_HASH
     if not raw_id or not raw_hash:
         solen_plugin.fail(
             "other",
-            "未配置 Telegram API 凭据：请在插件设置中填写 Telegram API ID 与 API Hash 后重试",
+            "Telegram API 凭据未填写完整：请同时填写自定义 API ID 与 API Hash，或全部留空以使用内置凭据",
         )
     if not DIGITS_RE.match(raw_id) or int(raw_id) <= 0:
         solen_plugin.fail(
@@ -737,7 +757,7 @@ class TdClient:
                     "api_hash": config.api_hash,
                     "system_language_code": "en",
                     "device_model": "Solen Desktop",
-                    "system_version": "",
+                    "system_version": _system_version(),
                     "application_version": str(PLUGIN_VERSION),
                 },
                 timeout=TD_START_TIMEOUT_SECONDS,

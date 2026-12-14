@@ -55,22 +55,22 @@
   "settings": [
     {
       "key": "api_id",
-      "title": "Telegram API ID",
+      "title": "自定义 Telegram API ID（可选，留空使用内置凭据）",
       "title_i18n": {
-        "zh-Hans": "Telegram API ID",
-        "zh-Hant": "Telegram API ID",
-        "en": "Telegram API ID"
+        "zh-Hans": "自定义 Telegram API ID（可选，留空使用内置凭据）",
+        "zh-Hant": "自訂 Telegram API ID（選填，留空使用內建憑證）",
+        "en": "Custom Telegram API ID (optional; leave empty for built-in)"
       },
       "type": "string",
       "default": ""
     },
     {
       "key": "api_hash",
-      "title": "Telegram API Hash",
+      "title": "自定义 Telegram API Hash（可选，留空使用内置凭据）",
       "title_i18n": {
-        "zh-Hans": "Telegram API Hash",
-        "zh-Hant": "Telegram API Hash",
-        "en": "Telegram API Hash"
+        "zh-Hans": "自定义 Telegram API Hash（可选，留空使用内置凭据）",
+        "zh-Hant": "自訂 Telegram API Hash（選填，留空使用內建憑證）",
+        "en": "Custom Telegram API Hash (optional; leave empty for built-in)"
       },
       "type": "secret"
     },

@@ -303,10 +303,7 @@ def _open_pipe(
     return pipe, ack
 
 
-def test_manifest_compliance_quick_slot_zero_lock_and_missing_credentials(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
     manifest = _obj(json.loads(Path(tg_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
     assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
     assert manifest["min_solen_version"] == "0.7.0"
@@ -341,20 +338,63 @@ def test_manifest_compliance_quick_slot_zero_lock_and_missing_credentials(
     finally:
         pipe.close()
 
-    # 缺失凭据时明确报错
+
+def test_default_and_partial_credentials_and_system_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 留空时自动回退至内置默认 AppDesktop 凭据且 system_version 非空
     monkeypatch.delenv("SOLEN_TELEGRAM_API_ID", raising=False)
     monkeypatch.delenv("SOLEN_TELEGRAM_API_HASH", raising=False)
-    fake2 = FakeTdTransport()
-    pipe2, _ = _open_pipe(fake2, tmp_path / "nocred", _HelloOpts(role="login", account_id=None, settings={}))
+    fake_default = FakeTdTransport(initial_auth_state={"@type": "authorizationStateWaitPhoneNumber"})
+
+    def _on_req_qr(transport: FakeTdTransport, _req: dict[str, object]) -> dict[str, object]:
+        transport.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=def",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    fake_default.handlers["requestQrCodeAuthentication"] = _on_req_qr
+    pipe_def, _ = _open_pipe(fake_default, tmp_path / "defcred", _HelloOpts(role="login", account_id=None, settings={}))
     try:
-        pipe2.send({"id": 1, "op": "login", "flow": "f0", "event": "open", "proxy": ""})
-        err_resp, _ = pipe2.recv_terminal(1)
-        assert "API" in str(_obj(err_resp["error"])["message"])
-        assert fake2.created_clients == 0
-        pipe2.send({"id": 2, "op": "shutdown"})
-        pipe2.recv_terminal(2)
+        pipe_def.send({"id": 1, "op": "login", "flow": "f_def", "event": "open", "proxy": ""})
+        ok_resp, _ = pipe_def.recv_terminal(1)
+        assert "ok" in ok_resp
+        assert fake_default.created_clients == 1
+        params_req = next(r for r in fake_default.sent_requests if r.get("@type") == "setTdlibParameters")
+        assert params_req["api_id"] == tg_mod.DEFAULT_API_ID
+        assert params_req["api_hash"] == tg_mod.DEFAULT_API_HASH
+        sys_ver = params_req["system_version"]
+        assert isinstance(sys_ver, str)
+        assert sys_ver.strip() != ""
+        pipe_def.send({"id": 2, "op": "shutdown"})
+        pipe_def.recv_terminal(2)
     finally:
-        pipe2.close()
+        pipe_def.close()
+
+    # 半填凭据（只填 api_id 或只填 api_hash）时明确报错且不启动 TDLib
+    for partial_settings in ({"api_id": "123456"}, {"api_hash": "abc123"}):
+        fake2 = FakeTdTransport()
+        pipe2, _ = _open_pipe(
+            fake2,
+            tmp_path / f"partial-{len(partial_settings)}-{next(iter(partial_settings))}",
+            _HelloOpts(role="login", account_id=None, settings=partial_settings),
+        )
+        try:
+            pipe2.send({"id": 1, "op": "login", "flow": "f0", "event": "open", "proxy": ""})
+            err_resp, _ = pipe2.recv_terminal(1)
+            assert "API" in str(_obj(err_resp["error"])["message"])
+            assert fake2.created_clients == 0
+            pipe2.send({"id": 2, "op": "shutdown"})
+            pipe2.recv_terminal(2)
+        finally:
+            pipe2.close()
 
 
 def test_proxy_nested_add_dynamic_control_and_logout_wait_closed(tmp_path: Path) -> None:

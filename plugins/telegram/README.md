@@ -11,4 +11,4 @@
 
 ## 凭据配置
 
-按 [Telegram API 条款](https://core.telegram.org/api/terms)，本插件源码与默认值不包含任何硬编码测试凭据。使用前请在插件设置中填写你通过 [my.telegram.org](https://my.telegram.org) 申请的 `Telegram API ID` 与 `Telegram API Hash`（本地开发联调亦可通过环境变量 `SOLEN_TELEGRAM_API_ID` 与 `SOLEN_TELEGRAM_API_HASH` 覆盖）。
+本插件默认内置桌面端 Telegram API 凭据，设置项留空即可直接扫码或通过验证码登录。如需使用自申请凭据，可在插件设置中同时填写通过 [my.telegram.org](https://my.telegram.org) 申请的自定义 `Telegram API ID` 与 `Telegram API Hash` 覆盖（亦可通过环境变量 `SOLEN_TELEGRAM_API_ID` 与 `SOLEN_TELEGRAM_API_HASH` 同时覆盖；仅填写其中一项时将提示补全或全部留空）。
