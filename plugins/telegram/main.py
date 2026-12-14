@@ -14,6 +14,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,11 +28,12 @@ if TYPE_CHECKING:
 PLUGIN_ID = "telegram"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
 
-MIN_QR_EXPIRES_SECONDS = 30
+MIN_QR_EXPIRES_SECONDS = 60
 QR_POLL_MS = 1500
 TD_RECV_TIMEOUT_SECONDS = 0.1
 TD_CALL_TIMEOUT_SECONDS = 25.0
 TD_START_TIMEOUT_SECONDS = 15.0
+TD_CONTROL_PROXY_TIMEOUT_SECONDS = 2.5
 TD_CLOSE_TIMEOUT_SECONDS = 2.5
 TD_LOGOUT_TIMEOUT_SECONDS = 4.0
 TD_DOWNLOAD_POLL_INTERVAL = 0.2
@@ -51,8 +53,6 @@ OTP_MAX_LENGTH = 6
 MIN_PORT = 1
 MAX_PORT = 65535
 ELLIPSIS_BYTES = 3
-ASCII_CTRL_LIMIT = 32
-ASCII_DEL = 127
 MAX_EXT_LEN = 16
 TD_ERR_UNAUTHORIZED = 401
 TD_ERR_TOO_MANY_REQUESTS = 429
@@ -271,8 +271,12 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return f"{cut}..." if cut else "..."
 
 
+def _is_control(ch: str) -> bool:
+    return unicodedata.category(ch) == "Cc"
+
+
 def _single_line(text: str, max_bytes: int = MAX_LABEL_BYTES, *, fallback: str = "—") -> str:
-    cleaned = "".join(" " if ord(ch) < ASCII_CTRL_LIMIT or ord(ch) == ASCII_DEL else ch for ch in text)
+    cleaned = "".join(" " if _is_control(ch) else ch for ch in text)
     collapsed = " ".join(cleaned.split())
     if not collapsed:
         return fallback
@@ -282,7 +286,7 @@ def _single_line(text: str, max_bytes: int = MAX_LABEL_BYTES, *, fallback: str =
 def _multiline_note(text: str, max_bytes: int = MAX_NOTE_BYTES) -> str:
     lines: list[str] = []
     for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        cleaned = "".join(" " if ord(ch) < ASCII_CTRL_LIMIT or ord(ch) == ASCII_DEL else ch for ch in raw_line).strip()
+        cleaned = "".join(" " if _is_control(ch) else ch for ch in raw_line).strip()
         if cleaned:
             lines.append(cleaned)
     joined = "\n".join(lines)
@@ -340,8 +344,6 @@ def _ext_from_name_or_mime(file_name: str, mime_type: str, default: str | None =
 
 
 def _to_telegram_msg_num(td_message_id: int) -> int:
-    if td_message_id >= TD_MSG_ID_UNIT and td_message_id % TD_MSG_ID_UNIT == 0:
-        return td_message_id >> TD_MSG_ID_SHIFT
     if td_message_id >= TD_MSG_ID_UNIT:
         return td_message_id >> TD_MSG_ID_SHIFT
     return td_message_id
@@ -350,9 +352,8 @@ def _to_telegram_msg_num(td_message_id: int) -> int:
 def _candidate_td_message_ids(msg_num: int) -> list[int]:
     if msg_num <= 0:
         return []
-    if msg_num < TD_MSG_ID_UNIT:
-        return [msg_num << TD_MSG_ID_SHIFT, msg_num]
-    return [msg_num]
+    shifted = msg_num << TD_MSG_ID_SHIFT
+    return [shifted, msg_num] if shifted != msg_num else [msg_num]
 
 
 def _resolve_credentials(settings: Mapping[str, object]) -> tuple[int, str]:
@@ -651,6 +652,15 @@ class _PendingCall:
     response: dict[str, object] | None = None
 
 
+@dataclass(frozen=True)
+class _TdStartConfig:
+    data_dir: str
+    cache_dir: str
+    api_id: int
+    api_hash: str
+    proxy: str
+
+
 class TdClient:
     """单客户端全双工 TDLib 调度器：后台接收线程路由响应、认证状态与文件下载更新。"""
 
@@ -687,24 +697,16 @@ class TdClient:
         with self._auth_cond:
             return dict(self._auth_state)
 
-    def start(
-        self,
-        *,
-        data_dir: str,
-        cache_dir: str,
-        api_id: int,
-        api_hash: str,
-        proxy: str,
-    ) -> None:
-        """初始化 TDLib 客户端、应用初始代理并等待离开 `WaitTdlibParameters` 状态。"""
+    def start(self, config: _TdStartConfig, *, ctx: solen_plugin.Context | None = None) -> None:
+        """初始化 TDLib 客户端、应用初始代理并等待离开 `WaitTdlibParameters` 状态；任一步失败均回收客户端与线程。"""
         if self._started:
             return
         with contextlib.suppress(Exception):
             self._transport.execute(
                 json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode("utf-8")
             )
-        db_dir = Path(data_dir) / "db"
-        files_dir = Path(cache_dir) / "files"
+        db_dir = Path(config.data_dir) / "db"
+        files_dir = Path(config.cache_dir) / "files"
         db_dir.mkdir(parents=True, exist_ok=True)
         files_dir.mkdir(parents=True, exist_ok=True)
 
@@ -713,36 +715,47 @@ class TdClient:
         self._recv_thread = threading.Thread(target=self._recv_loop, name="tdlib-recv", daemon=True)
         self._recv_thread.start()
 
-        # 先发代理配置，避免 setTdlibParameters 连接 DC 时出现直连泄漏窗口
-        if proxy.strip():
-            self.apply_proxy(proxy)
-        else:
-            self._applied_proxy = ""
+        try:
+            # 先发代理配置，避免 setTdlibParameters 连接 DC 时出现直连泄漏窗口
+            if config.proxy.strip():
+                self.apply_proxy(config.proxy, ctx=ctx)
+            else:
+                self._applied_proxy = ""
 
-        self.call(
-            {
-                "@type": "setTdlibParameters",
-                "use_test_dc": False,
-                "database_directory": str(db_dir),
-                "files_directory": str(files_dir),
-                "database_encryption_key": "",
-                "use_file_database": True,
-                "use_chat_info_database": True,
-                "use_message_database": True,
-                "use_secret_chats": False,
-                "api_id": api_id,
-                "api_hash": api_hash,
-                "system_language_code": "en",
-                "device_model": "Solen Desktop",
-                "system_version": "",
-                "application_version": str(PLUGIN_VERSION),
-            },
-            timeout=TD_START_TIMEOUT_SECONDS,
-        )
-        self._started = True
-        self.wait_auth_not_in({"", "authorizationStateWaitTdlibParameters"}, timeout=TD_START_TIMEOUT_SECONDS)
+            self.call(
+                {
+                    "@type": "setTdlibParameters",
+                    "use_test_dc": False,
+                    "database_directory": str(db_dir),
+                    "files_directory": str(files_dir),
+                    "database_encryption_key": "",
+                    "use_file_database": True,
+                    "use_chat_info_database": True,
+                    "use_message_database": True,
+                    "use_secret_chats": False,
+                    "api_id": config.api_id,
+                    "api_hash": config.api_hash,
+                    "system_language_code": "en",
+                    "device_model": "Solen Desktop",
+                    "system_version": "",
+                    "application_version": str(PLUGIN_VERSION),
+                },
+                timeout=TD_START_TIMEOUT_SECONDS,
+                ctx=ctx,
+            )
+            self._started = True
+            self.wait_auth_not_in({"", "authorizationStateWaitTdlibParameters"}, timeout=TD_START_TIMEOUT_SECONDS)
+        except BaseException:
+            self.close(timeout=1.0)
+            raise
 
-    def apply_proxy(self, proxy_url: str) -> None:
+    def apply_proxy(
+        self,
+        proxy_url: str,
+        *,
+        timeout: float = 10.0,
+        ctx: solen_plugin.Context | None = None,
+    ) -> None:
         """将代理配置应用到当前运行的 TDLib 实例（幂等去重）。"""
         normalized = proxy_url.strip()
         with self._proxy_lock:
@@ -753,7 +766,7 @@ class TdClient:
                 return
             payload = parse_proxy_to_tdlib(normalized)
             try:
-                self.call(payload, timeout=10.0)
+                self.call(payload, timeout=timeout, ctx=ctx)
             except TdCallError as err:
                 raise map_td_error(err, default_kind="proxy") from err
             self._applied_proxy = normalized
@@ -767,8 +780,16 @@ class TdClient:
         with contextlib.suppress(Exception):
             self._transport.send(cid, raw)
 
-    def call(self, request: Mapping[str, object], *, timeout: float = TD_CALL_TIMEOUT_SECONDS) -> dict[str, object]:
-        """发送带唯一 `@extra` 的请求并阻塞等待匹配的 TDLib 响应。"""
+    def call(
+        self,
+        request: Mapping[str, object],
+        *,
+        timeout: float = TD_CALL_TIMEOUT_SECONDS,
+        ctx: solen_plugin.Context | None = None,
+    ) -> dict[str, object]:
+        """发送带唯一 `@extra` 的请求并阻塞等待匹配的 TDLib 响应（支持 `ctx` 协作取消即时唤醒）。"""
+        if ctx is not None:
+            ctx.check_cancelled()
         cid = self._client_id
         if cid is None:
             solen_plugin.fail("other", "TDLib 客户端尚未初始化")
@@ -777,6 +798,9 @@ class TdClient:
             extra = f"req-{self._seq}"
             waiter = _PendingCall()
             self._pending[extra] = waiter
+
+        if ctx is not None:
+            ctx.on_cancel(waiter.event.set)
 
         wire = dict(request)
         wire["@extra"] = extra
@@ -787,12 +811,17 @@ class TdClient:
                 self._pending.pop(extra, None)
             solen_plugin.fail("other", f"发送 TDLib 请求失败：{err}", cause=err)
 
-        if not waiter.event.wait(timeout=timeout):
+        signalled = waiter.event.wait(timeout=timeout)
+        if not signalled or waiter.response is None:
             with self._seq_lock:
                 self._pending.pop(extra, None)
+            if ctx is not None:
+                ctx.check_cancelled()
+            if self._stop.is_set():
+                raise solen_plugin.CancelledError
             solen_plugin.fail("network", f"TDLib 请求 {request.get('@type')} 超时（{timeout:.0f} 秒）")
 
-        resp = waiter.response or {}
+        resp = waiter.response
         if resp.get("@type") == "error":
             raise TdCallError(_as_int(resp.get("code")), _as_str(resp.get("message")))
         return resp
@@ -1364,8 +1393,11 @@ class TelegramService:
     def __init__(self, transport_factory: Callable[[], TdTransport] | None = None) -> None:
         """初始化服务状态（在收到需要通信的业务请求前不创建 TDLib 实例）。"""
         self._transport_factory = transport_factory or _load_real_transport
-        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._init_lock = threading.Lock()
         self._client: TdClient | None = None
+        self._starting_client: TdClient | None = None
+        self._shutting_down = False
         self._data_dir = ""
         self._cache_dir = ""
         self._settings: dict[str, object] = {}
@@ -1375,69 +1407,125 @@ class TelegramService:
         self._login_flows: dict[str, _LoginFlowState] = {}
         self._browse_flows: dict[str, _BrowseFlowState] = {}
         self._me_cache: dict[str, object] | None = None
+        self._file_refs: dict[int, int] = {}
 
     def configure_hello(self, ctx: solen_plugin.Context) -> str:
         """响应 `hello` 自检：仅验证 `tdjson` 可加载并记录环境，`quick` 槽零锁不开库。"""
         transport = self._transport_factory()
-        with self._lock:
+        with self._state_lock:
             self._data_dir = ctx.data_dir
             self._cache_dir = ctx.cache_dir
             self._settings = dict(ctx.settings)
             self._session_role = ctx.session_role
             self._proxy = ctx.proxy
+            self._shutting_down = False
         return transport.version
 
     def handle_control(self, update: solen_plugin.ControlUpdate) -> None:
-        """响应宿主 `op: "control"`，实时将代理变更下发至运行中的 TDLib 实例。"""
-        with self._lock:
+        """响应宿主 `op: "control"`，在短临界区外以短超时下发代理变更，不阻塞控制面。"""
+        with self._state_lock:
             self._proxy = update.proxy
             client = self._client
         if client is not None:
-            client.apply_proxy(update.proxy)
+            client.apply_proxy(update.proxy, timeout=TD_CONTROL_PROXY_TIMEOUT_SECONDS)
 
     def handle_shutdown(self) -> None:
-        """响应宿主 `op: "shutdown"` 或断连，先等待 `authorizationStateClosed` 再收尾。"""
-        with self._lock:
+        """响应宿主 `op: "shutdown"` 或断连，立即中断启动中或运行中客户端并等待 `authorizationStateClosed`。"""
+        with self._state_lock:
+            self._shutting_down = True
             client = self._client
+            starting = self._starting_client
             self._client = None
+            self._starting_client = None
             self._login_flows.clear()
             self._browse_flows.clear()
             self._me_cache = None
+            self._file_refs.clear()
         if client is not None:
             client.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
+        if starting is not None and starting is not client:
+            starting.close(timeout=min(1.0, TD_CLOSE_TIMEOUT_SECONDS))
 
-    def _ensure_client(self, ctx: solen_plugin.Context, *, proxy_override: str | None = None) -> TdClient:
+    def _ensure_client(self, ctx: solen_plugin.Context, *, initial_proxy_hint: str | None = None) -> TdClient:
         if ctx.session_role == "quick":
             solen_plugin.fail("unsupported", "快速查询槽不打开 TDLib 会话")
-        api_id, api_hash = _resolve_credentials(ctx.settings or self._settings)
-        with self._lock:
-            effective_proxy = proxy_override if proxy_override is not None else (ctx.proxy or self._proxy)
+        with self._state_lock:
+            if self._shutting_down:
+                raise solen_plugin.CancelledError
             if self._client is not None:
-                if proxy_override is not None:
-                    self._proxy = effective_proxy
-                    self._client.apply_proxy(effective_proxy)
                 return self._client
-            transport = self._transport_factory()
-            client = TdClient(transport)
-            client.start(
+            settings_snapshot = dict(ctx.settings or self._settings)
+
+        api_id, api_hash = _resolve_credentials(settings_snapshot)
+        with self._init_lock:
+            return self._start_client_locked(ctx, api_id, api_hash, initial_proxy_hint)
+
+    def _start_client_locked(
+        self,
+        ctx: solen_plugin.Context,
+        api_id: int,
+        api_hash: str,
+        initial_proxy_hint: str | None,
+    ) -> TdClient:
+        with self._state_lock:
+            if self._shutting_down:
+                raise solen_plugin.CancelledError
+            if self._client is not None:
+                return self._client
+            effective_proxy = ctx.proxy or self._proxy or (initial_proxy_hint or "")
+            config = _TdStartConfig(
                 data_dir=ctx.data_dir or self._data_dir,
                 cache_dir=ctx.cache_dir or self._cache_dir,
                 api_id=api_id,
                 api_hash=api_hash,
                 proxy=effective_proxy,
             )
-            self._client = client
-            return client
+            client = TdClient(self._transport_factory())
+            self._starting_client = client
+
+        try:
+            client.start(config, ctx=ctx)
+        except BaseException:
+            with self._state_lock:
+                if self._starting_client is client:
+                    self._starting_client = None
+            raise
+
+        return self._commit_started_client(client, effective_proxy, ctx)
+
+    def _commit_started_client(
+        self,
+        client: TdClient,
+        effective_proxy: str,
+        ctx: solen_plugin.Context,
+    ) -> TdClient:
+        with self._state_lock:
+            if self._starting_client is client:
+                self._starting_client = None
+            if self._shutting_down:
+                should_close = True
+                latest_proxy = effective_proxy
+            else:
+                should_close = False
+                self._client = client
+                latest_proxy = self._proxy
+
+        if should_close:
+            client.close(timeout=1.0)
+            raise solen_plugin.CancelledError
+        if latest_proxy != effective_proxy:
+            client.apply_proxy(latest_proxy, timeout=TD_CONTROL_PROXY_TIMEOUT_SECONDS, ctx=ctx)
+        return client
 
     def _require_ready_client(
         self,
         ctx: solen_plugin.Context,
         *,
-        proxy_override: str | None = None,
+        initial_proxy_hint: str | None = None,
     ) -> TdClient:
         if ctx.account_id is None:
             solen_plugin.fail("account_required", "此内容需要登录 Telegram 账号后才能访问", reason="missing")
-        client = self._ensure_client(ctx, proxy_override=proxy_override)
+        client = self._ensure_client(ctx, initial_proxy_hint=initial_proxy_hint)
         state = client.auth_state_type
         if state != "authorizationStateReady":
             # 若刚启动仍在过渡态，短等片刻确认是否能进入 Ready
@@ -1452,34 +1540,60 @@ class TelegramService:
             )
         return client
 
-    def _get_me(self, client: TdClient, account_id: str | None) -> dict[str, object]:
-        with self._lock:
+    def _get_me(
+        self,
+        client: TdClient,
+        account_id: str | None,
+        *,
+        ctx: solen_plugin.Context | None = None,
+    ) -> dict[str, object]:
+        with self._state_lock:
             if self._me_cache is not None:
                 return dict(self._me_cache)
         try:
-            me = client.call({"@type": "getMe"})
+            me = client.call({"@type": "getMe"}, ctx=ctx)
         except TdCallError as err:
             raise map_td_error(err, account_id=account_id) from err
-        with self._lock:
+        with self._state_lock:
             self._me_cache = dict(me)
         return me
+
+    def _acquire_file_ref(self, file_id: int) -> int:
+        with self._state_lock:
+            count = self._file_refs.get(file_id, 0) + 1
+            self._file_refs[file_id] = count
+            return count
+
+    def _release_file_ref(self, file_id: int) -> int:
+        with self._state_lock:
+            count = max(0, self._file_refs.get(file_id, 1) - 1)
+            if count == 0:
+                self._file_refs.pop(file_id, None)
+            else:
+                self._file_refs[file_id] = count
+            return count
+
+    def _file_ref_count(self, file_id: int) -> int:
+        with self._state_lock:
+            return self._file_refs.get(file_id, 0)
 
     # --- login / logout ---
 
     def handle_logout(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """注销服务端会话并等待 `authorizationStateClosed`。"""
-        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        with self._lock:
+        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        with self._state_lock:
             client = self._client
+            data_dir = ctx.data_dir or self._data_dir
         if client is None:
             # 账号目录存在且有有效凭据时尝试按需拉起以便通知服务端吊销会话
-            db_dir = Path(ctx.data_dir or self._data_dir) / "db"
+            db_dir = Path(data_dir) / "db"
             if db_dir.is_dir():
                 with contextlib.suppress(Exception):
-                    client = self._ensure_client(ctx, proxy_override=proxy_override)
+                    client = self._ensure_client(ctx, initial_proxy_hint=proxy_hint)
         if client is not None:
             client.logout_and_close(timeout=TD_LOGOUT_TIMEOUT_SECONDS)
-            with self._lock:
+            with self._state_lock:
                 if self._client is client:
                     self._client = None
                 self._me_cache = None
@@ -1492,7 +1606,7 @@ class TelegramService:
         if not flow_id:
             solen_plugin.fail("other", "login 请求缺少 flow")
         if event == "cancel":
-            with self._lock:
+            with self._state_lock:
                 self._login_flows.pop(flow_id, None)
             return {"cancelled": True}
         if event == "open":
@@ -1505,20 +1619,20 @@ class TelegramService:
         raise solen_plugin.PluginError(ERR_OTHER, msg)
 
     def _login_open(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
-        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._ensure_client(ctx, proxy_override=proxy_override)
+        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._ensure_client(ctx, initial_proxy_hint=proxy_hint)
         flow = _LoginFlowState()
-        with self._lock:
+        with self._state_lock:
             self._login_flows[flow_id] = flow
 
         state = client.auth_state
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
-            return self._finish_login(client, flow_id)
+            return self._finish_login(client, flow_id, ctx)
         if stype == "authorizationStateWaitPassword":
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
-        return self._enter_qr_mode(client, flow, flow_id)
+        return self._enter_qr_mode(client, flow, flow_id, ctx)
 
     def _login_poll(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
         flow = self._require_login_flow(flow_id, req)
@@ -1527,7 +1641,7 @@ class TelegramService:
         stype = _as_str(state.get("@type"))
 
         if stype == "authorizationStateReady":
-            return self._finish_login(client, flow_id)
+            return self._finish_login(client, flow_id, ctx)
         if stype == "authorizationStateWaitPassword":
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
@@ -1538,7 +1652,7 @@ class TelegramService:
                 return self._render_qr_view(flow, link)
             return {"pending": True}
         if stype == "authorizationStateWaitPhoneNumber":
-            return self._enter_qr_mode(client, flow, flow_id)
+            return self._enter_qr_mode(client, flow, flow_id, ctx)
         return {"pending": True}
 
     def _login_submit(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
@@ -1552,22 +1666,22 @@ class TelegramService:
             return self._render_phone_view(flow)
         if action == "use_qr":
             flow.mode = "qr"
-            return self._enter_qr_mode(client, flow, flow_id)
+            return self._enter_qr_mode(client, flow, flow_id, ctx)
         if action == "back_phone":
             flow.mode = "phone"
             return self._render_phone_view(flow)
         if action == "send_code":
-            return self._submit_phone(client, flow, flow_id, _as_str(values.get("phone")).strip())
+            return self._submit_phone(client, flow, flow_id, _as_str(values.get("phone")).strip(), ctx)
         if action == "verify_code":
-            return self._submit_otp(client, flow, flow_id, _as_str(values.get("code")).strip())
+            return self._submit_otp(client, flow, flow_id, _as_str(values.get("code")).strip(), ctx)
         if action == "verify_password":
             # 协议约束：密码绝不 strip 首尾空格
-            return self._submit_password(client, flow, flow_id, _as_str(values.get("password")))
+            return self._submit_password(client, flow, flow_id, _as_str(values.get("password")), ctx)
         msg = f"未知的 login 动作：{action}"
         raise solen_plugin.PluginError(ERR_OTHER, msg)
 
     def _require_login_flow(self, flow_id: str, req: Mapping[str, object]) -> _LoginFlowState:
-        with self._lock:
+        with self._state_lock:
             flow = self._login_flows.get(flow_id)
         if flow is None:
             solen_plugin.fail("other", "登录会话不存在或已结束")
@@ -1576,19 +1690,29 @@ class TelegramService:
             solen_plugin.fail("other", f"登录视图版本不匹配（期望 {flow.rev}，收到 {rev}）")
         return flow
 
-    def _enter_qr_mode(self, client: TdClient, flow: _LoginFlowState, flow_id: str) -> dict[str, object]:
+    def _enter_qr_mode(
+        self,
+        client: TdClient,
+        flow: _LoginFlowState,
+        flow_id: str,
+        ctx: solen_plugin.Context,
+    ) -> dict[str, object]:
         prev = client.auth_state
+        if _as_str(prev.get("@type")) == "authorizationStateWaitOtherDeviceConfirmation":
+            existing_link = _as_str(prev.get("link")).strip()
+            if existing_link:
+                flow.mode = "qr"
+                flow.last_qr_link = existing_link
+                return self._render_qr_view(flow, existing_link)
         try:
-            client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []})
+            client.call({"@type": "requestQrCodeAuthentication", "other_user_ids": []}, ctx=ctx)
         except TdCallError as err:
-            # 若当前已处于确认态则直接读现有链接；其余失败回退到手机号表单
-            if _as_str(prev.get("@type")) != "authorizationStateWaitOtherDeviceConfirmation":
-                flow.mode = "phone"
-                return self._render_phone_view(flow, error_msg=f"获取登录二维码失败，可改用手机号登录：{err.message}")
+            flow.mode = "phone"
+            return self._render_phone_view(flow, error_msg=f"获取登录二维码失败，可改用手机号登录：{err.message}")
         state = client.wait_auth_change(prev, timeout=10.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
-            return self._finish_login(client, flow_id)
+            return self._finish_login(client, flow_id, ctx)
         if stype == "authorizationStateWaitPassword":
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
@@ -1606,17 +1730,18 @@ class TelegramService:
         flow: _LoginFlowState,
         flow_id: str,
         phone: str,
+        ctx: solen_plugin.Context,
     ) -> dict[str, object]:
         flow.phone = phone
         prev = client.auth_state
         try:
-            client.call({"@type": "setAuthenticationPhoneNumber", "phone_number": phone})
+            client.call({"@type": "setAuthenticationPhoneNumber", "phone_number": phone}, ctx=ctx)
         except TdCallError as err:
             return self._render_phone_view(flow, error_msg=f"手机号提交失败：{err.message}")
         state = client.wait_auth_change(prev, timeout=15.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
-            return self._finish_login(client, flow_id)
+            return self._finish_login(client, flow_id, ctx)
         if stype == "authorizationStateWaitPassword":
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
@@ -1630,16 +1755,17 @@ class TelegramService:
         flow: _LoginFlowState,
         flow_id: str,
         code: str,
+        ctx: solen_plugin.Context,
     ) -> dict[str, object]:
         prev = client.auth_state
         try:
-            client.call({"@type": "checkAuthenticationCode", "code": code})
+            client.call({"@type": "checkAuthenticationCode", "code": code}, ctx=ctx)
         except TdCallError as err:
             return self._render_otp_view(flow, error_msg=f"验证码校验失败：{err.message}")
         state = client.wait_auth_change(prev, timeout=15.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
-            return self._finish_login(client, flow_id)
+            return self._finish_login(client, flow_id, ctx)
         if stype == "authorizationStateWaitPassword":
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
@@ -1651,21 +1777,22 @@ class TelegramService:
         flow: _LoginFlowState,
         flow_id: str,
         password: str,
+        ctx: solen_plugin.Context,
     ) -> dict[str, object]:
         prev = client.auth_state
         try:
-            client.call({"@type": "checkAuthenticationPassword", "password": password})
+            client.call({"@type": "checkAuthenticationPassword", "password": password}, ctx=ctx)
         except TdCallError as err:
             return self._render_password_view(flow, error_msg=f"两步验证密码错误：{err.message}")
         state = client.wait_auth_change(prev, timeout=15.0)
         if _as_str(state.get("@type")) == "authorizationStateReady":
-            return self._finish_login(client, flow_id)
+            return self._finish_login(client, flow_id, ctx)
         return self._render_password_view(flow, error_msg="两步验证未完成，请重试")
 
-    def _finish_login(self, client: TdClient, flow_id: str) -> dict[str, object]:
-        me = self._get_me(client, account_id=None)
+    def _finish_login(self, client: TdClient, flow_id: str, ctx: solen_plugin.Context) -> dict[str, object]:
+        me = self._get_me(client, account_id=None, ctx=ctx)
         account = build_account_meta(me)
-        with self._lock:
+        with self._state_lock:
             self._login_flows.pop(flow_id, None)
         return {"account": account}
 
@@ -1818,12 +1945,6 @@ class TelegramService:
                         "label_i18n": _i18n("返回修改手机号", "返回修改手機號碼", "Change phone"),
                         "send": [],
                     },
-                    {
-                        "id": "use_qr",
-                        "label": "改用扫码登录",
-                        "label_i18n": _i18n("改用扫码登录", "改用掃碼登入", "Use QR code"),
-                        "send": [],
-                    },
                 ],
             }
         }
@@ -1868,13 +1989,7 @@ class TelegramService:
                         "label": "验证",
                         "label_i18n": _i18n("验证", "驗證", "Verify"),
                         "send": ["password"],
-                    },
-                    {
-                        "id": "use_qr",
-                        "label": "重新扫码",
-                        "label_i18n": _i18n("重新扫码", "重新掃碼", "Restart QR"),
-                        "send": [],
-                    },
+                    }
                 ],
             }
         }
@@ -1887,8 +2002,8 @@ class TelegramService:
         if not raw_url:
             solen_plugin.fail("unsupported", "resolve 请求缺少 url")
         link = parse_telegram_url(raw_url)
-        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._require_ready_client(ctx, proxy_override=proxy_override)
+        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._require_ready_client(ctx, initial_proxy_hint=proxy_hint)
 
         expected_id = _as_str(req.get("expected_id")).strip()
         message, chat_info = self._resolve_message(client, ctx, link, expected_id)
@@ -1928,8 +2043,8 @@ class TelegramService:
         if coords is not None:
             chat_id, message_id = coords
             try:
-                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id})
-                chat = self._fetch_chat_safe(client, chat_id)
+                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id}, ctx=ctx)
+                chat = self._fetch_chat_safe(client, chat_id, ctx=ctx)
             except TdCallError as err:
                 raise map_td_error(
                     err,
@@ -1939,9 +2054,9 @@ class TelegramService:
             return msg, chat
 
         try:
-            info = client.call({"@type": "getMessageLinkInfo", "url": link.canonical_url})
+            info = client.call({"@type": "getMessageLinkInfo", "url": link.canonical_url}, ctx=ctx)
         except TdCallError as err:
-            # Saved Messages 或私聊/基础群规范链接回退按坐标查 getMessage
+            # Saved Messages、1v1 私聊或基础群规范链接回退按坐标查 getMessage
             fallback = self._fallback_private_message(client, ctx, link)
             if fallback is not None:
                 return fallback
@@ -1954,7 +2069,7 @@ class TelegramService:
         msg = _as_dict(info.get("message"))
         chat_id = _as_int(info.get("chat_id"))
         if not msg and chat_id != 0:
-            msg = self._fetch_message_by_candidates(client, chat_id, link.msg_num) or {}
+            msg = self._fetch_message_by_candidates(client, chat_id, link.msg_num, ctx=ctx) or {}
         if not msg:
             fallback = self._fallback_private_message(client, ctx, link)
             if fallback is not None:
@@ -1968,7 +2083,7 @@ class TelegramService:
                 )
             solen_plugin.fail("unavailable", "未能找到此 Telegram 消息")
         resolved_chat_id = _as_int(msg.get("chat_id")) or chat_id
-        chat = self._fetch_chat_safe(client, resolved_chat_id)
+        chat = self._fetch_chat_safe(client, resolved_chat_id, ctx=ctx)
         return msg, chat
 
     def _fallback_private_message(
@@ -1979,30 +2094,44 @@ class TelegramService:
     ) -> tuple[dict[str, object], dict[str, object]] | None:
         if link.kind != "private" or link.chat_ref is None:
             return None
-        me = self._get_me(client, ctx.account_id)
+        me = self._get_me(client, ctx.account_id, ctx=ctx)
         my_id = _as_int(me.get("id"))
-        candidate_chat_ids = [int(f"-100{link.chat_ref}"), -link.chat_ref]
         if link.chat_ref == my_id:
-            candidate_chat_ids.insert(0, my_id)
+            candidate_chat_ids = [my_id, int(f"-100{link.chat_ref}"), -link.chat_ref]
+        else:
+            candidate_chat_ids = [int(f"-100{link.chat_ref}"), -link.chat_ref, link.chat_ref]
         for cid in candidate_chat_ids:
-            msg = self._fetch_message_by_candidates(client, cid, link.msg_num)
+            msg = self._fetch_message_by_candidates(client, cid, link.msg_num, ctx=ctx)
             if msg is not None:
-                return msg, self._fetch_chat_safe(client, cid)
+                return msg, self._fetch_chat_safe(client, cid, ctx=ctx)
         return None
 
-    def _fetch_message_by_candidates(self, client: TdClient, chat_id: int, msg_num: int) -> dict[str, object] | None:
+    def _fetch_message_by_candidates(
+        self,
+        client: TdClient,
+        chat_id: int,
+        msg_num: int,
+        *,
+        ctx: solen_plugin.Context | None = None,
+    ) -> dict[str, object] | None:
         for td_mid in _candidate_td_message_ids(msg_num):
             try:
-                return client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": td_mid})
+                return client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": td_mid}, ctx=ctx)
             except TdCallError:
                 continue
         return None
 
-    def _fetch_chat_safe(self, client: TdClient, chat_id: int) -> dict[str, object]:
+    def _fetch_chat_safe(
+        self,
+        client: TdClient,
+        chat_id: int,
+        *,
+        ctx: solen_plugin.Context | None = None,
+    ) -> dict[str, object]:
         if chat_id == 0:
             return {}
         try:
-            return client.call({"@type": "getChat", "chat_id": chat_id})
+            return client.call({"@type": "getChat", "chat_id": chat_id}, ctx=ctx)
         except TdCallError:
             return {}
 
@@ -2026,7 +2155,10 @@ class TelegramService:
             msg_id = _as_int(message.get("id"))
             if not protected and chat_id != 0 and msg_id != 0:
                 with contextlib.suppress(TdCallError):
-                    props = client.call({"@type": "getMessageProperties", "chat_id": chat_id, "message_id": msg_id})
+                    props = client.call(
+                        {"@type": "getMessageProperties", "chat_id": chat_id, "message_id": msg_id},
+                        ctx=ctx,
+                    )
                     if props.get("can_be_saved") is False:
                         protected = True
         if protected:
@@ -2070,7 +2202,7 @@ class TelegramService:
         if not flow_id:
             solen_plugin.fail("other", "browse 请求缺少 flow")
         if event == "cancel":
-            with self._lock:
+            with self._state_lock:
                 self._browse_flows.pop(flow_id, None)
             return {"cancelled": True}
         if event == "open":
@@ -2081,18 +2213,18 @@ class TelegramService:
         raise solen_plugin.PluginError(ERR_OTHER, msg)
 
     def _browse_open(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
-        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._require_ready_client(ctx, proxy_override=proxy_override)
+        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._require_ready_client(ctx, initial_proxy_hint=proxy_hint)
         entry = _as_str(req.get("entry")).strip() or "channels"
         if entry not in {"channels", "saved"}:
             solen_plugin.fail("other", f"未知的 browse 入口：{entry}")
 
         flow = _BrowseFlowState()
-        with self._lock:
+        with self._state_lock:
             self._browse_flows[flow_id] = flow
 
         if entry == "saved":
-            me = self._get_me(client, ctx.account_id)
+            me = self._get_me(client, ctx.account_id, ctx=ctx)
             my_id = _as_int(me.get("id"))
             flow.chat_id = my_id
             flow.chat_title = "已保存的消息"
@@ -2100,7 +2232,7 @@ class TelegramService:
             flow.chat_username = None
             return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
 
-        flow.chats = self._list_browse_chats(client, ctx.account_id)
+        flow.chats = self._list_browse_chats(client, ctx)
         return self._render_chat_picker(flow)
 
     def _browse_submit(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
@@ -2119,13 +2251,13 @@ class TelegramService:
             return self._browse_import_page(flow, flow_id)
         if action == "back_chats":
             if not flow.chats:
-                flow.chats = self._list_browse_chats(client, ctx.account_id)
+                flow.chats = self._list_browse_chats(client, ctx)
             return self._render_chat_picker(flow)
         msg = f"未知的 browse 动作：{action}"
         raise solen_plugin.PluginError(ERR_OTHER, msg)
 
     def _require_browse_flow(self, flow_id: str, req: Mapping[str, object]) -> _BrowseFlowState:
-        with self._lock:
+        with self._state_lock:
             flow = self._browse_flows.get(flow_id)
         if flow is None:
             solen_plugin.fail("other", "浏览会话不存在或已结束")
@@ -2162,7 +2294,7 @@ class TelegramService:
         if not flow.entries:
             return self._render_media_results(flow, notice="当前页没有可导入的媒体条目", error_notice=True)
         entries = list(flow.entries)
-        with self._lock:
+        with self._state_lock:
             self._browse_flows.pop(flow_id, None)
         return {"entries": entries}
 
@@ -2186,8 +2318,8 @@ class TelegramService:
         flow.page_size = _normalize_page_size(values.get("page_size"))
         return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
 
-    def _list_browse_chats(self, client: TdClient, account_id: str | None) -> list[_BrowseChatInfo]:
-        me = self._get_me(client, account_id)
+    def _list_browse_chats(self, client: TdClient, ctx: solen_plugin.Context) -> list[_BrowseChatInfo]:
+        me = self._get_me(client, ctx.account_id, ctx=ctx)
         my_id = _as_int(me.get("id"))
         chats: list[_BrowseChatInfo] = []
         seen: set[int] = set()
@@ -2204,18 +2336,18 @@ class TelegramService:
             seen.add(my_id)
 
         with contextlib.suppress(TdCallError):
-            client.call({"@type": "loadChats", "limit": MAX_LIST_ITEMS})
+            client.call({"@type": "loadChats", "limit": MAX_LIST_ITEMS}, ctx=ctx)
         try:
-            res = client.call({"@type": "getChats", "limit": MAX_LIST_ITEMS})
+            res = client.call({"@type": "getChats", "limit": MAX_LIST_ITEMS}, ctx=ctx)
         except TdCallError as err:
-            raise map_td_error(err, account_id=account_id) from err
+            raise map_td_error(err, account_id=ctx.account_id) from err
 
         for raw_cid in _as_list(res.get("chat_ids")):
             cid = _as_int(raw_cid)
             if cid == 0 or cid in seen or len(chats) >= MAX_LIST_ITEMS:
                 continue
             seen.add(cid)
-            chat_obj = self._fetch_chat_safe(client, cid)
+            chat_obj = self._fetch_chat_safe(client, cid, ctx=ctx)
             if not chat_obj:
                 continue
             ctype = _as_dict(chat_obj.get("type"))
@@ -2225,7 +2357,7 @@ class TelegramService:
             if not username and type_name == "chatTypeSupergroup":
                 sg_id = _as_int(ctype.get("supergroup_id"))
                 if sg_id > 0:
-                    username = self._fetch_supergroup_username(client, sg_id)
+                    username = self._fetch_supergroup_username(client, sg_id, ctx=ctx)
             title = _single_line(_as_str(chat_obj.get("title")) or f"Chat {cid}", MAX_LABEL_BYTES)
             kind_detail = "频道" if is_channel else ("超级群" if type_name == "chatTypeSupergroup" else "对话")
             detail = f"{kind_detail} · @{username}" if username else kind_detail
@@ -2240,17 +2372,29 @@ class TelegramService:
             )
         return chats
 
-    def _fetch_supergroup_username(self, client: TdClient, supergroup_id: int) -> str | None:
+    def _fetch_supergroup_username(
+        self,
+        client: TdClient,
+        supergroup_id: int,
+        *,
+        ctx: solen_plugin.Context | None = None,
+    ) -> str | None:
         with contextlib.suppress(TdCallError):
-            sg = client.call({"@type": "getSupergroup", "supergroup_id": supergroup_id})
+            sg = client.call({"@type": "getSupergroup", "supergroup_id": supergroup_id}, ctx=ctx)
             return _chat_username(sg)
         return None
 
-    def _fetch_sponsored_notes(self, client: TdClient, chat_id: int) -> list[dict[str, object]]:
+    def _fetch_sponsored_notes(
+        self,
+        client: TdClient,
+        chat_id: int,
+        *,
+        ctx: solen_plugin.Context | None = None,
+    ) -> list[dict[str, object]]:
         """遵守 Telegram API 条款第 3.3 条：频道浏览必须调用并如实展示官方赞助消息。"""
         notes: list[dict[str, object]] = []
         try:
-            resp = client.call({"@type": "getChatSponsoredMessages", "chat_id": chat_id})
+            resp = client.call({"@type": "getChatSponsoredMessages", "chat_id": chat_id}, ctx=ctx)
         except TdCallError:
             return notes
         for raw in _as_list(resp.get("messages")):
@@ -2258,9 +2402,10 @@ class TelegramService:
             text = _extract_sponsored_text(msg)
             if not text:
                 continue
-            zh_hans = _multiline_note(f"官方赞助消息：{text}")
-            zh_hant = _multiline_note(f"官方贊助訊息：{text}")
-            en = _multiline_note(f"Sponsored message: {text}")
+            # 宿主 Translations 禁止任何控制字符（含 \n），统一折叠为单行文本
+            zh_hans = _single_line(f"官方赞助消息：{text}", MAX_NOTE_BYTES)
+            zh_hant = _single_line(f"官方贊助訊息：{text}", MAX_NOTE_BYTES)
+            en = _single_line(f"Sponsored message: {text}", MAX_NOTE_BYTES)
             notes.append({"type": "note", "text": zh_hans, "text_i18n": _i18n(zh_hans, zh_hant, en)})
         return notes
 
@@ -2276,7 +2421,7 @@ class TelegramService:
         if reset_page:
             flow.page_num = 1
         flow.step = "results"
-        flow.sponsored_notes = self._fetch_sponsored_notes(client, flow.chat_id) if flow.is_channel else []
+        flow.sponsored_notes = self._fetch_sponsored_notes(client, flow.chat_id, ctx=ctx) if flow.is_channel else []
 
         messages, next_id = self._fetch_browse_messages(client, ctx, flow, from_message_id)
         flow.next_from_id = next_id
@@ -2291,8 +2436,9 @@ class TelegramService:
         from_message_id: int,
     ) -> tuple[list[dict[str, object]], int]:
         filter_name = MEDIA_TYPE_FILTERS.get(flow.media_type, "searchMessagesFilterVideo")
+        use_history = filter_name == "searchMessagesFilterEmpty" and not flow.keyword
         try:
-            if filter_name == "searchMessagesFilterEmpty" and not flow.keyword:
+            if use_history:
                 resp = client.call(
                     {
                         "@type": "getChatHistory",
@@ -2301,7 +2447,8 @@ class TelegramService:
                         "offset": 0,
                         "limit": flow.page_size,
                         "only_local": False,
-                    }
+                    },
+                    ctx=ctx,
                 )
             else:
                 resp = client.call(
@@ -2313,14 +2460,15 @@ class TelegramService:
                         "offset": 0,
                         "limit": flow.page_size,
                         "filter": {"@type": filter_name},
-                    }
+                    },
+                    ctx=ctx,
                 )
         except TdCallError as err:
             raise map_td_error(err, account_id=ctx.account_id) from err
 
         messages = [_as_dict(m) for m in _as_list(resp.get("messages"))]
         next_id = _as_int(resp.get("next_from_message_id"))
-        if next_id == 0 and len(messages) >= flow.page_size:
+        if next_id == 0 and messages and (use_history or len(messages) >= flow.page_size):
             last_id = _as_int(messages[-1].get("id"))
             if last_id > 0 and last_id != from_message_id:
                 next_id = last_id
@@ -2537,8 +2685,8 @@ class TelegramService:
 
     def handle_download(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """经 TDLib 下载或续传文件：刷新 `file_id`、限速与协作取消、落盘并释放内部缓存确保 `nlink == 1`。"""
-        proxy_override = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._require_ready_client(ctx, proxy_override=proxy_override)
+        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
+        client = self._require_ready_client(ctx, initial_proxy_hint=proxy_hint)
         out_dir = Path(_as_str(req.get("dir")))
         out_name = _as_str(req.get("name"))
         if not out_name:
@@ -2559,14 +2707,27 @@ class TelegramService:
 
         file_id = extracted.file_id
         total_size = extracted.size
-        ctx.on_cancel(
-            lambda: client.send_nowait({"@type": "cancelDownloadFile", "file_id": file_id, "only_if_pending": False})
-        )
+        self._acquire_file_ref(file_id)
 
-        ctx.stage("downloading")
-        local_path = self._pull_file_with_throttle(client, ctx, file_id, total_size)
-        self._materialize_and_release_cache(client, file_id, Path(local_path), out_dir / out_name)
-        return {}
+        def _on_cancel_download() -> None:
+            if self._file_ref_count(file_id) <= 1:
+                client.send_nowait({"@type": "cancelDownloadFile", "file_id": file_id, "only_if_pending": False})
+
+        ctx.on_cancel(_on_cancel_download)
+        try:
+            ctx.stage("downloading")
+            local_path = self._pull_file_with_throttle(client, ctx, file_id, total_size)
+            shared_active = self._file_ref_count(file_id) > 1
+            self._materialize_and_release_cache(
+                client,
+                file_id,
+                Path(local_path),
+                out_dir / out_name,
+                keep_cache=shared_active,
+            )
+            return {}
+        finally:
+            self._release_file_ref(file_id)
 
     def _refresh_message_for_transfer(
         self,
@@ -2579,8 +2740,8 @@ class TelegramService:
         if coords is not None:
             chat_id, message_id = coords
             try:
-                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id})
-                return msg, self._fetch_chat_safe(client, chat_id)
+                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id}, ctx=ctx)
+                return msg, self._fetch_chat_safe(client, chat_id, ctx=ctx)
             except TdCallError as err:
                 raise map_td_error(err, account_id=ctx.account_id, private_context=True) from err
         if raw_url:
@@ -2597,7 +2758,7 @@ class TelegramService:
         total_size: int | None,
     ) -> str:
         ctx.check_cancelled()
-        current = self._query_file_state(client, file_id, ctx.account_id)
+        current = self._query_file_state(client, file_id, ctx)
         local = _as_dict(current.get("local"))
         transfer = _TransferState(
             file_id=file_id,
@@ -2633,19 +2794,26 @@ class TelegramService:
         speed_limit: int,
     ) -> None:
         local = _as_dict(transfer.current.get("local"))
-        offset = _as_int(local.get("downloaded_prefix_size"))
+        cur_offset = _as_int(local.get("download_offset"))
+        cur_prefix = _as_int(local.get("downloaded_prefix_size"))
+        # 始终保持 offset=0 按前缀上限递增 limit，避免 download_offset 非 0 时重复请求旧区间
+        zero_prefix = cur_prefix if cur_offset == 0 else _as_int(local.get("downloaded_size"))
         chunk = max(MIN_CHUNK_BYTES, min(MAX_CHUNK_BYTES, max(speed_limit // 2, MIN_CHUNK_BYTES)))
+        eff_total = _effective_total(transfer.current, transfer.total_size)
+        target_end = zero_prefix + chunk
+        req_limit = 0 if (eff_total is not None and target_end >= eff_total) else target_end
         try:
             updated = client.call(
                 {
                     "@type": "downloadFile",
                     "file_id": transfer.file_id,
                     "priority": 32,
-                    "offset": offset,
-                    "limit": chunk,
+                    "offset": 0,
+                    "limit": req_limit,
                     "synchronous": True,
                 },
                 timeout=120.0,
+                ctx=ctx,
             )
         except TdCallError as err:
             ctx.check_cancelled()
@@ -2679,7 +2847,8 @@ class TelegramService:
                     "offset": 0,
                     "limit": 0,
                     "synchronous": False,
-                }
+                },
+                ctx=ctx,
             )
         except TdCallError as err:
             ctx.check_cancelled()
@@ -2699,22 +2868,16 @@ class TelegramService:
                 return
             # 运行中途宿主开启限速时，协作取消无限制拉取并切回分块限速模式
             if ctx.speed_limit is not None:
-                client.send_nowait(
-                    {"@type": "cancelDownloadFile", "file_id": transfer.file_id, "only_if_pending": False}
-                )
-                transfer.current = self._query_file_state(client, transfer.file_id, ctx.account_id)
+                if self._file_ref_count(transfer.file_id) <= 1:
+                    client.send_nowait(
+                        {"@type": "cancelDownloadFile", "file_id": transfer.file_id, "only_if_pending": False}
+                    )
+                transfer.current = self._query_file_state(client, transfer.file_id, ctx)
                 return
             if not bool(local.get("is_downloading_active", False)):
-                refreshed = self._query_file_state(client, transfer.file_id, ctx.account_id)
-                ref_local = _as_dict(refreshed.get("local"))
-                if bool(ref_local.get("is_downloading_completed", False)):
-                    transfer.current = refreshed
-                    transfer.last_reported = max(transfer.last_reported, _downloaded_bytes(ref_local))
+                snapshot, finished = self._recover_inactive_download(client, ctx, transfer)
+                if finished:
                     return
-                if not bool(ref_local.get("is_downloading_active", False)):
-                    ctx.check_cancelled()
-                    solen_plugin.fail("network", "TDLib 文件下载意外中断")
-                snapshot = refreshed
                 continue
             updated = client.wait_file_update(
                 transfer.file_id,
@@ -2724,11 +2887,28 @@ class TelegramService:
             if updated is not None:
                 snapshot = updated
 
-    def _query_file_state(self, client: TdClient, file_id: int, account_id: str | None) -> dict[str, object]:
+    def _recover_inactive_download(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        transfer: _TransferState,
+    ) -> tuple[dict[str, object], bool]:
+        refreshed = self._query_file_state(client, transfer.file_id, ctx)
+        ref_local = _as_dict(refreshed.get("local"))
+        if bool(ref_local.get("is_downloading_completed", False)):
+            transfer.current = refreshed
+            transfer.last_reported = max(transfer.last_reported, _downloaded_bytes(ref_local))
+            return refreshed, True
+        if not bool(ref_local.get("is_downloading_active", False)):
+            ctx.check_cancelled()
+            solen_plugin.fail("network", "TDLib 文件下载意外中断")
+        return refreshed, False
+
+    def _query_file_state(self, client: TdClient, file_id: int, ctx: solen_plugin.Context) -> dict[str, object]:
         try:
-            fobj = client.call({"@type": "getFile", "file_id": file_id})
+            fobj = client.call({"@type": "getFile", "file_id": file_id}, ctx=ctx)
         except TdCallError as err:
-            raise map_td_error(err, default_kind="network", account_id=account_id) from err
+            raise map_td_error(err, default_kind="network", account_id=ctx.account_id) from err
         client.seed_file_snapshot(fobj)
         return fobj
 
@@ -2738,10 +2918,17 @@ class TelegramService:
         file_id: int,
         src: Path,
         dst: Path,
+        *,
+        keep_cache: bool,
     ) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists() or dst.is_symlink():
             dst.unlink()
+        if keep_cache:
+            # 同 file_id 仍有并发兄弟任务在途，直接复制独立副本（nlink == 1）且保留 TDLib 缓存供兄弟任务使用
+            _copy_atomic(src, dst)
+            return
+
         linked = False
         try:
             os.link(src, dst)
@@ -2764,7 +2951,7 @@ class TelegramService:
         """放弃未完成任务时尽最大努力清理 TDLib 内部未完成缓存文件。"""
         if ctx.session_role == "quick":
             return {}
-        with self._lock:
+        with self._state_lock:
             client = self._client
         if client is None or client.auth_state_type != "authorizationStateReady":
             return {}
@@ -2773,13 +2960,17 @@ class TelegramService:
             return {}
         chat_id, message_id = coords
         with contextlib.suppress(Exception):
-            msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id}, timeout=3.0)
+            msg = client.call(
+                {"@type": "getMessage", "chat_id": chat_id, "message_id": message_id},
+                timeout=3.0,
+                ctx=ctx,
+            )
             extracted = extract_media_from_message(msg)
-            if extracted is not None:
+            if extracted is not None and self._file_ref_count(extracted.file_id) == 0:
                 client.send_nowait(
                     {"@type": "cancelDownloadFile", "file_id": extracted.file_id, "only_if_pending": False}
                 )
-                client.call({"@type": "deleteFile", "file_id": extracted.file_id}, timeout=3.0)
+                client.call({"@type": "deleteFile", "file_id": extracted.file_id}, timeout=3.0, ctx=ctx)
         return {}
 
 

@@ -7,6 +7,7 @@ import os
 import queue
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -799,7 +800,10 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
             {
                 "@type": "sponsoredMessage",
                 "title": "Official Ad",
-                "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "Try Sponsor App"}},
+                "content": {
+                    "@type": "messageText",
+                    "text": {"@type": "formattedText", "text": "Try Sponsor App\nLine 2\u0085Control"},
+                },
                 "sponsor": {"@type": "messageSponsor", "url": "https://sponsor.example"},
             }
         ],
@@ -860,7 +864,10 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
         )
         v2 = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
         notes = [b for b in _items(v2["blocks"]) if b["type"] == "note"]
-        assert any("Try Sponsor App" in str(n["text"]) for n in notes)
+        sponsor_note = next(n for n in notes if "Try Sponsor App" in str(n["text"]))
+        # 宿主 Translations 禁止任何 Unicode Cc 控制字符（含 \n 与 C1 \u0085）
+        for translated in _obj(sponsor_note["text_i18n"]).values():
+            assert not any(unicodedata.category(ch) == "Cc" for ch in str(translated))
         assert any(a["id"] == "next_page" for a in _items(v2["actions"]))
 
         pipe.send(
@@ -906,13 +913,13 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
         pipe.close()
 
 
-def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path) -> None:
-    payload = b"SOLEN-TELEGRAM-PAYLOAD-" * 4096
-    cache_src = tmp_path / "td_cache_file.mp4"
-    staging_dir = tmp_path / "staging"
-    staging_dir.mkdir()
-    refreshed_file_id = 777
-    downloaded_offset = 0
+def _make_download_fake(
+    payload: bytes,
+    cache_src: Path,
+    refreshed_file_id: int,
+) -> tuple[FakeTdTransport, list[tuple[int, int]], list[int]]:
+    downloaded_end = 0
+    download_calls: list[tuple[int, int]] = []
     deleted_ids: list[int] = []
 
     fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
@@ -929,7 +936,7 @@ def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path)
         )
     )
 
-    def make_file_obj(*, done: int, completed: bool, active: bool) -> dict[str, object]:
+    def make_file_obj(*, offset: int, prefix: int, total_done: int, completed: bool, active: bool) -> dict[str, object]:
         return {
             "@type": "file",
             "id": refreshed_file_id,
@@ -941,21 +948,31 @@ def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path)
                 "can_be_downloaded": True,
                 "is_downloading_active": active,
                 "is_downloading_completed": completed,
-                "downloaded_prefix_size": done,
-                "downloaded_size": done,
+                "download_offset": offset,
+                "downloaded_prefix_size": prefix,
+                "downloaded_size": total_done,
             },
             "remote": {"@type": "remoteFile", "unique_id": "uid-stable-777"},
         }
 
     def handle_download_file(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
-        nonlocal downloaded_offset
-        limit = int(str(req.get("limit") or 0))
-        step = limit if limit > 0 else len(payload)
-        downloaded_offset = min(len(payload), downloaded_offset + step)
-        done_all = downloaded_offset >= len(payload)
+        nonlocal downloaded_end
+        req_offset = int(str(req.get("offset") or 0))
+        req_limit = int(str(req.get("limit") or 0))
+        download_calls.append((req_offset, req_limit))
+        req_end = len(payload) if req_limit == 0 else min(len(payload), req_offset + req_limit)
+        if req_offset <= downloaded_end:
+            downloaded_end = max(downloaded_end, req_end)
+        done_all = downloaded_end >= len(payload)
         if done_all:
             cache_src.write_bytes(payload)
-        return make_file_obj(done=downloaded_offset, completed=done_all, active=not done_all)
+        return make_file_obj(
+            offset=req_offset,
+            prefix=max(0, downloaded_end - req_offset),
+            total_done=downloaded_end,
+            completed=done_all,
+            active=not done_all,
+        )
 
     def handle_delete_file(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
         deleted_ids.append(int(str(req["file_id"])))
@@ -964,12 +981,24 @@ def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path)
         return {"@type": "ok"}
 
     fake.handlers["getFile"] = lambda _t, _r: make_file_obj(
-        done=downloaded_offset,
-        completed=downloaded_offset >= len(payload),
+        offset=0,
+        prefix=downloaded_end,
+        total_done=downloaded_end,
+        completed=downloaded_end >= len(payload),
         active=False,
     )
     fake.handlers["downloadFile"] = handle_download_file
     fake.handlers["deleteFile"] = handle_delete_file
+    return fake, download_calls, deleted_ids
+
+
+def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path) -> None:
+    payload = b"SOLEN-TELEGRAM-PAYLOAD-0123456789" * 26000
+    cache_src = tmp_path / "td_cache_file.mp4"
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    refreshed_file_id = 777
+    fake, download_calls, deleted_ids = _make_download_fake(payload, cache_src, refreshed_file_id)
 
     pipe, _ = _open_pipe(fake, tmp_path / "dl")
     try:
@@ -983,7 +1012,7 @@ def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path)
                 "format": {"id": "uid-stable-777", "ext": "mp4"},
                 "dir": str(staging_dir),
                 "name": "media.mp4",
-                "speed_limit": 512 * 1024,
+                "speed_limit": 2 * 1024 * 1024,
                 "proxy": "",
                 "cookies": [],
                 "site": "t.me",
@@ -992,6 +1021,9 @@ def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path)
         dl_ok, intermediates = pipe.recv_terminal(1, timeout=10.0)
         assert dl_ok == {"id": 1, "ok": {}}
         assert any("progress" in m for m in intermediates)
+        min_expected_chunks = 3
+        assert len(download_calls) >= min_expected_chunks
+        assert all(off == 0 for off, _ in download_calls)
         target = staging_dir / "media.mp4"
         assert target.read_bytes() == payload
         assert target.stat().st_nlink == 1
@@ -1117,5 +1149,89 @@ def test_download_cooperative_cancel_and_cleanup(tmp_path: Path) -> None:
 
         pipe.send({"id": 4, "op": "shutdown"})
         pipe.recv_terminal(4)
+    finally:
+        pipe.close()
+
+
+def test_start_failure_closes_client_and_cancel_wakes_blocked_td_call(tmp_path: Path) -> None:
+    # 1. start() 途中失败（setTdlibParameters 报错）必须关闭客户端并回收线程
+    fake_fail = FakeTdTransport()
+    fake_fail.handlers["setTdlibParameters"] = lambda _t, _r: {
+        "@type": "error",
+        "code": 400,
+        "message": "INVALID_PARAMETERS",
+    }
+    pipe_f, _ = _open_pipe(fake_fail, tmp_path / "startfail", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe_f.send({"id": 1, "op": "login", "flow": "f_bad", "event": "open", "proxy": ""})
+        err_resp = pipe_f.recv_terminal(1)[0]
+        assert "error" in err_resp
+        assert any(r.get("@type") == "close" for r in fake_fail.sent_requests)
+        pipe_f.send({"id": 2, "op": "shutdown"})
+        pipe_f.recv_terminal(2)
+    finally:
+        pipe_f.close()
+
+    # 2. 阻塞在 TDLib call 的 resolve 收到 op: "cancel" 立刻被唤醒返回 cancelled
+    entered = threading.Event()
+    fake_hang = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+
+    def hang_link_info(_t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object] | None:
+        entered.set()
+        return None
+
+    fake_hang.handlers["getMessageLinkInfo"] = hang_link_info
+    pipe_h, _ = _open_pipe(fake_hang, tmp_path / "hang")
+    try:
+        pipe_h.send({"id": 1, "op": "resolve", "url": "https://t.me/telegram/200", "account_id": "7001"})
+        assert entered.wait(timeout=3.0)
+        t0 = time.monotonic()
+        pipe_h.send({"id": 2, "op": "cancel", "target_id": 1})
+        assert pipe_h.recv_terminal(2)[0] == {"id": 2, "ok": {"cancelled": True}}
+        cancelled_resp = pipe_h.recv_terminal(1, timeout=3.0)[0]
+        assert _obj(cancelled_resp["error"])["kind"] == "cancelled"
+        max_cancel_latency = 2.0
+        assert time.monotonic() - t0 < max_cancel_latency
+        pipe_h.send({"id": 3, "op": "shutdown"})
+        pipe_h.recv_terminal(3)
+    finally:
+        pipe_h.close()
+
+
+def test_resolve_large_msg_num_and_private_1v1_fallback(tmp_path: Path) -> None:
+    peer_chat_id = 888888
+    large_msg_num = 1_500_000
+    expected_td_mid = large_msg_num << 20
+
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
+    fake.handlers["getMessageLinkInfo"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "Chat not found"}
+    fake.handlers["getChat"] = lambda _t, req: {"@type": "chat", "id": req["chat_id"], "title": "Peer Chat"}
+    fake.handlers["getMessageLink"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "private"}
+    fake.handlers["getMessageProperties"] = lambda _t, _r: {"@type": "messageProperties", "can_be_saved": True}
+
+    def handle_get_msg(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        if int(str(req["chat_id"])) == peer_chat_id and int(str(req["message_id"])) == expected_td_mid:
+            return _video_message(
+                _VideoSpec(chat_id=peer_chat_id, msg_id=expected_td_mid, file_id=91, unique_id="uid-1v1-large")
+            )
+        return {"@type": "error", "code": 404, "message": "Message not found"}
+
+    fake.handlers["getMessage"] = handle_get_msg
+    pipe, _ = _open_pipe(fake, tmp_path / "large1v1")
+    try:
+        pipe.send(
+            {
+                "id": 1,
+                "op": "resolve",
+                "url": f"https://t.me/c/{peer_chat_id}/{large_msg_num}",
+                "account_id": "7001",
+            }
+        )
+        media = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
+        assert media["id"] == f"{peer_chat_id}:{expected_td_mid}"
+        assert _items(media["formats"])[0]["id"] == "uid-1v1-large"
+        pipe.send({"id": 2, "op": "shutdown"})
+        pipe.recv_terminal(2)
     finally:
         pipe.close()

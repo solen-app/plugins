@@ -8,11 +8,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
@@ -40,6 +42,12 @@ MIN_CAPABILITY_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 0)
 SOLEN_VERSION_PARTS = 3
 PROTOCOL_V2 = 2
 UI_PROTOCOL_V1 = 1
+MAX_UI_ENTRIES = 16
+MAX_UI_ENTRY_LABEL_BYTES = 64
+UI_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+UI_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "entries"})
+UI_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset({"key", "op", "label", "label_i18n"})
+SESSION_ALLOWED_KEYS: frozenset[str] = frozenset({"mode", "scope"})
 TRANSPORT_PRIMITIVES: frozenset[str] = frozenset({"hello", "cancel", "control", "shutdown"})
 V2_ONLY_OPS: frozenset[str] = frozenset({"login", "browse", "logout", "cleanup"})
 SESSION_MODES: frozenset[str] = frozenset({"stateless", "multiplex"})
@@ -152,12 +160,16 @@ def _parse_manifest_min_version(manifest: Mapping[str, object]) -> str | None:
 
 
 def _parse_manifest_ui(manifest: Mapping[str, object]) -> tuple[int | None, int]:
-    """解析 `ui` 字段，返回 `(ui_version, browse_entry_count)`。"""
+    """解析并严格校验 `ui` 字段，返回 `(ui_version, browse_entry_count)`。"""
     if "ui" not in manifest:
         return None, 0
     ui_obj = as_dict(manifest.get("ui"))
     if ui_obj is None:
         msg = "plugin.json 的 ui 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_ui = set(ui_obj) - UI_ALLOWED_KEYS
+    if unknown_ui:
+        msg = f"plugin.json 的 ui 包含未知字段：{sorted(unknown_ui)}"
         raise RegistryError(msg)
     raw_ui_ver = ui_obj.get("version")
     if isinstance(raw_ui_ver, bool) or not isinstance(raw_ui_ver, int) or raw_ui_ver < 1:
@@ -167,24 +179,62 @@ def _parse_manifest_ui(manifest: Mapping[str, object]) -> tuple[int | None, int]
     if not isinstance(raw_entries, list):
         msg = "plugin.json 的 ui.entries 须为数组"
         raise RegistryError(msg)
+    entries = as_list(ui_obj.get("entries"))
+    if len(entries) > MAX_UI_ENTRIES:
+        msg = f"ui.entries 最多允许 {MAX_UI_ENTRIES} 项，当前为 {len(entries)} 项"
+        raise RegistryError(msg)
+    browse_count = _validate_ui_entries(entries)
+    return raw_ui_ver, browse_count
+
+
+def _validate_ui_entries(entries: Sequence[object]) -> int:
+    seen_keys: set[str] = set()
     browse_count = 0
-    for item in as_list(ui_obj.get("entries")):
+    for item in entries:
         entry = as_dict(item)
         if entry is None:
             msg = "plugin.json 的 ui.entries 元素须为 JSON 对象"
             raise RegistryError(msg)
-        if entry.get("op") == "browse":
-            browse_count += 1
-    return raw_ui_ver, browse_count
+        unknown_entry = set(entry) - UI_ENTRY_ALLOWED_KEYS
+        if unknown_entry:
+            msg = f"plugin.json 的 ui.entries[] 包含未知字段：{sorted(unknown_entry)}"
+            raise RegistryError(msg)
+        raw_key = entry.get("key")
+        if not isinstance(raw_key, str) or not UI_KEY_RE.match(raw_key):
+            msg = f"ui.entries[].key 不合法：{raw_key!r}"
+            raise RegistryError(msg)
+        if raw_key in seen_keys:
+            msg = f"ui.entries 中 key 重复：{raw_key}"
+            raise RegistryError(msg)
+        seen_keys.add(raw_key)
+        raw_op = entry.get("op")
+        if raw_op != "browse":
+            msg = f"ui.entries[{raw_key}] 的 op 须为 browse，收到 {raw_op!r}"
+            raise RegistryError(msg)
+        raw_label = entry.get("label")
+        if (
+            not isinstance(raw_label, str)
+            or not raw_label.strip()
+            or len(raw_label.encode("utf-8")) > MAX_UI_ENTRY_LABEL_BYTES
+            or any(unicodedata.category(ch) == "Cc" for ch in raw_label)
+        ):
+            msg = f"ui.entries[{raw_key}] 的 label 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_BYTES} 字节"
+            raise RegistryError(msg)
+        browse_count += 1
+    return browse_count
 
 
 def _parse_manifest_session(manifest: Mapping[str, object]) -> tuple[str, str | None]:
-    """解析 `session` 字段，返回 `(mode, scope)`（省略时返回 `("stateless", None)`）。"""
+    """解析并严格校验 `session` 字段，返回 `(mode, scope)`（省略时返回 `("stateless", None)`）。"""
     if "session" not in manifest:
         return "stateless", None
     session_obj = as_dict(manifest.get("session"))
     if session_obj is None:
         msg = "plugin.json 的 session 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_session = set(session_obj) - SESSION_ALLOWED_KEYS
+    if unknown_session:
+        msg = f"plugin.json 的 session 包含未知字段：{sorted(unknown_session)}"
         raise RegistryError(msg)
     raw_mode = session_obj.get("mode")
     if not isinstance(raw_mode, str) or raw_mode not in SESSION_MODES:
@@ -204,12 +254,14 @@ def _parse_manifest_session(manifest: Mapping[str, object]) -> tuple[str, str | 
 
 def _parse_manifest_ops(manifest: Mapping[str, object], protocol: int) -> list[str]:
     if "ops" not in manifest:
-        return []
+        msg = "plugin.json 缺少必填字段 ops"
+        raise RegistryError(msg)
     raw_ops = manifest.get("ops")
     if not isinstance(raw_ops, list):
         msg = "plugin.json 的 ops 须为字符串数组"
         raise RegistryError(msg)
     ops: list[str] = []
+    seen_ops: set[str] = set()
     for raw_op in as_list(manifest.get("ops")):
         if not isinstance(raw_op, str):
             msg = "plugin.json 的 ops 元素须为字符串"
@@ -220,7 +272,14 @@ def _parse_manifest_ops(manifest: Mapping[str, object], protocol: int) -> list[s
         if protocol < PROTOCOL_V2 and raw_op in V2_ONLY_OPS:
             msg = f"操作 {raw_op} 仅在 protocol >= 2 时可用"
             raise RegistryError(msg)
+        if raw_op in seen_ops:
+            msg = f"ops 中包含重复项：{raw_op}"
+            raise RegistryError(msg)
+        seen_ops.add(raw_op)
         ops.append(raw_op)
+    if not ops:
+        msg = "ops 至少要声明一项操作"
+        raise RegistryError(msg)
     return ops
 
 

@@ -89,15 +89,15 @@
   "claims": [
     {
       "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+(?:/[0-9]+)?/[0-9]+(?:[/?#].*)?$"
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$"
     },
     {
       "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/s/[A-Za-z][A-Za-z0-9_]{3,31}/[0-9]+(?:[/?#].*)?$"
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/s/[A-Za-z][A-Za-z0-9_]{3,31}/[0-9]+/?(?:[?#].*)?$"
     },
     {
       "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?!(?:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)/)[A-Za-z][A-Za-z0-9_]{3,31}(?:/[0-9]+)?/[0-9]+(?:[/?#].*)?$"
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?!(?i:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)/)[A-Za-z][A-Za-z0-9_]{3,31}(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$"
     }
   ]
 }

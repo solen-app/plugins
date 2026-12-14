@@ -329,7 +329,8 @@ def test_manifest_compat_validation_rejects_missing_or_too_low_min_solen_version
     with pytest.raises(RegistryError, match=r"protocol < 2.*ui 或 session"):
         validate_manifest_compat({**manifest, "session": {"mode": "stateless"}})
 
-    # 声明 login 但非 session.scope == "account" 时必须同时声明 logout
+
+def test_manifest_v2_capability_matrix_and_strict_ui_session_fields() -> None:
     login_stateless: dict[str, object] = {
         "protocol": 2,
         "id": "v2demo",
@@ -343,14 +344,10 @@ def test_manifest_compat_validation_rejects_missing_or_too_low_min_solen_version
     with pytest.raises(RegistryError, match="logout"):
         validate_manifest_compat(login_stateless)
 
-    login_plugin_scope = {
-        **login_stateless,
-        "session": {"mode": "multiplex", "scope": "plugin"},
-    }
+    login_plugin_scope = {**login_stateless, "session": {"mode": "multiplex", "scope": "plugin"}}
     with pytest.raises(RegistryError, match="logout"):
         validate_manifest_compat(login_plugin_scope)
 
-    # 补齐 logout 后通过，且 legacy_compatible 为 False
     assert validate_manifest_compat({**login_plugin_scope, "ops": ["resolve", "login", "logout"]}) == (
         2,
         "0.7.0",
@@ -358,20 +355,39 @@ def test_manifest_compat_validation_rejects_missing_or_too_low_min_solen_version
         False,
     )
 
-    # scope == "account" 允许省略 logout（也可同时声明 logout）
-    login_account_scope = {
-        **login_stateless,
-        "session": {"mode": "multiplex", "scope": "account"},
-    }
+    login_account_scope = {**login_stateless, "session": {"mode": "multiplex", "scope": "account"}}
     assert validate_manifest_compat(login_account_scope) == (2, "0.7.0", 1, False)
 
-    # browse 与 ui.entries 双向一致性、cleanup 与 download 一致性、传输原语禁止入 ops
     with pytest.raises(RegistryError, match=r"ui\.entries"):
         validate_manifest_compat({**login_account_scope, "ops": ["resolve", "login", "browse"]})
     with pytest.raises(RegistryError, match="download"):
         validate_manifest_compat({**login_account_scope, "ops": ["resolve", "login", "cleanup"]})
     with pytest.raises(RegistryError, match="传输层协议原语"):
         validate_manifest_compat({**login_account_scope, "ops": ["resolve", "login", "shutdown"]})
+    with pytest.raises(RegistryError, match="未知字段"):
+        validate_manifest_compat({**login_account_scope, "ui": {"version": 1, "entry": []}})
+    with pytest.raises(RegistryError, match="未知字段"):
+        validate_manifest_compat({**login_account_scope, "session": {"mode": "stateless", "extra": 1}})
+    with pytest.raises(RegistryError, match=r"ui\.entries\[\]\.key"):
+        validate_manifest_compat(
+            {
+                **login_account_scope,
+                "ops": ["resolve", "login", "browse"],
+                "ui": {"version": 1, "entries": [{"key": "BAD KEY!", "op": "browse", "label": "浏览"}]},
+            }
+        )
+    with pytest.raises(RegistryError, match="op 须为 browse"):
+        validate_manifest_compat(
+            {
+                **login_account_scope,
+                "ops": ["resolve", "login", "browse"],
+                "ui": {"version": 1, "entries": [{"key": "ch", "op": "other", "label": "浏览"}]},
+            }
+        )
+    with pytest.raises(RegistryError, match="重复项"):
+        validate_manifest_compat({**login_account_scope, "ops": ["resolve", "resolve", "login"]})
+    with pytest.raises(RegistryError, match="至少要声明一项"):
+        validate_manifest_compat({**login_account_scope, "ops": []})
 
 
 def _pack_test_meta(
