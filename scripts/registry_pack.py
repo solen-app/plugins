@@ -8,11 +8,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
@@ -39,6 +41,17 @@ DEFAULT_MAX_ASK = 30
 MIN_CAPABILITY_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 0)
 SOLEN_VERSION_PARTS = 3
 PROTOCOL_V2 = 2
+UI_PROTOCOL_V1 = 1
+MAX_UI_ENTRIES = 16
+MAX_UI_ENTRY_LABEL_BYTES = 64
+UI_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+UI_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "entries"})
+UI_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset({"key", "op", "label", "label_i18n", "requires_account"})
+SESSION_ALLOWED_KEYS: frozenset[str] = frozenset({"mode", "scope"})
+TRANSPORT_PRIMITIVES: frozenset[str] = frozenset({"hello", "cancel", "control", "shutdown"})
+V2_ONLY_OPS: frozenset[str] = frozenset({"login", "browse", "logout", "cleanup"})
+SESSION_MODES: frozenset[str] = frozenset({"stateless", "multiplex"})
+SESSION_SCOPES: frozenset[str] = frozenset({"account", "plugin"})
 BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".so", ".dylib", ".pyd", ".bin"})
 BINARY_MAGICS: tuple[bytes, ...] = (
     b"\x7fELF",
@@ -113,6 +126,12 @@ def manifest_uses_i18n(manifest: Mapping[str, object]) -> bool:
     """判断清单是否包含 0.7.0 引入的任何 `_i18n` 字段键（即使为空对象也算，因 0.6.x 拒收未知字段）。"""
     if "name_i18n" in manifest or "description_i18n" in manifest:
         return True
+    ui_obj = as_dict(manifest.get("ui"))
+    if ui_obj is not None:
+        for raw_entry in as_list(ui_obj.get("entries")):
+            entry = as_dict(raw_entry)
+            if entry is not None and "label_i18n" in entry:
+                return True
     for raw_setting in as_list(manifest.get("settings")):
         setting = as_dict(raw_setting)
         if setting is None:
@@ -140,41 +159,222 @@ def _parse_manifest_min_version(manifest: Mapping[str, object]) -> str | None:
     return raw_min
 
 
-def _parse_manifest_ui_version(manifest: Mapping[str, object]) -> int | None:
+def _parse_manifest_ui(manifest: Mapping[str, object]) -> tuple[int | None, int, bool]:
+    """解析并严格校验 `ui` 字段，返回 `(ui_version, browse_entry_count, any_requires_account)`。"""
     if "ui" not in manifest:
-        return None
+        return None, 0, False
     ui_obj = as_dict(manifest.get("ui"))
     if ui_obj is None:
         msg = "plugin.json 的 ui 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_ui = set(ui_obj) - UI_ALLOWED_KEYS
+    if unknown_ui:
+        msg = f"plugin.json 的 ui 包含未知字段：{sorted(unknown_ui)}"
         raise RegistryError(msg)
     raw_ui_ver = ui_obj.get("version")
     if isinstance(raw_ui_ver, bool) or not isinstance(raw_ui_ver, int) or raw_ui_ver < 1:
         msg = f"plugin.json 的 ui.version 须为正整数，收到 {raw_ui_ver!r}"
         raise RegistryError(msg)
-    return raw_ui_ver
+    raw_entries = ui_obj.get("entries", [])
+    if not isinstance(raw_entries, list):
+        msg = "plugin.json 的 ui.entries 须为数组"
+        raise RegistryError(msg)
+    entries = as_list(ui_obj.get("entries"))
+    if len(entries) > MAX_UI_ENTRIES:
+        msg = f"ui.entries 最多允许 {MAX_UI_ENTRIES} 项，当前为 {len(entries)} 项"
+        raise RegistryError(msg)
+    browse_count, any_requires_account = _validate_ui_entries(entries)
+    return raw_ui_ver, browse_count, any_requires_account
+
+
+def _validate_single_ui_entry(item: object, seen_keys: set[str]) -> bool:
+    entry = as_dict(item)
+    if entry is None:
+        msg = "plugin.json 的 ui.entries 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_entry = set(entry) - UI_ENTRY_ALLOWED_KEYS
+    if unknown_entry:
+        msg = f"plugin.json 的 ui.entries[] 包含未知字段：{sorted(unknown_entry)}"
+        raise RegistryError(msg)
+    raw_key = entry.get("key")
+    if not isinstance(raw_key, str) or not UI_KEY_RE.match(raw_key):
+        msg = f"ui.entries[].key 不合法：{raw_key!r}"
+        raise RegistryError(msg)
+    if raw_key in seen_keys:
+        msg = f"ui.entries 中 key 重复：{raw_key}"
+        raise RegistryError(msg)
+    seen_keys.add(raw_key)
+    raw_op = entry.get("op")
+    if raw_op != "browse":
+        msg = f"ui.entries[{raw_key}] 的 op 须为 browse，收到 {raw_op!r}"
+        raise RegistryError(msg)
+    raw_label = entry.get("label")
+    if (
+        not isinstance(raw_label, str)
+        or not raw_label.strip()
+        or len(raw_label.encode("utf-8")) > MAX_UI_ENTRY_LABEL_BYTES
+        or any(unicodedata.category(ch) == "Cc" for ch in raw_label)
+    ):
+        msg = f"ui.entries[{raw_key}] 的 label 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_BYTES} 字节"
+        raise RegistryError(msg)
+    if "requires_account" not in entry:
+        return False
+    raw_req_acc = entry["requires_account"]
+    if not isinstance(raw_req_acc, bool):
+        msg = f"ui.entries[{raw_key}] 的 requires_account 须为布尔值，收到 {raw_req_acc!r}"
+        raise RegistryError(msg)
+    return raw_req_acc
+
+
+def _validate_ui_entries(entries: Sequence[object]) -> tuple[int, bool]:
+    seen_keys: set[str] = set()
+    browse_count = 0
+    any_requires_account = False
+    for item in entries:
+        if _validate_single_ui_entry(item, seen_keys):
+            any_requires_account = True
+        browse_count += 1
+    return browse_count, any_requires_account
+
+
+def _parse_manifest_session(manifest: Mapping[str, object]) -> tuple[str, str | None]:
+    """解析并严格校验 `session` 字段，返回 `(mode, scope)`（省略时返回 `("stateless", None)`）。"""
+    if "session" not in manifest:
+        return "stateless", None
+    session_obj = as_dict(manifest.get("session"))
+    if session_obj is None:
+        msg = "plugin.json 的 session 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_session = set(session_obj) - SESSION_ALLOWED_KEYS
+    if unknown_session:
+        msg = f"plugin.json 的 session 包含未知字段：{sorted(unknown_session)}"
+        raise RegistryError(msg)
+    raw_mode = session_obj.get("mode")
+    if not isinstance(raw_mode, str) or raw_mode not in SESSION_MODES:
+        msg = f"plugin.json 的 session.mode 不合法：{raw_mode!r}"
+        raise RegistryError(msg)
+    raw_scope = session_obj.get("scope")
+    if raw_mode == "stateless":
+        if raw_scope is not None:
+            msg = "session.mode 为 stateless 时禁止声明 scope"
+            raise RegistryError(msg)
+        return raw_mode, None
+    if not isinstance(raw_scope, str) or raw_scope not in SESSION_SCOPES:
+        msg = "session.mode 为 multiplex 时必须显式声明 scope（account 或 plugin）"
+        raise RegistryError(msg)
+    return raw_mode, raw_scope
+
+
+def _parse_manifest_ops(manifest: Mapping[str, object], protocol: int) -> list[str]:
+    if "ops" not in manifest:
+        msg = "plugin.json 缺少必填字段 ops"
+        raise RegistryError(msg)
+    raw_ops = manifest.get("ops")
+    if not isinstance(raw_ops, list):
+        msg = "plugin.json 的 ops 须为字符串数组"
+        raise RegistryError(msg)
+    ops: list[str] = []
+    seen_ops: set[str] = set()
+    for raw_op in as_list(manifest.get("ops")):
+        if not isinstance(raw_op, str):
+            msg = "plugin.json 的 ops 元素须为字符串"
+            raise RegistryError(msg)
+        if raw_op in TRANSPORT_PRIMITIVES:
+            msg = f"传输层协议原语 {raw_op!r} 禁止写入业务 ops"
+            raise RegistryError(msg)
+        if protocol < PROTOCOL_V2 and raw_op in V2_ONLY_OPS:
+            msg = f"操作 {raw_op} 仅在 protocol >= 2 时可用"
+            raise RegistryError(msg)
+        if raw_op in seen_ops:
+            msg = f"ops 中包含重复项：{raw_op}"
+            raise RegistryError(msg)
+        seen_ops.add(raw_op)
+        ops.append(raw_op)
+    if not ops:
+        msg = "ops 至少要声明一项操作"
+        raise RegistryError(msg)
+    return ops
+
+
+def _validate_v2_capability_matrix(
+    ops: Sequence[str],
+    ui_info: tuple[int | None, int, bool],
+    session_info: tuple[str, str | None],
+) -> None:
+    ui_version, browse_entry_count, any_requires_account = ui_info
+    session_mode, session_scope = session_info
+    op_set = set(ops)
+    has_login = "login" in op_set
+    has_browse = "browse" in op_set
+    has_logout = "logout" in op_set
+    has_cleanup = "cleanup" in op_set
+    is_account_scope = session_mode == "multiplex" and session_scope == "account"
+
+    if is_account_scope and not has_login:
+        msg = "session.scope 为 account 时 ops 必须包含 login"
+        raise RegistryError(msg)
+    if (has_login or has_browse) and ui_version != UI_PROTOCOL_V1:
+        msg = "声明 login 或 browse 操作时必须同时声明 ui.version = 1"
+        raise RegistryError(msg)
+    if has_browse and browse_entry_count == 0:
+        msg = "ops 声明 browse 时，ui.entries 必须至少包含一个 op 为 browse 的入口"
+        raise RegistryError(msg)
+    if browse_entry_count > 0 and not has_browse:
+        msg = "ui.entries 包含 browse 入口时，ops 必须声明 browse"
+        raise RegistryError(msg)
+    if any_requires_account and not has_login:
+        msg = "ui.entries 声明 requires_account 时，ops 必须包含 login"
+        raise RegistryError(msg)
+    if has_logout and not has_login:
+        msg = "ops 声明 logout 时必须同时声明 login"
+        raise RegistryError(msg)
+    if has_login and not is_account_scope and not has_logout:
+        msg = '非 scope: "account" 的插件声明 login 时，ops 必须同时包含 logout 以清理自管凭据'
+        raise RegistryError(msg)
+    if has_cleanup and "download" not in op_set:
+        msg = "ops 声明 cleanup 时必须同时声明 download"
+        raise RegistryError(msg)
 
 
 def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str | None, int | None, bool]:
-    """校验清单协议、最低版本与界面协议自洽性，返回 `(protocol, min_solen_version, ui_version, legacy_compatible)`。"""
+    """校验清单协议与兼容自洽性，返回 `(protocol, min_solen_version, ui_version, legacy_compatible)`。"""
     raw_proto = manifest.get("protocol")
     if isinstance(raw_proto, bool) or not isinstance(raw_proto, int) or raw_proto < 1:
         msg = f"plugin.json 的 protocol 须为正整数，收到 {raw_proto!r}"
         raise RegistryError(msg)
     protocol = raw_proto
+    has_ui_key = "ui" in manifest
+    has_session_key = "session" in manifest
+    if protocol < PROTOCOL_V2 and (has_ui_key or has_session_key):
+        msg = "protocol < 2 的插件清单禁止携带 ui 或 session 字段"
+        raise RegistryError(msg)
+
     min_ver_str = _parse_manifest_min_version(manifest)
-    ui_version = _parse_manifest_ui_version(manifest)
+    ui_info = _parse_manifest_ui(manifest)
+    ui_version = ui_info[0]
+    session_info = _parse_manifest_session(manifest)
+    ops = _parse_manifest_ops(manifest, protocol)
+    _validate_v2_capability_matrix(ops, ui_info, session_info)
+
     uses_i18n = manifest_uses_i18n(manifest)
     min_label = ".".join(str(x) for x in MIN_CAPABILITY_SOLEN_VERSION)
-    if min_ver_str is None and (protocol >= PROTOCOL_V2 or ui_version is not None or uses_i18n):
-        reason = (
-            f"插件协议第 {protocol} 版"
-            if protocol >= PROTOCOL_V2
-            else ("清单声明了 ui.version" if ui_version is not None else "清单使用了多语言译文字段")
-        )
+    if min_ver_str is None and (protocol >= PROTOCOL_V2 or has_ui_key or has_session_key or uses_i18n):
+        if protocol >= PROTOCOL_V2:
+            reason = f"插件协议第 {protocol} 版"
+        elif has_ui_key or has_session_key:
+            reason = "清单声明了 ui 或 session"
+        else:
+            reason = "清单使用了多语言译文字段"
         msg = f"{reason}，必须声明 min_solen_version（不低于 {min_label}）"
         raise RegistryError(msg)
 
-    legacy_compatible = protocol == 1 and "min_solen_version" not in manifest and "ui" not in manifest and not uses_i18n
+    legacy_compatible = (
+        protocol == 1
+        and "min_solen_version" not in manifest
+        and not has_ui_key
+        and not has_session_key
+        and not uses_i18n
+    )
     return protocol, min_ver_str, ui_version, legacy_compatible
 
 

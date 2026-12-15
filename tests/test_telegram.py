@@ -1,0 +1,1729 @@
+"""Telegram（非官方）协议 2 插件离线单元与全双工协议级测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from plugin_loader import load_plugin_module
+from registry_pack import as_dict, as_list
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    import pytest
+    import solen_plugin
+
+tg_mod: Any = load_plugin_module("telegram", "main")
+
+EXPECTED_PROTOCOL_V2 = 2
+EXPECTED_UI_V1 = 1
+EXPECTED_REV_2 = 2
+EXPECTED_REV_3 = 3
+EXPECTED_REV_4 = 4
+EXPECTED_PAGE_TWO_ENTRIES = 1
+EXPECTED_SOCKS_PORT = 7897
+MIN_CLOSE_WAIT_SECONDS = 0.06
+PROTECTED_CHAT_ID = -100999
+SAVED_USER_ID = 7001
+PAGE_TWO_SIZE = 7000
+PAGE_TWO_DURATION = 80.0
+DEFAULT_API_CREDS: dict[str, object] = {"api_id": "123456", "api_hash": "deadbeef0123456789"}
+
+
+def _obj(value: object) -> dict[str, object]:
+    return as_dict(value) or {}
+
+
+def _items(value: object) -> list[dict[str, object]]:
+    return [_obj(item) for item in as_list(value)]
+
+
+@dataclass
+class FakeTdTransport:
+    """可编程的离线 TDLib JSON 传输桩，模拟 `solen_tdjson` 1.8.72 全双工异步行为。"""
+
+    version: str = "1.8.72"
+    initial_auth_state: dict[str, object] = field(
+        default_factory=lambda: {"@type": "authorizationStateWaitPhoneNumber"}
+    )
+    handlers: dict[str, Callable[[FakeTdTransport, dict[str, object]], dict[str, object] | None]] = field(
+        default_factory=dict
+    )
+    close_delay: float = 0.02
+    created_clients: int = 0
+    sent_requests: list[dict[str, object]] = field(default_factory=list)
+    executed_requests: list[dict[str, object]] = field(default_factory=list)
+    _inbox: queue.Queue[bytes] = field(default_factory=queue.Queue)
+    _client_id: int = 0
+    _params_ready: bool = False
+    _pre_params_queue: list[tuple[int, dict[str, object]]] = field(default_factory=list)
+    _auth_state_type: str = ""
+
+    def create_client_id(self) -> int:
+        """创建模拟客户端编号并推送初始 `WaitTdlibParameters` 事件。"""
+        self.created_clients += 1
+        self._client_id = self.created_clients
+        self._params_ready = False
+        self._pre_params_queue.clear()
+        self._auth_state_type = ""
+        self.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateWaitTdlibParameters"},
+            }
+        )
+        return self._client_id
+
+    def push_event(self, payload: Mapping[str, object]) -> None:
+        """向接收队列注入一条异步 TDLib 事件。"""
+        wire = dict(payload)
+        wire.setdefault("@client_id", self._client_id or 1)
+        if wire.get("@type") == "updateAuthorizationState":
+            auth = _obj(wire.get("authorization_state"))
+            auth_type = str(auth.get("@type") or "")
+            if auth_type:
+                self._auth_state_type = auth_type
+        self._inbox.put(json.dumps(wire, ensure_ascii=False).encode("utf-8"))
+
+    def execute(self, request: bytes) -> bytes | None:
+        """记录并返回同步 `td_execute` 调用结果。"""
+        req = _obj(json.loads(request.decode("utf-8")))
+        self.executed_requests.append(req)
+        return json.dumps({"@type": "ok"}).encode("utf-8")
+
+    def receive(self, timeout: float) -> bytes | None:
+        """从事件队列读取下一条 JSON 字节消息。"""
+        try:
+            return self._inbox.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _flush_pre_params_queue(self) -> None:
+        queued = list(self._pre_params_queue)
+        self._pre_params_queue.clear()
+        for q_cid, q_req in queued:
+            self._dispatch_request(q_cid, q_req)
+
+    def _check_auth_precondition(self, req_type: str) -> dict[str, object] | None:
+        required_state = {
+            "requestQrCodeAuthentication": "authorizationStateWaitPhoneNumber",
+            "setAuthenticationPhoneNumber": "authorizationStateWaitPhoneNumber",
+            "checkAuthenticationCode": "authorizationStateWaitCode",
+            "resendAuthenticationCode": "authorizationStateWaitCode",
+            "checkAuthenticationPassword": "authorizationStateWaitPassword",
+        }.get(req_type)
+        if required_state is not None and self._auth_state_type != required_state:
+            return {"@type": "error", "code": 400, "message": f"Call to {req_type} unexpected"}
+        return None
+
+    def _emit_closed_async(self) -> None:
+        def emit_closed() -> None:
+            time.sleep(self.close_delay)
+            self.push_event(
+                {
+                    "@type": "updateAuthorizationState",
+                    "authorization_state": {"@type": "authorizationStateClosed"},
+                }
+            )
+
+        threading.Thread(target=emit_closed, daemon=True).start()
+
+    def _dispatch_request(self, client_id: int, req: dict[str, object]) -> None:
+        req_type = str(req.get("@type") or "")
+        extra = req.get("@extra")
+
+        def reply(obj: Mapping[str, object]) -> None:
+            wire = dict(obj)
+            wire["@client_id"] = client_id
+            if extra is not None:
+                wire["@extra"] = extra
+            self._inbox.put(json.dumps(wire, ensure_ascii=False).encode("utf-8"))
+
+        precond_err = self._check_auth_precondition(req_type)
+        if precond_err is not None:
+            reply(precond_err)
+            return
+
+        custom = self.handlers.get(req_type)
+        if custom is not None:
+            result = custom(self, req)
+            if result is not None:
+                reply(result)
+            return
+
+        if req_type == "setTdlibParameters":
+            self._params_ready = True
+            reply({"@type": "ok"})
+            self.push_event(
+                {
+                    "@type": "updateAuthorizationState",
+                    "authorization_state": dict(self.initial_auth_state),
+                }
+            )
+            self._flush_pre_params_queue()
+            return
+        if req_type in {"addProxy", "disableProxy", "loadChats", "cancelDownloadFile", "deleteFile"}:
+            reply({"@type": "ok"})
+            return
+        if req_type in {"close", "logOut"}:
+            if extra is not None:
+                reply({"@type": "ok"})
+            self._emit_closed_async()
+            return
+        reply({"@type": "error", "code": 400, "message": f"Unhandled fake request: {req_type}"})
+
+    def send(self, client_id: int, request: bytes) -> None:
+        """路由并响应异步 `td_send` 请求；还原真实 TDLib 行为，在 `setTdlibParameters` 前暂存代理请求不提前回包。"""
+        req = _obj(json.loads(request.decode("utf-8")))
+        self.sent_requests.append(req)
+        req_type = str(req.get("@type") or "")
+        if not self._params_ready and req_type in {"addProxy", "disableProxy"}:
+            self._pre_params_queue.append((client_id, req))
+            return
+        self._dispatch_request(client_id, req)
+
+
+class _LivePipe:
+    """支持后台线程持续收发 JSON 行的双向文本通道，用于测试 `multiplex` 全双工交互。"""
+
+    def __init__(self, app: solen_plugin.Plugin) -> None:
+        self._in_r, self._in_w = os.pipe()
+        self._out_r, self._out_w = os.pipe()
+        self._req_reader = os.fdopen(self._in_r, "r", encoding="utf-8", buffering=1)
+        self._req_writer = os.fdopen(self._in_w, "w", encoding="utf-8", buffering=1)
+        self._rep_reader = os.fdopen(self._out_r, "r", encoding="utf-8", buffering=1)
+        self._rep_writer = os.fdopen(self._out_w, "w", encoding="utf-8", buffering=1)
+        self._messages: queue.Queue[dict[str, object] | None] = queue.Queue()
+        self._server_thread = threading.Thread(
+            target=self._run_server,
+            args=(app,),
+            daemon=True,
+        )
+        self._reader_thread = threading.Thread(target=self._read_replies, daemon=True)
+        self._server_thread.start()
+        self._reader_thread.start()
+
+    def _run_server(self, app: solen_plugin.Plugin) -> None:
+        try:
+            app.serve_streams(self._req_reader, self._rep_writer, exit_on_abort=False)
+        finally:
+            self._rep_writer.close()
+            self._req_reader.close()
+
+    def _read_replies(self) -> None:
+        try:
+            for line in self._rep_reader:
+                if line.strip():
+                    self._messages.put(_obj(json.loads(line)))
+        finally:
+            self._messages.put(None)
+            self._rep_reader.close()
+
+    def send(self, payload: Mapping[str, object]) -> None:
+        self._req_writer.write(json.dumps(dict(payload), ensure_ascii=True) + "\n")
+        self._req_writer.flush()
+
+    def recv(self, *, timeout: float = 5.0) -> dict[str, object]:
+        item = self._messages.get(timeout=timeout)
+        assert item is not None, "插件响应管道意外关闭"
+        return item
+
+    def recv_terminal(self, req_id: int, *, timeout: float = 5.0) -> tuple[dict[str, object], list[dict[str, object]]]:
+        intermediates: list[dict[str, object]] = []
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.05, deadline - time.monotonic())
+            msg = self.recv(timeout=rem)
+            if msg.get("id") == req_id and ("ok" in msg or "error" in msg):
+                return msg, intermediates
+            intermediates.append(msg)
+
+    def close(self) -> None:
+        if not self._req_writer.closed:
+            self._req_writer.close()
+        self._server_thread.join(timeout=3.0)
+        self._reader_thread.join(timeout=3.0)
+
+
+@dataclass(frozen=True)
+class _HelloOpts:
+    role: str = "account"
+    account_id: str | None = "7001"
+    settings: Mapping[str, object] | None = None
+    proxy: str = ""
+    speed_limit: int | None = None
+
+
+def _hello_frame(tmp_path: Path, opts: _HelloOpts | None = None) -> dict[str, object]:
+    cfg = opts or _HelloOpts()
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "id": 0,
+        "op": "hello",
+        "protocol": 2,
+        "ui_versions": [1],
+        "session": {
+            "mode": "multiplex",
+            "scope": "account",
+            "role": cfg.role,
+            "account_id": cfg.account_id,
+        },
+        "runtimes": {"python": "python3"},
+        "data_dir": str(data_dir),
+        "cache_dir": str(cache_dir),
+        "settings": dict(cfg.settings if cfg.settings is not None else DEFAULT_API_CREDS),
+        "proxy": cfg.proxy,
+        "speed_limit": cfg.speed_limit,
+    }
+
+
+@dataclass(frozen=True)
+class _VideoSpec:
+    chat_id: int
+    msg_id: int
+    file_id: int
+    unique_id: str = "uid-video-1"
+    file_name: str = "demo_clip.mp4"
+    size: int = 1024
+    duration: int = 95
+    can_be_saved: bool = True
+
+
+def _video_message(spec: _VideoSpec) -> dict[str, object]:
+    return {
+        "@type": "message",
+        "id": spec.msg_id,
+        "chat_id": spec.chat_id,
+        "can_be_saved": spec.can_be_saved,
+        "content": {
+            "@type": "messageVideo",
+            "caption": {"@type": "formattedText", "text": "示例视频字幕"},
+            "video": {
+                "@type": "video",
+                "duration": spec.duration,
+                "width": 1920,
+                "height": 1080,
+                "file_name": spec.file_name,
+                "mime_type": "video/mp4",
+                "video": {
+                    "@type": "file",
+                    "id": spec.file_id,
+                    "size": spec.size,
+                    "expected_size": spec.size,
+                    "local": {
+                        "@type": "localFile",
+                        "path": "",
+                        "can_be_downloaded": True,
+                        "is_downloading_active": False,
+                        "is_downloading_completed": False,
+                        "downloaded_prefix_size": 0,
+                        "downloaded_size": 0,
+                    },
+                    "remote": {"@type": "remoteFile", "id": "rem-1", "unique_id": spec.unique_id},
+                },
+            },
+        },
+    }
+
+
+def _open_pipe(
+    fake: FakeTdTransport, tmp_path: Path, opts: _HelloOpts | None = None
+) -> tuple[_LivePipe, dict[str, object]]:
+    app: solen_plugin.Plugin
+    app, _ = tg_mod.create_plugin(lambda: fake)
+    pipe = _LivePipe(app)
+    pipe.send(_hello_frame(tmp_path, opts))
+    ack, _ = pipe.recv_terminal(0)
+    return pipe, ack
+
+
+def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
+    manifest = _obj(json.loads(Path(tg_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
+    assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
+    assert manifest["min_solen_version"] == "0.7.1"
+    assert manifest["session"] == {"mode": "multiplex", "scope": "account"}
+    assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V1
+    assert "非官方" in str(manifest["name"])
+    assert "Unofficial" in str(_obj(manifest["name_i18n"])["en"])
+    settings_by_key = {str(item["key"]): item for item in _items(manifest["settings"])}
+    assert settings_by_key["api_id"]["default"] == ""
+    assert settings_by_key["api_hash"]["type"] == "secret"
+    assert "default" not in settings_by_key["api_hash"]
+    assert settings_by_key["save_protected"]["default"] is False
+    src_text = Path(tg_mod.__file__).read_text(encoding="utf-8")
+    assert "17349" not in src_text
+    assert "344583e45741c457fe1862106095a5eb" not in src_text
+
+    # quick 槽零锁：不创建 TDLib 实例
+    fake = FakeTdTransport()
+    pipe, ack = _open_pipe(fake, tmp_path / "quick", _HelloOpts(role="quick", account_id=None, settings={}))
+    try:
+        ack_ok = _obj(ack["ok"])
+        assert ack_ok["id"] == "telegram"
+        assert ack_ok["protocol"] == EXPECTED_PROTOCOL_V2
+        assert ack_ok["ui_version"] == EXPECTED_UI_V1
+        assert ack_ok["session"] == "multiplex"
+        assert ack_ok["package_version"] == "1.8.72"
+        assert fake.created_clients == 0
+        pipe.send({"id": 1, "op": "shutdown"})
+        shut, _ = pipe.recv_terminal(1)
+        assert shut == {"id": 1, "ok": {}}
+        assert fake.created_clients == 0
+    finally:
+        pipe.close()
+
+
+def test_default_and_partial_credentials_and_system_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 留空时自动回退至内置默认 AppDesktop 凭据且 system_version 非空
+    monkeypatch.delenv("SOLEN_TELEGRAM_API_ID", raising=False)
+    monkeypatch.delenv("SOLEN_TELEGRAM_API_HASH", raising=False)
+    fake_default = FakeTdTransport(initial_auth_state={"@type": "authorizationStateWaitPhoneNumber"})
+
+    def _on_req_qr(transport: FakeTdTransport, _req: dict[str, object]) -> dict[str, object]:
+        transport.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=def",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    fake_default.handlers["requestQrCodeAuthentication"] = _on_req_qr
+    pipe_def, _ = _open_pipe(fake_default, tmp_path / "defcred", _HelloOpts(role="login", account_id=None, settings={}))
+    try:
+        pipe_def.send({"id": 1, "op": "login", "flow": "f_def", "event": "open", "proxy": ""})
+        ok_resp, _ = pipe_def.recv_terminal(1)
+        assert "ok" in ok_resp
+        assert fake_default.created_clients == 1
+        params_req = next(r for r in fake_default.sent_requests if r.get("@type") == "setTdlibParameters")
+        assert params_req["api_id"] == tg_mod.DEFAULT_API_ID
+        assert params_req["api_hash"] == tg_mod.DEFAULT_API_HASH
+        sys_ver = params_req["system_version"]
+        assert isinstance(sys_ver, str)
+        assert sys_ver.strip() != ""
+        pipe_def.send({"id": 2, "op": "shutdown"})
+        pipe_def.recv_terminal(2)
+    finally:
+        pipe_def.close()
+
+    # 半填凭据（只填 api_id 或只填 api_hash）时明确报错且不启动 TDLib
+    for partial_settings in ({"api_id": "123456"}, {"api_hash": "abc123"}):
+        fake2 = FakeTdTransport()
+        pipe2, _ = _open_pipe(
+            fake2,
+            tmp_path / f"partial-{len(partial_settings)}-{next(iter(partial_settings))}",
+            _HelloOpts(role="login", account_id=None, settings=partial_settings),
+        )
+        try:
+            pipe2.send({"id": 1, "op": "login", "flow": "f0", "event": "open", "proxy": ""})
+            err_resp, _ = pipe2.recv_terminal(1)
+            assert "API" in str(_obj(err_resp["error"])["message"])
+            assert fake2.created_clients == 0
+            pipe2.send({"id": 2, "op": "shutdown"})
+            pipe2.recv_terminal(2)
+        finally:
+            pipe2.close()
+
+
+def test_proxy_nested_add_dynamic_control_and_logout_wait_closed(tmp_path: Path) -> None:
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    pipe, _ = _open_pipe(
+        fake,
+        tmp_path / "proxy",
+        _HelloOpts(proxy="socks5://u1:p%401@127.0.0.1:7897"),
+    )
+    try:
+        pipe.send({"id": 1, "op": "browse", "flow": "b1", "event": "open", "entry": "channels", "account_id": "7001"})
+        res, _ = pipe.recv_terminal(1)
+        assert "ok" in res
+
+        types = [str(r.get("@type")) for r in fake.sent_requests]
+        add_idx = types.index("addProxy")
+        assert add_idx < types.index("setTdlibParameters")
+        first_proxy = fake.sent_requests[add_idx]
+        assert first_proxy["enable"] is True
+        nested = _obj(first_proxy["proxy"])
+        assert nested["@type"] == "proxy"
+        assert nested["server"] == "127.0.0.1"
+        assert nested["port"] == EXPECTED_SOCKS_PORT
+        assert nested["type"] == {"@type": "proxyTypeSocks5", "username": "u1", "password": "p@1"}
+
+        pipe.send({"id": 2, "op": "control", "proxy": "http://127.0.0.1:8080", "speed_limit": None})
+        assert pipe.recv_terminal(2)[0] == {"id": 2, "ok": {}}
+        http_add = [r for r in fake.sent_requests if r.get("@type") == "addProxy"][-1]
+        http_type = _obj(_obj(http_add["proxy"])["type"])
+        assert http_type["@type"] == "proxyTypeHttp"
+        assert http_type["http_only"] is False
+
+        pipe.send({"id": 3, "op": "control", "proxy": ""})
+        assert pipe.recv_terminal(3)[0] == {"id": 3, "ok": {}}
+        assert any(r.get("@type") == "disableProxy" for r in fake.sent_requests)
+
+        fake.close_delay = 0.08
+        t0 = time.monotonic()
+        pipe.send({"id": 4, "op": "logout", "account_id": "7001", "proxy": ""})
+        assert pipe.recv_terminal(4)[0] == {"id": 4, "ok": {}}
+        assert time.monotonic() - t0 >= MIN_CLOSE_WAIT_SECONDS
+        assert any(r.get("@type") == "logOut" for r in fake.sent_requests)
+
+        pipe.send({"id": 5, "op": "shutdown"})
+        assert pipe.recv_terminal(5)[0] == {"id": 5, "ok": {}}
+    finally:
+        pipe.close()
+
+
+def test_shutdown_waits_for_authorization_state_closed(tmp_path: Path) -> None:
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"}, close_delay=0.08)
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": 7002, "first_name": "Bob"}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    pipe, _ = _open_pipe(fake, tmp_path / "shut", _HelloOpts(account_id="7002"))
+    try:
+        pipe.send({"id": 1, "op": "browse", "flow": "b2", "event": "open", "entry": "channels", "account_id": "7002"})
+        pipe.recv_terminal(1)
+
+        t0 = time.monotonic()
+        pipe.send({"id": 2, "op": "shutdown"})
+        assert pipe.recv_terminal(2)[0] == {"id": 2, "ok": {}}
+        assert time.monotonic() - t0 >= MIN_CLOSE_WAIT_SECONDS
+        assert any(r.get("@type") == "close" for r in fake.sent_requests)
+    finally:
+        pipe.close()
+
+
+def test_login_qr_auto_refresh_and_2fa_preserves_password_spaces(tmp_path: Path) -> None:
+    fake = FakeTdTransport()
+    expected_pass = "  " + "alpha beta" + "  "
+    received: list[str] = []
+
+    def handle_qr(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=TOKEN_V1",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_check(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        submitted = str(req.get("password") or "")
+        received.append(submitted)
+        if submitted != expected_pass:
+            return {"@type": "error", "code": 400, "message": "PASSWORD_HASH_INVALID"}
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateReady"},
+            }
+        )
+        return {"@type": "ok"}
+
+    fake.handlers["requestQrCodeAuthentication"] = handle_qr
+    fake.handlers["checkAuthenticationPassword"] = handle_check
+    fake.handlers["getMe"] = lambda _t, _r: {
+        "@type": "user",
+        "id": 998877,
+        "first_name": "Lin",
+        "last_name": "Solen",
+        "usernames": {"editable_username": "linsolen"},
+    }
+
+    pipe, _ = _open_pipe(fake, tmp_path / "qr", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_qr", "event": "open", "proxy": ""})
+        view1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
+        assert view1["rev"] == 1
+        assert _items(view1["blocks"])[0]["payload"] == "tg://login?token=TOKEN_V1"
+        assert _items(view1["actions"])[0]["send"] == []
+
+        pipe.send({"id": 2, "op": "login", "flow": "f_qr", "event": "poll", "rev": 1})
+        assert pipe.recv_terminal(2)[0]["ok"] == {"pending": True}
+
+        fake.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=TOKEN_V2",
+                },
+            }
+        )
+        time.sleep(0.05)
+        pipe.send({"id": 3, "op": "login", "flow": "f_qr", "event": "poll", "rev": 1})
+        view2 = _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])
+        assert view2["rev"] == EXPECTED_REV_2
+        assert _items(view2["blocks"])[0]["payload"] == "tg://login?token=TOKEN_V2"
+
+        fake.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateWaitPassword", "password_hint": "my hint"},
+            }
+        )
+        time.sleep(0.05)
+        pipe.send({"id": 4, "op": "login", "flow": "f_qr", "event": "poll", "rev": 2})
+        view3 = _obj(_obj(pipe.recv_terminal(4)[0]["ok"])["view"])
+        assert view3["rev"] == EXPECTED_REV_3
+        form_block = next(b for b in _items(view3["blocks"]) if b["type"] == "form")
+        secret_field = _items(form_block["fields"])[0]
+        assert secret_field["type"] == "password"
+        assert "value" not in secret_field
+
+        pipe.send(
+            {
+                "id": 5,
+                "op": "login",
+                "flow": "f_qr",
+                "event": "submit",
+                "rev": 3,
+                "action": "verify_password",
+                "values": {"password": "wrong"},
+            }
+        )
+        view4 = _obj(_obj(pipe.recv_terminal(5)[0]["ok"])["view"])
+        assert view4["rev"] == EXPECTED_REV_4
+        assert _items(view4["blocks"])[0]["tone"] == "error"
+
+        pipe.send(
+            {
+                "id": 6,
+                "op": "login",
+                "flow": "f_qr",
+                "event": "submit",
+                "rev": 4,
+                "action": "verify_password",
+                "values": {"password": expected_pass},
+            }
+        )
+        assert pipe.recv_terminal(6)[0]["ok"] == {
+            "account": {"id": "998877", "name": "Lin Solen", "handle": "@linsolen"},
+        }
+        assert received == ["wrong", expected_pass]
+        pipe.send({"id": 7, "op": "shutdown"})
+        pipe.recv_terminal(7)
+    finally:
+        pipe.close()
+
+
+def test_login_phone_otp_and_idempotent_cancel(tmp_path: Path) -> None:
+    fake = FakeTdTransport()
+    seen_codes: list[str] = []
+
+    def handle_qr(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=INIT",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_phone(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateWaitCode"},
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_code(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        code = str(req.get("code") or "")
+        seen_codes.append(code)
+        if code != "00421":
+            return {"@type": "error", "code": 400, "message": "PHONE_CODE_INVALID"}
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateReady"},
+            }
+        )
+        return {"@type": "ok"}
+
+    fake.handlers["requestQrCodeAuthentication"] = handle_qr
+    fake.handlers["setAuthenticationPhoneNumber"] = handle_phone
+    fake.handlers["checkAuthenticationCode"] = handle_code
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": 5566, "first_name": "PhoneUser"}
+
+    pipe, _ = _open_pipe(fake, tmp_path / "phone", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_ph", "event": "open", "proxy": ""})
+        pipe.recv_terminal(1)
+
+        pipe.send(
+            {"id": 2, "op": "login", "flow": "f_ph", "event": "submit", "rev": 1, "action": "use_phone", "values": {}}
+        )
+        assert _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])["rev"] == EXPECTED_REV_2
+
+        pipe.send(
+            {
+                "id": 3,
+                "op": "login",
+                "flow": "f_ph",
+                "event": "submit",
+                "rev": 2,
+                "action": "send_code",
+                "values": {"phone": "+8613800138000"},
+            }
+        )
+        v_otp = _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])
+        otp_form = next(b for b in _items(v_otp["blocks"]) if b["type"] == "form")
+        otp_field = _items(otp_form["fields"])[0]
+        assert otp_field["type"] == "otp"
+        assert "value" not in otp_field
+
+        pipe.send(
+            {
+                "id": 4,
+                "op": "login",
+                "flow": "f_ph",
+                "event": "submit",
+                "rev": 3,
+                "action": "verify_code",
+                "values": {"code": "00421"},
+            }
+        )
+        assert _obj(pipe.recv_terminal(4)[0]["ok"])["account"] == {"id": "5566", "name": "PhoneUser"}
+        assert seen_codes == ["00421"]
+        assert fake.created_clients == EXPECTED_REV_2
+
+        pipe.send({"id": 5, "op": "login", "flow": "f_ph", "event": "cancel", "rev": 3})
+        assert pipe.recv_terminal(5)[0] == {"id": 5, "ok": {"cancelled": True}}
+        pipe.send({"id": 6, "op": "shutdown"})
+        pipe.recv_terminal(6)
+    finally:
+        pipe.close()
+
+
+def test_resolve_account_required_missing_and_expired(tmp_path: Path) -> None:
+    fake_anon = FakeTdTransport()
+    pipe_a, _ = _open_pipe(fake_anon, tmp_path / "anon", _HelloOpts(role="anonymous", account_id=None))
+    try:
+        pipe_a.send({"id": 1, "op": "resolve", "url": "https://t.me/telegram/200", "account_id": None})
+        err_missing = _obj(pipe_a.recv_terminal(1)[0]["error"])
+        assert err_missing["kind"] == "account_required"
+        assert err_missing["reason"] == "missing"
+        pipe_a.send({"id": 2, "op": "shutdown"})
+        pipe_a.recv_terminal(2)
+    finally:
+        pipe_a.close()
+
+    fake_exp = FakeTdTransport(initial_auth_state={"@type": "authorizationStateWaitPhoneNumber"})
+    pipe_e, _ = _open_pipe(fake_exp, tmp_path / "exp", _HelloOpts(role="account", account_id="7001"))
+    try:
+        pipe_e.send({"id": 1, "op": "resolve", "url": "https://t.me/telegram/200", "account_id": "7001"})
+        err_exp = _obj(pipe_e.recv_terminal(1)[0]["error"])
+        assert err_exp["kind"] == "account_required"
+        assert err_exp["reason"] == "expired"
+        pipe_e.send({"id": 2, "op": "shutdown"})
+        pipe_e.recv_terminal(2)
+    finally:
+        pipe_e.close()
+
+
+def _make_resolve_fake() -> FakeTdTransport:
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Tester"}
+    fake.handlers["getChat"] = lambda _t, req: {
+        "@type": "chat",
+        "id": req["chat_id"],
+        "title": "Test Channel",
+        "has_protected_content": req["chat_id"] == PROTECTED_CHAT_ID,
+    }
+    fake.handlers["getMessageLink"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "not public"}
+    fake.handlers["getMessageProperties"] = lambda _t, req: {
+        "@type": "messageProperties",
+        "can_be_saved": req["chat_id"] != PROTECTED_CHAT_ID,
+    }
+
+    def handle_link_info(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        url = str(req.get("url") or "")
+        if url == "https://t.me/telegram/200":
+            return {
+                "@type": "messageLinkInfo",
+                "is_public": True,
+                "chat_id": -100100,
+                "message": _video_message(
+                    _VideoSpec(chat_id=-100100, msg_id=200 << 20, file_id=10, unique_id="uid-pub-200", size=4096)
+                ),
+            }
+        if url == "https://t.me/c/555/15/42":
+            return {
+                "@type": "messageLinkInfo",
+                "is_public": False,
+                "chat_id": -100555,
+                "message": {
+                    "@type": "message",
+                    "id": 42 << 20,
+                    "chat_id": -100555,
+                    "can_be_saved": True,
+                    "content": {
+                        "@type": "messageDocument",
+                        "document": {
+                            "@type": "document",
+                            "file_name": "archive.zip",
+                            "mime_type": "application/zip",
+                            "document": {
+                                "@type": "file",
+                                "id": 11,
+                                "size": 8192,
+                                "remote": {"@type": "remoteFile", "unique_id": "uid-doc-42"},
+                            },
+                        },
+                    },
+                },
+            }
+        if url == "https://t.me/c/999/7":
+            return {
+                "@type": "messageLinkInfo",
+                "is_public": False,
+                "chat_id": PROTECTED_CHAT_ID,
+                "message": _video_message(
+                    _VideoSpec(
+                        chat_id=PROTECTED_CHAT_ID,
+                        msg_id=7 << 20,
+                        file_id=12,
+                        unique_id="uid-prot-7",
+                        can_be_saved=False,
+                    )
+                ),
+            }
+        if url == "https://t.me/c/403/1":
+            return {"@type": "error", "code": 400, "message": "CHANNEL_PRIVATE"}
+        return {"@type": "error", "code": 404, "message": "Message not found"}
+
+    fake.handlers["getMessageLinkInfo"] = handle_link_info
+    return fake
+
+
+def test_resolve_public_private_document_forbidden_and_protected_toggle(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    pipe, _ = _open_pipe(fake, tmp_path / "ok")
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": "https://t.me/s/telegram/200", "account_id": "7001"})
+        media1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
+        fmt1 = _items(media1["formats"])[0]
+        assert media1["id"] == f"-100100:{200 << 20}"
+        assert fmt1["id"] == "uid-pub-200"
+        assert fmt1["protocol"] == "mtproto"
+        assert fmt1["download"] == "plugin"
+
+        pipe.send({"id": 2, "op": "resolve", "url": "https://t.me/c/555/15/42", "account_id": "7001"})
+        fmt2 = _items(_obj(_obj(pipe.recv_terminal(2)[0]["ok"])["media"])["formats"])[0]
+        assert fmt2["video"] == "none"
+        assert fmt2["audio"] == "none"
+        assert fmt2["ext"] == "zip"
+        assert fmt2["id"] == "uid-doc-42"
+
+        pipe.send({"id": 3, "op": "resolve", "url": "https://t.me/c/403/1", "account_id": "7001"})
+        err3 = _obj(pipe.recv_terminal(3)[0]["error"])
+        assert err3["kind"] == "account_required"
+        assert err3["reason"] == "forbidden"
+
+        pipe.send({"id": 4, "op": "resolve", "url": "https://t.me/c/999/7", "account_id": "7001"})
+        assert _obj(pipe.recv_terminal(4)[0]["error"])["kind"] == "blocked"
+
+        pipe.send({"id": 5, "op": "shutdown"})
+        pipe.recv_terminal(5)
+    finally:
+        pipe.close()
+
+    fake_allow = _make_resolve_fake()
+    allow_settings: dict[str, object] = {**DEFAULT_API_CREDS, "save_protected": True}
+    pipe_allow, _ = _open_pipe(fake_allow, tmp_path / "allow", _HelloOpts(settings=allow_settings))
+    try:
+        pipe_allow.send({"id": 1, "op": "resolve", "url": "https://t.me/c/999/7", "account_id": "7001"})
+        fmt_ok = _items(_obj(_obj(pipe_allow.recv_terminal(1)[0]["ok"])["media"])["formats"])[0]
+        assert fmt_ok["id"] == "uid-prot-7"
+        pipe_allow.send({"id": 2, "op": "shutdown"})
+        pipe_allow.recv_terminal(2)
+    finally:
+        pipe_allow.close()
+
+
+def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_path: Path) -> None:
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [-100888]}
+    fake.handlers["getChat"] = lambda _t, req: {
+        "@type": "chat",
+        "id": req["chat_id"],
+        "title": "Cinema Channel",
+        "type": {"@type": "chatTypeSupergroup", "supergroup_id": 888, "is_channel": True},
+    }
+    fake.handlers["getSupergroup"] = lambda _t, _r: {
+        "@type": "supergroup",
+        "id": 888,
+        "usernames": {"editable_username": "cinema_pub"},
+    }
+    fake.handlers["getChatSponsoredMessages"] = lambda _t, _r: {
+        "@type": "sponsoredMessages",
+        "messages": [
+            {
+                "@type": "sponsoredMessage",
+                "title": "Official Ad",
+                "content": {
+                    "@type": "messageText",
+                    "text": {"@type": "formattedText", "text": "Try Sponsor App\nLine 2\u0085Control"},
+                },
+                "sponsor": {"@type": "messageSponsor", "url": "https://sponsor.example"},
+            }
+        ],
+    }
+
+    def handle_search(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        chat_id = int(str(req["chat_id"]))
+        from_id = int(str(req["from_message_id"]))
+        if chat_id == SAVED_USER_ID:
+            return {
+                "@type": "foundChatMessages",
+                "messages": [_video_message(_VideoSpec(chat_id=SAVED_USER_ID, msg_id=5 << 20, file_id=50, size=2048))],
+                "next_from_message_id": 0,
+            }
+        if from_id == 0:
+            return {
+                "@type": "foundChatMessages",
+                "messages": [
+                    _video_message(_VideoSpec(chat_id=-100888, msg_id=100 << 20, file_id=20, size=5000, duration=60)),
+                    _video_message(_VideoSpec(chat_id=-100888, msg_id=99 << 20, file_id=21, size=6000, duration=70)),
+                ],
+                "next_from_message_id": 99 << 20,
+            }
+        return {
+            "@type": "foundChatMessages",
+            "messages": [
+                _video_message(
+                    _VideoSpec(
+                        chat_id=-100888,
+                        msg_id=50 << 20,
+                        file_id=22,
+                        size=PAGE_TWO_SIZE,
+                        duration=int(PAGE_TWO_DURATION),
+                    )
+                )
+            ],
+            "next_from_message_id": 0,
+        }
+
+    fake.handlers["searchChatMessages"] = handle_search
+    pipe, _ = _open_pipe(fake, tmp_path / "browse")
+    try:
+        pipe.send({"id": 1, "op": "browse", "flow": "b_ch", "event": "open", "entry": "channels", "account_id": "7001"})
+        v1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
+        chat_list = _items(v1["blocks"])[0]
+        assert [str(it["id"]) for it in _items(chat_list["items"])] == ["7001", "-100888"]
+
+        pipe.send(
+            {
+                "id": 2,
+                "op": "browse",
+                "flow": "b_ch",
+                "event": "submit",
+                "rev": 1,
+                "action": "open_chat",
+                "values": {"chat": "-100888", "media_type": "video", "keyword": "", "page_size": "20"},
+            }
+        )
+        v2 = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
+        notes = [b for b in _items(v2["blocks"]) if b["type"] == "note"]
+        sponsor_note = next(n for n in notes if "Try Sponsor App" in str(n["text"]))
+        # 宿主 Translations 禁止任何 Unicode Cc 控制字符（含 \n 与 C1 \u0085）
+        for translated in _obj(sponsor_note["text_i18n"]).values():
+            assert not any(unicodedata.category(ch) == "Cc" for ch in str(translated))
+        assert any(a["id"] == "next_page" for a in _items(v2["actions"]))
+
+        pipe.send(
+            {"id": 3, "op": "browse", "flow": "b_ch", "event": "submit", "rev": 2, "action": "next_page", "values": {}}
+        )
+        assert _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])["rev"] == EXPECTED_REV_3
+
+        pipe.send(
+            {
+                "id": 4,
+                "op": "browse",
+                "flow": "b_ch",
+                "event": "submit",
+                "rev": 3,
+                "action": "import_page",
+                "values": {},
+            }
+        )
+        entries = _items(_obj(pipe.recv_terminal(4)[0]["ok"])["entries"])
+        assert len(entries) == EXPECTED_PAGE_TWO_ENTRIES
+        assert entries[0]["url"] == "https://t.me/cinema_pub/50"
+        assert entries[0]["size"] == PAGE_TWO_SIZE
+        assert entries[0]["duration"] == PAGE_TWO_DURATION
+
+        pipe.send({"id": 5, "op": "browse", "flow": "b_sv", "event": "open", "entry": "saved", "account_id": "7001"})
+        assert _obj(_obj(pipe.recv_terminal(5)[0]["ok"])["view"])["rev"] == 1
+        pipe.send(
+            {
+                "id": 6,
+                "op": "browse",
+                "flow": "b_sv",
+                "event": "submit",
+                "rev": 1,
+                "action": "import_page",
+                "values": {},
+            }
+        )
+        sv_entries = _items(_obj(pipe.recv_terminal(6)[0]["ok"])["entries"])
+        assert sv_entries[0]["url"] == "https://t.me/c/7001/5"
+        pipe.send({"id": 7, "op": "shutdown"})
+        pipe.recv_terminal(7)
+    finally:
+        pipe.close()
+
+
+def _make_download_fake(
+    payload: bytes,
+    cache_src: Path,
+    refreshed_file_id: int,
+) -> tuple[FakeTdTransport, list[tuple[int, int]], list[int]]:
+    downloaded_end = 0
+    download_calls: list[tuple[int, int]] = []
+    deleted_ids: list[int] = []
+
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
+    fake.handlers["getChat"] = lambda _t, req: {"@type": "chat", "id": req["chat_id"], "title": "Chan"}
+    fake.handlers["getMessageProperties"] = lambda _t, _r: {"@type": "messageProperties", "can_be_saved": True}
+    fake.handlers["getMessage"] = lambda _t, req: _video_message(
+        _VideoSpec(
+            chat_id=int(str(req["chat_id"])),
+            msg_id=int(str(req["message_id"])),
+            file_id=refreshed_file_id,
+            unique_id="uid-stable-777",
+            size=len(payload),
+        )
+    )
+
+    def make_file_obj(*, offset: int, prefix: int, total_done: int, completed: bool, active: bool) -> dict[str, object]:
+        return {
+            "@type": "file",
+            "id": refreshed_file_id,
+            "size": len(payload),
+            "expected_size": len(payload),
+            "local": {
+                "@type": "localFile",
+                "path": str(cache_src) if completed else "",
+                "can_be_downloaded": True,
+                "is_downloading_active": active,
+                "is_downloading_completed": completed,
+                "download_offset": offset,
+                "downloaded_prefix_size": prefix,
+                "downloaded_size": total_done,
+            },
+            "remote": {"@type": "remoteFile", "unique_id": "uid-stable-777"},
+        }
+
+    def handle_download_file(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        nonlocal downloaded_end
+        req_offset = int(str(req.get("offset") or 0))
+        req_limit = int(str(req.get("limit") or 0))
+        download_calls.append((req_offset, req_limit))
+        req_end = len(payload) if req_limit == 0 else min(len(payload), req_offset + req_limit)
+        if req_offset <= downloaded_end:
+            downloaded_end = max(downloaded_end, req_end)
+        done_all = downloaded_end >= len(payload)
+        if done_all:
+            cache_src.write_bytes(payload)
+        return make_file_obj(
+            offset=req_offset,
+            prefix=max(0, downloaded_end - req_offset),
+            total_done=downloaded_end,
+            completed=done_all,
+            active=not done_all,
+        )
+
+    def handle_delete_file(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        deleted_ids.append(int(str(req["file_id"])))
+        if cache_src.exists():
+            cache_src.unlink()
+        return {"@type": "ok"}
+
+    fake.handlers["getFile"] = lambda _t, _r: make_file_obj(
+        offset=0,
+        prefix=downloaded_end,
+        total_done=downloaded_end,
+        completed=downloaded_end >= len(payload),
+        active=False,
+    )
+    fake.handlers["downloadFile"] = handle_download_file
+    fake.handlers["deleteFile"] = handle_delete_file
+    return fake, download_calls, deleted_ids
+
+
+def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path) -> None:
+    payload = b"SOLEN-TELEGRAM-PAYLOAD-0123456789" * 26000
+    cache_src = tmp_path / "td_cache_file.mp4"
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    refreshed_file_id = 777
+    fake, download_calls, deleted_ids = _make_download_fake(payload, cache_src, refreshed_file_id)
+
+    pipe, _ = _open_pipe(fake, tmp_path / "dl")
+    try:
+        pipe.send(
+            {
+                "id": 1,
+                "op": "download",
+                "url": "https://t.me/c/100/42",
+                "account_id": "7001",
+                "media_id": "-100100:44040192",
+                "format": {"id": "uid-stable-777", "ext": "mp4"},
+                "dir": str(staging_dir),
+                "name": "media.mp4",
+                "speed_limit": 2 * 1024 * 1024,
+                "proxy": "",
+                "cookies": [],
+                "site": "t.me",
+            }
+        )
+        dl_ok, intermediates = pipe.recv_terminal(1, timeout=10.0)
+        assert dl_ok == {"id": 1, "ok": {}}
+        assert any("progress" in m for m in intermediates)
+        min_expected_chunks = 3
+        assert len(download_calls) >= min_expected_chunks
+        assert all(off == 0 for off, _ in download_calls)
+        target = staging_dir / "media.mp4"
+        assert target.read_bytes() == payload
+        assert target.stat().st_nlink == 1
+        assert refreshed_file_id in deleted_ids
+        assert not cache_src.exists()
+
+        pipe.send(
+            {
+                "id": 2,
+                "op": "download",
+                "url": "https://t.me/c/100/42",
+                "account_id": "7001",
+                "media_id": "-100100:44040192",
+                "format": {"id": "uid-old-mismatch", "ext": "mp4"},
+                "dir": str(staging_dir),
+                "name": "mismatch.mp4",
+                "speed_limit": None,
+                "proxy": "",
+                "cookies": [],
+                "site": "t.me",
+            }
+        )
+        assert _obj(pipe.recv_terminal(2)[0]["error"])["kind"] == "changed"
+        pipe.send({"id": 3, "op": "shutdown"})
+        pipe.recv_terminal(3)
+    finally:
+        pipe.close()
+
+
+def test_download_cooperative_cancel_and_cleanup(tmp_path: Path) -> None:
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    refreshed_file_id = 888
+    cancelled_ids: list[int] = []
+    deleted_ids: list[int] = []
+    cancel_gate = threading.Event()
+
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
+    fake.handlers["getChat"] = lambda _t, req: {"@type": "chat", "id": req["chat_id"], "title": "Chan"}
+    fake.handlers["getMessageProperties"] = lambda _t, _r: {"@type": "messageProperties", "can_be_saved": True}
+    fake.handlers["getMessage"] = lambda _t, req: _video_message(
+        _VideoSpec(
+            chat_id=int(str(req["chat_id"])),
+            msg_id=int(str(req["message_id"])),
+            file_id=refreshed_file_id,
+            unique_id="uid-stable-888",
+            size=65536,
+        )
+    )
+
+    def make_active_file(*, done: int, active: bool) -> dict[str, object]:
+        return {
+            "@type": "file",
+            "id": refreshed_file_id,
+            "size": 65536,
+            "expected_size": 65536,
+            "local": {
+                "@type": "localFile",
+                "path": "",
+                "can_be_downloaded": True,
+                "is_downloading_active": active,
+                "is_downloading_completed": False,
+                "downloaded_prefix_size": done,
+                "downloaded_size": done,
+            },
+            "remote": {"@type": "remoteFile", "unique_id": "uid-stable-888"},
+        }
+
+    def handle_slow(_t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        cancel_gate.set()
+        return make_active_file(done=1024, active=True)
+
+    def handle_cancel(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        cancelled_ids.append(int(str(req["file_id"])))
+        return {"@type": "ok"}
+
+    def handle_delete(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        deleted_ids.append(int(str(req["file_id"])))
+        return {"@type": "ok"}
+
+    fake.handlers["getFile"] = lambda _t, _r: make_active_file(done=0, active=False)
+    fake.handlers["downloadFile"] = handle_slow
+    fake.handlers["cancelDownloadFile"] = handle_cancel
+    fake.handlers["deleteFile"] = handle_delete
+
+    pipe, _ = _open_pipe(fake, tmp_path / "cancel")
+    try:
+        pipe.send(
+            {
+                "id": 1,
+                "op": "download",
+                "url": "https://t.me/c/100/42",
+                "account_id": "7001",
+                "media_id": "-100100:44040192",
+                "format": {"id": "uid-stable-888", "ext": "mp4"},
+                "dir": str(staging_dir),
+                "name": "cancelled.mp4",
+                "speed_limit": None,
+                "proxy": "",
+                "cookies": [],
+                "site": "t.me",
+            }
+        )
+        assert cancel_gate.wait(timeout=3.0)
+        pipe.send({"id": 2, "op": "cancel", "target_id": 1})
+        assert pipe.recv_terminal(2)[0] == {"id": 2, "ok": {"cancelled": True}}
+        assert _obj(pipe.recv_terminal(1)[0]["error"])["kind"] == "cancelled"
+        assert refreshed_file_id in cancelled_ids
+
+        pipe.send(
+            {
+                "id": 3,
+                "op": "cleanup",
+                "url": "https://t.me/c/100/42",
+                "account_id": "7001",
+                "media_id": "-100100:44040192",
+                "format_id": "uid-stable-888",
+            }
+        )
+        assert pipe.recv_terminal(3)[0] == {"id": 3, "ok": {}}
+        assert refreshed_file_id in deleted_ids
+
+        pipe.send({"id": 4, "op": "shutdown"})
+        pipe.recv_terminal(4)
+    finally:
+        pipe.close()
+
+
+def test_start_failure_closes_client_and_cancel_wakes_blocked_td_call(tmp_path: Path) -> None:
+    # 1. start() 途中失败（setTdlibParameters 报错）必须关闭客户端并回收线程
+    fake_fail = FakeTdTransport()
+    fake_fail.handlers["setTdlibParameters"] = lambda _t, _r: {
+        "@type": "error",
+        "code": 400,
+        "message": "INVALID_PARAMETERS",
+    }
+    pipe_f, _ = _open_pipe(fake_fail, tmp_path / "startfail", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe_f.send({"id": 1, "op": "login", "flow": "f_bad", "event": "open", "proxy": ""})
+        err_resp = pipe_f.recv_terminal(1)[0]
+        assert "error" in err_resp
+        assert any(r.get("@type") == "close" for r in fake_fail.sent_requests)
+        pipe_f.send({"id": 2, "op": "shutdown"})
+        pipe_f.recv_terminal(2)
+    finally:
+        pipe_f.close()
+
+    # 2. 阻塞在 TDLib call 的 resolve 收到 op: "cancel" 立刻被唤醒返回 cancelled
+    entered = threading.Event()
+    fake_hang = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+
+    def hang_link_info(_t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object] | None:
+        entered.set()
+        return None
+
+    fake_hang.handlers["getMessageLinkInfo"] = hang_link_info
+    pipe_h, _ = _open_pipe(fake_hang, tmp_path / "hang")
+    try:
+        pipe_h.send({"id": 1, "op": "resolve", "url": "https://t.me/telegram/200", "account_id": "7001"})
+        assert entered.wait(timeout=3.0)
+        t0 = time.monotonic()
+        pipe_h.send({"id": 2, "op": "cancel", "target_id": 1})
+        assert pipe_h.recv_terminal(2)[0] == {"id": 2, "ok": {"cancelled": True}}
+        cancelled_resp = pipe_h.recv_terminal(1, timeout=3.0)[0]
+        assert _obj(cancelled_resp["error"])["kind"] == "cancelled"
+        max_cancel_latency = 2.0
+        assert time.monotonic() - t0 < max_cancel_latency
+        pipe_h.send({"id": 3, "op": "shutdown"})
+        pipe_h.recv_terminal(3)
+    finally:
+        pipe_h.close()
+
+
+def test_resolve_large_msg_num_and_private_1v1_fallback(tmp_path: Path) -> None:
+    peer_chat_id = 888888
+    large_msg_num = 1_500_000
+    expected_td_mid = large_msg_num << 20
+
+    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
+    fake.handlers["getMessageLinkInfo"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "Chat not found"}
+    fake.handlers["getChat"] = lambda _t, req: {"@type": "chat", "id": req["chat_id"], "title": "Peer Chat"}
+    fake.handlers["getMessageLink"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "private"}
+    fake.handlers["getMessageProperties"] = lambda _t, _r: {"@type": "messageProperties", "can_be_saved": True}
+
+    def handle_get_msg(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        if int(str(req["chat_id"])) == peer_chat_id and int(str(req["message_id"])) == expected_td_mid:
+            return _video_message(
+                _VideoSpec(chat_id=peer_chat_id, msg_id=expected_td_mid, file_id=91, unique_id="uid-1v1-large")
+            )
+        return {"@type": "error", "code": 404, "message": "Message not found"}
+
+    fake.handlers["getMessage"] = handle_get_msg
+    pipe, _ = _open_pipe(fake, tmp_path / "large1v1")
+    try:
+        pipe.send(
+            {
+                "id": 1,
+                "op": "resolve",
+                "url": f"https://t.me/c/{peer_chat_id}/{large_msg_num}",
+                "account_id": "7001",
+            }
+        )
+        media = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
+        assert media["id"] == f"{peer_chat_id}:{expected_td_mid}"
+        assert _items(media["formats"])[0]["id"] == "uid-1v1-large"
+        pipe.send({"id": 2, "op": "shutdown"})
+        pipe.recv_terminal(2)
+    finally:
+        pipe.close()
+
+
+def test_start_pipelines_add_proxy_without_deadlock_and_propagates_proxy_error(tmp_path: Path) -> None:
+    fake_ok = FakeTdTransport(initial_auth_state={"@type": "authorizationStateWaitPhoneNumber"})
+
+    def _on_qr(transport: FakeTdTransport, _req: dict[str, object]) -> dict[str, object]:
+        transport.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=proxied",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    fake_ok.handlers["requestQrCodeAuthentication"] = _on_qr
+    pipe_ok, _ = _open_pipe(
+        fake_ok,
+        tmp_path / "proxy-ok",
+        _HelloOpts(role="login", account_id=None, proxy="http://127.0.0.1:7897"),
+    )
+    try:
+        pipe_ok.send({"id": 1, "op": "login", "flow": "fp1", "event": "open", "proxy": "http://127.0.0.1:7897"})
+        resp, _ = pipe_ok.recv_terminal(1, timeout=5.0)
+        assert "ok" in resp
+        types = [str(r.get("@type")) for r in fake_ok.sent_requests]
+        assert types.index("addProxy") < types.index("setTdlibParameters")
+        pipe_ok.send({"id": 2, "op": "shutdown"})
+        pipe_ok.recv_terminal(2)
+    finally:
+        pipe_ok.close()
+
+    # addProxy 返回错误时应以 kind="proxy" 上抛并关闭回收客户端
+    fake_err = FakeTdTransport(initial_auth_state={"@type": "authorizationStateWaitPhoneNumber"})
+    fake_err.handlers["addProxy"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "Proxy rejected"}
+    pipe_err, _ = _open_pipe(
+        fake_err,
+        tmp_path / "proxy-err",
+        _HelloOpts(role="login", account_id=None, proxy="http://127.0.0.1:7897"),
+    )
+    try:
+        pipe_err.send({"id": 1, "op": "login", "flow": "fp2", "event": "open", "proxy": "http://127.0.0.1:7897"})
+        err_resp, _ = pipe_err.recv_terminal(1, timeout=5.0)
+        assert _obj(err_resp["error"])["kind"] == "proxy"
+        assert any(r.get("@type") == "close" for r in fake_err.sent_requests)
+        pipe_err.send({"id": 2, "op": "shutdown"})
+        pipe_err.recv_terminal(2)
+    finally:
+        pipe_err.close()
+
+
+def _make_qr_to_phone_fake(
+    expected_secret: str,
+    expected_otp_len: int,
+) -> tuple[FakeTdTransport, list[str]]:
+    fake = FakeTdTransport()
+    seen_phones: list[str] = []
+
+    def handle_qr(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                    "link": "tg://login?token=QR_INITIAL",
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_phone(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        phone = str(req.get("phone_number") or "")
+        seen_phones.append(phone)
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitCode",
+                    "code_info": {
+                        "@type": "authenticationCodeInfo",
+                        "phone_number": phone,
+                        "type": {"@type": "authenticationCodeTypeTelegramMessage", "length": expected_otp_len},
+                        "next_type": {"@type": "authenticationCodeTypeSms", "length": expected_otp_len},
+                    },
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_resend(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitCode",
+                    "code_info": {
+                        "@type": "authenticationCodeInfo",
+                        "type": {"@type": "authenticationCodeTypeSms", "length": expected_otp_len},
+                    },
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_code(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        if str(req.get("code") or "") != "54321":
+            return {"@type": "error", "code": 400, "message": "PHONE_CODE_INVALID"}
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateWaitPassword", "password_hint": "solen-hint"},
+            }
+        )
+        return {"@type": "ok"}
+
+    def handle_pwd(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        if str(req.get("password") or "") != expected_secret:
+            return {"@type": "error", "code": 400, "message": "PASSWORD_HASH_INVALID"}
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateReady"},
+            }
+        )
+        return {"@type": "ok"}
+
+    fake.handlers["requestQrCodeAuthentication"] = handle_qr
+    fake.handlers["setAuthenticationPhoneNumber"] = handle_phone
+    fake.handlers["resendAuthenticationCode"] = handle_resend
+    fake.handlers["checkAuthenticationCode"] = handle_code
+    fake.handlers["checkAuthenticationPassword"] = handle_pwd
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": 8899, "first_name": "ResetOk"}
+    return fake, seen_phones
+
+
+def test_login_qr_to_phone_reset_resend_change_phone_and_2fa(tmp_path: Path) -> None:
+    expected_secret = "  " + "two-step pass" + "  "
+    expected_otp_len = 5
+    expected_clients_after_change = 3
+    fake, seen_phones = _make_qr_to_phone_fake(expected_secret, expected_otp_len)
+
+    pipe, _ = _open_pipe(fake, tmp_path / "qr2phone", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_r", "event": "open", "proxy": ""})
+        assert _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])["rev"] == 1
+        assert fake.created_clients == 1
+
+        pipe.send(
+            {"id": 2, "op": "login", "flow": "f_r", "event": "submit", "rev": 1, "action": "use_phone", "values": {}}
+        )
+        assert _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])["rev"] == EXPECTED_REV_2
+
+        # 1. 从 QR 切手机号：重置临时客户端回到 WaitPhoneNumber，不触发 400 unexpected
+        pipe.send(
+            {
+                "id": 3,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": 2,
+                "action": "send_code",
+                "values": {"phone": "+8613800001111"},
+            }
+        )
+        v3 = _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])
+        assert fake.created_clients == EXPECTED_REV_2
+        otp_note = next(b for b in _items(v3["blocks"]) if b["type"] == "note")
+        assert "其他 Telegram 设备" in str(otp_note["text"])
+        otp_form = next(b for b in _items(v3["blocks"]) if b["type"] == "form")
+        assert _items(otp_form["fields"])[0]["length"] == expected_otp_len
+        assert any(a["id"] == "resend_code" for a in _items(v3["actions"]))
+
+        # 2. 重新发送验证码（切换为 SMS 通道且无 next_type）
+        pipe.send(
+            {"id": 4, "op": "login", "flow": "f_r", "event": "submit", "rev": 3, "action": "resend_code", "values": {}}
+        )
+        v4 = _obj(_obj(pipe.recv_terminal(4)[0]["ok"])["view"])
+        resent_note = next(b for b in _items(v4["blocks"]) if b["type"] == "note")
+        assert "已重新发送验证码" in str(resent_note["text"])
+        assert "短信" in str(resent_note["text"])
+        assert all(a["id"] != "resend_code" for a in _items(v4["actions"]))
+
+        # 3. 从 WaitCode 返回改手机号再次发送：再次重置临时客户端
+        pipe.send(
+            {"id": 5, "op": "login", "flow": "f_r", "event": "submit", "rev": 4, "action": "back_phone", "values": {}}
+        )
+        v5 = _obj(_obj(pipe.recv_terminal(5)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 6,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": v5["rev"],
+                "action": "send_code",
+                "values": {"phone": "+8613800002222"},
+            }
+        )
+        v6 = _obj(_obj(pipe.recv_terminal(6)[0]["ok"])["view"])
+        assert fake.created_clients == expected_clients_after_change
+        assert seen_phones == ["+8613800001111", "+8613800002222"]
+
+        # 4. 校验 OTP -> 进入 2FA（展示 password_hint 且保留密码首尾空格）-> 登录完成
+        pipe.send(
+            {
+                "id": 7,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": v6["rev"],
+                "action": "verify_code",
+                "values": {"code": "54321"},
+            }
+        )
+        v7 = _obj(_obj(pipe.recv_terminal(7)[0]["ok"])["view"])
+        hint_note = next(b for b in _items(v7["blocks"]) if b["type"] == "note")
+        assert "solen-hint" in str(hint_note["text"])
+
+        pipe.send(
+            {
+                "id": 8,
+                "op": "login",
+                "flow": "f_r",
+                "event": "submit",
+                "rev": v7["rev"],
+                "action": "verify_password",
+                "values": {"password": expected_secret},
+            }
+        )
+        assert _obj(pipe.recv_terminal(8)[0]["ok"])["account"] == {"id": "8899", "name": "ResetOk"}
+
+        pipe.send({"id": 9, "op": "shutdown"})
+        pipe.recv_terminal(9)
+    finally:
+        pipe.close()
+
+
+def _assert_otp_code_length(tmp_path: Path, name: str, code_type_obj: dict[str, object], expected_len: int) -> None:
+    fake = FakeTdTransport()
+    fake.handlers["requestQrCodeAuthentication"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "NO_QR"}
+
+    def handle_phone(t: FakeTdTransport, _r: dict[str, object]) -> dict[str, object]:
+        t.push_event(
+            {
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitCode",
+                    "code_info": {"@type": "authenticationCodeInfo", "type": code_type_obj},
+                },
+            }
+        )
+        return {"@type": "ok"}
+
+    fake.handlers["setAuthenticationPhoneNumber"] = handle_phone
+    pipe, _ = _open_pipe(fake, tmp_path / name, _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_len", "event": "open", "proxy": ""})
+        v1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 2,
+                "op": "login",
+                "flow": "f_len",
+                "event": "submit",
+                "rev": v1["rev"],
+                "action": "send_code",
+                "values": {"phone": "+8613800004444"},
+            }
+        )
+        v2 = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
+        otp_form = next(b for b in _items(v2["blocks"]) if b["type"] == "form")
+        assert _items(otp_form["fields"])[0]["length"] == expected_len
+        pipe.send({"id": 3, "op": "shutdown"})
+        pipe.recv_terminal(3)
+    finally:
+        pipe.close()
+
+
+def test_review_edge_cases_flashcall_creds_layering_and_account_slot_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. OTP length 边界：FlashCall 无 length -> 12、过长 15 -> 12、过短 3 -> 默认 6
+    _assert_otp_code_length(
+        tmp_path, "len-flash", {"@type": "authenticationCodeTypeFlashCall", "pattern": "*"}, tg_mod.OTP_MAX_LENGTH
+    )
+    _assert_otp_code_length(
+        tmp_path, "len-hi", {"@type": "authenticationCodeTypeSms", "length": 15}, tg_mod.OTP_MAX_LENGTH
+    )
+    _assert_otp_code_length(
+        tmp_path, "len-lo", {"@type": "authenticationCodeTypeSms", "length": 3}, tg_mod.OTP_DEFAULT_LENGTH
+    )
+
+    # 2. 设置层半填不得静默混配环境变量层凭据
+    monkeypatch.setenv("SOLEN_TELEGRAM_API_ID", "99999")
+    monkeypatch.setenv("SOLEN_TELEGRAM_API_HASH", "envhashvalue")
+    fake_mix = FakeTdTransport()
+    pipe_mix, _ = _open_pipe(
+        fake_mix, tmp_path / "mixcred", _HelloOpts(role="login", account_id=None, settings={"api_id": "12345"})
+    )
+    try:
+        pipe_mix.send({"id": 1, "op": "login", "flow": "f_mix", "event": "open", "proxy": ""})
+        err_mix = _obj(pipe_mix.recv_terminal(1)[0]["error"])
+        assert "API" in str(err_mix["message"])
+        assert fake_mix.created_clients == 0
+        pipe_mix.send({"id": 2, "op": "shutdown"})
+        pipe_mix.recv_terminal(2)
+    finally:
+        pipe_mix.close()
+
+    # 3. WaitCode -> back_phone -> use_qr 切回扫码应触发临时客户端重置
+    _assert_wait_code_to_qr_reset(tmp_path)
+
+
+def _assert_wait_code_to_qr_reset(tmp_path: Path) -> None:
+    fake, _ = _make_qr_to_phone_fake("secret", 5)
+    pipe, _ = _open_pipe(fake, tmp_path / "code2qr", _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "flow": "f_q", "event": "open", "proxy": ""})
+        pipe.recv_terminal(1)
+        pipe.send(
+            {"id": 2, "op": "login", "flow": "f_q", "event": "submit", "rev": 1, "action": "use_phone", "values": {}}
+        )
+        pipe.recv_terminal(2)
+        pipe.send(
+            {
+                "id": 3,
+                "op": "login",
+                "flow": "f_q",
+                "event": "submit",
+                "rev": 2,
+                "action": "send_code",
+                "values": {"phone": "+8613800003333"},
+            }
+        )
+        v3 = _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 4,
+                "op": "login",
+                "flow": "f_q",
+                "event": "submit",
+                "rev": v3["rev"],
+                "action": "back_phone",
+                "values": {},
+            }
+        )
+        v4 = _obj(_obj(pipe.recv_terminal(4)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 5,
+                "op": "login",
+                "flow": "f_q",
+                "event": "submit",
+                "rev": v4["rev"],
+                "action": "use_qr",
+                "values": {},
+            }
+        )
+        v5 = _obj(_obj(pipe.recv_terminal(5)[0]["ok"])["view"])
+        assert _items(v5["blocks"])[0]["type"] == "qr"
+        expected_clients = 3
+        assert fake.created_clients == expected_clients
+        pipe.send({"id": 6, "op": "shutdown"})
+        pipe.recv_terminal(6)
+    finally:
+        pipe.close()
+
+
+def test_account_slot_never_resets_or_deletes_db(tmp_path: Path) -> None:
+    acct_tmp = tmp_path / "acct_guard"
+    db_file = acct_tmp / "data" / "db" / "td.binlog"
+    db_file.parent.mkdir(parents=True)
+    db_file.write_bytes(b"real-session")
+    fake_acct = FakeTdTransport(
+        initial_auth_state={"@type": "authorizationStateWaitOtherDeviceConfirmation", "link": "tg://login?token=KEEP"}
+    )
+    pipe_a, _ = _open_pipe(fake_acct, acct_tmp, _HelloOpts(role="account", account_id="7001"))
+    try:
+        pipe_a.send({"id": 1, "op": "login", "flow": "f_a", "event": "open", "proxy": ""})
+        pipe_a.recv_terminal(1)
+        pipe_a.send(
+            {"id": 2, "op": "login", "flow": "f_a", "event": "submit", "rev": 1, "action": "use_phone", "values": {}}
+        )
+        v_ph = _obj(_obj(pipe_a.recv_terminal(2)[0]["ok"])["view"])
+        pipe_a.send(
+            {
+                "id": 3,
+                "op": "login",
+                "flow": "f_a",
+                "event": "submit",
+                "rev": v_ph["rev"],
+                "action": "send_code",
+                "values": {"phone": "+8613800005555"},
+            }
+        )
+        v_err = _obj(_obj(pipe_a.recv_terminal(3)[0]["ok"])["view"])
+        assert _items(v_err["blocks"])[0]["tone"] == "error"
+        assert fake_acct.created_clients == 1
+        assert db_file.exists()
+        pipe_a.send({"id": 4, "op": "shutdown"})
+        pipe_a.recv_terminal(4)
+    finally:
+        pipe_a.close()

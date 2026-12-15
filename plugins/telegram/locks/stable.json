@@ -1,0 +1,33 @@
+{
+  "any": [],
+  "aarch64-apple-darwin": [
+    {
+      "name": "solen-tdjson",
+      "version": "1.8.72",
+      "filename": "solen_tdjson-1.8.72-py3-none-macosx_11_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/79/f6/6f625152e953fddfe6e54e9fbe3c47b7fc614989c2c9dc6134f6b6c93259/solen_tdjson-1.8.72-py3-none-macosx_11_0_arm64.whl",
+      "size": 11375963,
+      "sha256": "53472e00f97594fddfbf37f52eb0387e07750496b38045b51e477de49455cfb0"
+    }
+  ],
+  "x86_64-unknown-linux-gnu": [
+    {
+      "name": "solen-tdjson",
+      "version": "1.8.72",
+      "filename": "solen_tdjson-1.8.72-py3-none-manylinux_2_28_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/eb/cd/14bd0f53188a02985bb28d10aa4c3c799350165bab38990cc7b67ee5aaff/solen_tdjson-1.8.72-py3-none-manylinux_2_28_x86_64.whl",
+      "size": 16689716,
+      "sha256": "698d089dfaf9da86ab13934e9ddba5d1b4f6c0d3c8d1b9ddb06bb7d6ffde472f"
+    }
+  ],
+  "x86_64-pc-windows-msvc": [
+    {
+      "name": "solen-tdjson",
+      "version": "1.8.72",
+      "filename": "solen_tdjson-1.8.72-py3-none-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/d0/0f/dac4c26224c598ef58138ac5dec38701c6c6c95ce0a9de3f8d5a662d6a7a/solen_tdjson-1.8.72-py3-none-win_amd64.whl",
+      "size": 12797620,
+      "sha256": "5c3d0cc9716cbca054f75bbaa4beaad415611bb2f6a835112d124156923ac3f7"
+    }
+  ]
+}
