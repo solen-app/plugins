@@ -48,7 +48,7 @@ def _items(value: object) -> list[dict[str, object]]:
 
 @dataclass
 class FakeTdTransport:
-    """可编程的离线 TDLib JSON 传输桩，模拟 `tdjson` 1.8.72 全双工异步行为。"""
+    """可编程的离线 TDLib JSON 传输桩，模拟 `solen_tdjson` 1.8.72 全双工异步行为。"""
 
     version: str = "1.8.72"
     initial_auth_state: dict[str, object] = field(

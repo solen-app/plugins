@@ -19,7 +19,7 @@
   "entry": "main.py",
   "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
   "runtimes": ["python"],
-  "requires": ["tdjson==1.8.72"],
+  "requires": ["solen-tdjson==1.8.72"],
   "channels": {
     "stable": { "prerelease": false }
   },

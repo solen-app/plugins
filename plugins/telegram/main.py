@@ -1,6 +1,6 @@
 """Telegram（非官方）Solen 协议第 2 版插件。
 
-基于 Telegram API（TDLib / `tdjson`）实现扫码与手机号验证码登录、两步验证、频道与已保存消息浏览、
+基于 Telegram API（TDLib / `solen_tdjson`）实现扫码与手机号验证码登录、两步验证、频道与已保存消息浏览、
 单条消息解析、断点续传下载与缓存清理；遵循按账号多路复用会话（`session: multiplex / account`）契约。
 """
 
@@ -561,11 +561,11 @@ def parse_media_id(media_id: str) -> tuple[int, int] | None:
 
 
 class TdTransport(Protocol):
-    """TDLib 底层 JSON 传输接口（隔离真实 `tdjson` 与离线测试桩）。"""
+    """TDLib 底层 JSON 传输接口（隔离真实 `solen_tdjson` 与离线测试桩）。"""
 
     @property
     def version(self) -> str:
-        """底层 `tdjson` 版本号。"""
+        """底层 `solen_tdjson` 版本号。"""
         ...
 
     def create_client_id(self) -> int:
@@ -586,46 +586,46 @@ class TdTransport(Protocol):
 
 
 class RealTdTransport:
-    """封装动态加载的 `tdjson` 原生模块。"""
+    """封装动态加载的 `solen_tdjson` 原生模块。"""
 
     def __init__(self, module: object) -> None:
-        """验证并绑定 `tdjson` 模块的四个核心导出函数与版本号。"""
+        """验证并绑定 `solen_tdjson` 模块的四个核心导出函数与版本号。"""
         self._create = cast("Callable[[], int]", getattr(module, "td_create_client_id", None))
         self._send = cast("Callable[[int, bytes], None]", getattr(module, "td_send", None))
         self._receive = cast("Callable[[float], bytes | None]", getattr(module, "td_receive", None))
         self._execute = cast("Callable[[bytes], bytes | None]", getattr(module, "td_execute", None))
         if not all(callable(fn) for fn in (self._create, self._send, self._receive, self._execute)):
-            solen_plugin.fail("other", "tdjson 模块缺少必需的接口导出")
+            solen_plugin.fail("other", "solen_tdjson 模块缺少必需的接口导出")
         raw_ver = getattr(module, "__version__", "")
         self._version = str(raw_ver) if raw_ver else "unknown"
 
     @property
     def version(self) -> str:
-        """返回 `tdjson.__version__`。"""
+        """返回 `solen_tdjson.__version__`。"""
         return self._version
 
     def create_client_id(self) -> int:
-        """调用 `tdjson.td_create_client_id()`。"""
+        """调用 `solen_tdjson.td_create_client_id()`。"""
         return self._create()
 
     def send(self, client_id: int, request: bytes) -> None:
-        """调用 `tdjson.td_send()`。"""
+        """调用 `solen_tdjson.td_send()`。"""
         self._send(client_id, request)
 
     def receive(self, timeout: float) -> bytes | None:
-        """调用 `tdjson.td_receive()`。"""
+        """调用 `solen_tdjson.td_receive()`。"""
         return self._receive(timeout)
 
     def execute(self, request: bytes) -> bytes | None:
-        """调用 `tdjson.td_execute()`。"""
+        """调用 `solen_tdjson.td_execute()`。"""
         return self._execute(request)
 
 
 def _load_real_transport() -> TdTransport:
     try:
-        mod = importlib.import_module("tdjson")
+        mod = importlib.import_module("solen_tdjson")
     except (ImportError, OSError) as err:
-        solen_plugin.fail("other", f"无法加载 tdjson 原生库：{err}", cause=err)
+        solen_plugin.fail("other", f"无法加载 solen_tdjson 原生库：{err}", cause=err)
     return RealTdTransport(mod)
 
 
@@ -1571,7 +1571,7 @@ class TelegramService:
         self._file_refs: dict[int, int] = {}
 
     def configure_hello(self, ctx: solen_plugin.Context) -> str:
-        """响应 `hello` 自检：仅验证 `tdjson` 可加载并记录环境，`quick` 槽零锁不开库。"""
+        """响应 `hello` 自检：仅验证 `solen_tdjson` 可加载并记录环境，`quick` 槽零锁不开库。"""
         transport = self._transport_factory()
         with self._state_lock:
             self._data_dir = ctx.data_dir
