@@ -626,7 +626,14 @@ def _load_real_transport() -> TdTransport:
         mod = importlib.import_module("solen_tdjson")
     except (ImportError, OSError) as err:
         solen_plugin.fail("other", f"无法加载 solen_tdjson 原生库：{err}", cause=err)
-    return RealTdTransport(mod)
+    transport = RealTdTransport(mod)
+    try:
+        raw = transport.execute(b'{"@type":"getOption","name":"version"}')
+    except (OSError, AttributeError, RuntimeError, TypeError, ValueError) as err:
+        solen_plugin.fail("other", f"无法加载 solen_tdjson 原生库：{err}", cause=err)
+    if not raw:
+        solen_plugin.fail("other", "solen_tdjson 原生库自检未返回版本信息")
+    return transport
 
 
 class TdCallError(RuntimeError):
