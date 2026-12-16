@@ -451,7 +451,7 @@ class ParsedLink:
     canonical_url: str
     message_id: int
     chat_id: int | None = None
-    file_uid: str | None = None
+    is_import: bool = False
 
 
 def _is_channel_number(number: int) -> bool:
@@ -459,9 +459,16 @@ def _is_channel_number(number: int) -> bool:
     return 0 < number <= MAX_CHANNEL_NUMBER or MIN_MONOFORUM_NUMBER <= number <= MAX_MONOFORUM_NUMBER
 
 
+def _browse_prefix(account_id: str, media_id: str) -> str:
+    # 续传解析先收到消息坐标，获取消息后才能核对附件。两个 128 位摘要分别约束这两步。
+    return BROWSE_PREFIX + hashlib.sha256(f"{account_id}:{media_id}".encode()).hexdigest()[:32]
+
+
 def _browse_url(account_id: str, media_id: str, file_uid: str) -> str:
-    token = hashlib.sha256(f"{account_id}:{media_id}:{file_uid}".encode()).hexdigest()
-    return BROWSE_PREFIX + token
+    return (
+        _browse_prefix(account_id, media_id)
+        + hashlib.sha256(f"{account_id}:{media_id}:{file_uid}".encode()).hexdigest()[:32]
+    )
 
 
 @contextlib.contextmanager
@@ -479,28 +486,31 @@ def _import_index(ctx: solen_plugin.Context) -> Generator[sqlite3.Connection, No
         raise solen_plugin.PluginError(ERR_OTHER, msg) from err
 
 
-def _parse_browse_link(url: str, ctx: solen_plugin.Context) -> ParsedLink:
+def _parse_browse_link(url: str, ctx: solen_plugin.Context, media_id: str, file_uid: str | None) -> ParsedLink:
     if not ctx.account_id:
         solen_plugin.fail("account_required", "请使用导入时的 Telegram 账号登录", reason="missing")
-    with _import_index(ctx) as db:
-        row = db.execute("SELECT media_id, file_uid FROM imports WHERE url = ?", (url,)).fetchone()
-    if row is None or _browse_url(ctx.account_id, row[0], row[1]) != url:
-        solen_plugin.fail(
-            "account_required",
-            "当前账号没有这条导入记录，请切换到原账号或从插件重新选择媒体",
-            reason="forbidden",
-            account_id=ctx.account_id,
-        )
-    chat_id, message_id = _parse_media_id(row[0])
-    return ParsedLink(url, message_id, chat_id, row[1])
+    if not media_id:
+        with _import_index(ctx) as db:
+            row = db.execute("SELECT media_id, file_uid FROM imports WHERE url = ?", (url,)).fetchone()
+        if row is None:
+            solen_plugin.fail("unavailable", "本机没有这条预览记录。重新登录后，请从会话列表重新导入。")
+        media_id, file_uid = row
+    chat_id, message_id = _parse_media_id(media_id)
+    if not url.startswith(_browse_prefix(ctx.account_id, media_id)):
+        solen_plugin.fail("changed", "账号或消息与导入时不一致，请使用原账号重新选择媒体")
+    if file_uid is not None and url != _browse_url(ctx.account_id, media_id, file_uid):
+        solen_plugin.fail("changed", "附件与导入记录不一致，请从会话列表重新导入")
+    return ParsedLink(url, message_id, chat_id, is_import=True)
 
 
-def parse_telegram_url(raw_url: str, ctx: solen_plugin.Context) -> ParsedLink:
-    """本机导入记录仅在当前账号目录中解析。Telegram 消息链接按公开或私有频道规则解析。"""
+def parse_telegram_url(
+    raw_url: str, ctx: solen_plugin.Context, media_id: str, file_uid: str | None = None
+) -> ParsedLink:
+    """本机导入记录仅在当前账号中解析。Telegram 消息链接按公开或私有频道规则解析。"""
     parsed = urllib.parse.urlsplit(raw_url)
     host = (parsed.hostname or "").lower()
     if host == BROWSE_HOST:
-        return _parse_browse_link(raw_url, ctx)
+        return _parse_browse_link(raw_url, ctx, media_id, file_uid)
     if parsed.scheme.lower() not in {"http", "https"} or host not in TELEGRAM_HOSTS:
         solen_plugin.fail("unsupported", "不支持的 Telegram 链接主机")
     # comment 指向关联讨论组的另一条消息。返回 unavailable 可阻止宿主回退到原帖网页。
@@ -1575,6 +1585,7 @@ class TelegramService:
         self._cache_dir = ""
         self._settings: dict[str, object] = {}
         self._session_role = "worker"
+        self._account_id: str | None = None
         self._route_lock = threading.Lock()
         self._proxy = ""
         self._control_proxy = ""
@@ -1594,6 +1605,7 @@ class TelegramService:
             self._cache_dir = ctx.cache_dir
             self._settings = dict(ctx.settings)
             self._session_role = ctx.session_role
+            self._account_id = ctx.account_id
             self._proxy = ctx.proxy
             self._control_proxy = ctx.proxy
             self._shutting_down = False
@@ -1629,6 +1641,10 @@ class TelegramService:
     @contextlib.contextmanager
     def route(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> Generator[None, None, None]:
         """同一账号共享一条 TDLib 线路。只有宿主主动切换代理时，才允许改动在途请求的线路。"""
+        if self._session_role == "account" and ctx.account_id != self._account_id:
+            solen_plugin.fail(
+                "account_required", "请求账号与当前会话不一致", reason="forbidden", account_id=ctx.account_id
+            )
         if req.get("op") in ("login", "browse") and req.get("event") == "cancel":
             yield
             return
@@ -1775,14 +1791,38 @@ class TelegramService:
                 reason="expired",
                 account_id=ctx.account_id,
             )
-        if str(self._get_me(client, ctx.account_id, ctx=ctx).get("id")) != ctx.account_id:
+        self._check_account(client, ctx)
+        return client
+
+    def _check_account(self, client: TdClient, ctx: solen_plugin.Context, *, refresh: bool = False) -> None:
+        me = self._get_me(client, ctx.account_id, ctx=ctx, refresh=refresh)
+        if not ctx.account_id or str(me.get("id")) != ctx.account_id:
+            self._close_account_client(client)
             solen_plugin.fail(
                 "account_required",
                 "Telegram 会话与当前账号不一致，请重新登录",
                 reason="expired",
                 account_id=ctx.account_id,
             )
-        return client
+
+    def _close_account_client(self, client: TdClient, *, revoke: bool = False) -> None:
+        with self._init_lock:
+            with self._state_lock:
+                if self._client is not client:
+                    return
+                self._client = None
+                self._me_cache = None
+                self._browse_flows.clear()
+                self._closing_client = client
+            try:
+                if revoke:
+                    client.logout_and_close(timeout=TD_LOGOUT_TIMEOUT_SECONDS)
+                else:
+                    client.close()
+            finally:
+                with self._state_lock:
+                    if self._closing_client is client:
+                        self._closing_client = None
 
     def _get_me(
         self,
@@ -1790,15 +1830,21 @@ class TelegramService:
         account_id: str | None,
         *,
         ctx: solen_plugin.Context | None = None,
+        refresh: bool = False,
     ) -> dict[str, object]:
         with self._state_lock:
-            if self._me_cache is not None:
+            if self._client is not client:
+                raise solen_plugin.CancelledError
+            if not refresh and self._me_cache is not None:
                 return dict(self._me_cache)
         try:
-            me = client.call({"@type": "getMe"}, ctx=ctx)
+            # 宿主为注销和清理共留 5 秒，核对后仍需等待 TDLib 关闭或释放文件。
+            me = client.call({"@type": "getMe"}, timeout=1.0 if refresh else TD_CALL_TIMEOUT_SECONDS, ctx=ctx)
         except TdCallError as err:
             raise map_td_error(err, account_id=account_id) from err
         with self._state_lock:
+            if self._client is not client:
+                raise solen_plugin.CancelledError
             self._me_cache = dict(me)
         return me
 
@@ -1834,11 +1880,13 @@ class TelegramService:
             if db_dir.is_dir():
                 client = self._ensure_client(ctx)
         if client is not None:
-            client.logout_and_close(timeout=TD_LOGOUT_TIMEOUT_SECONDS)
-            with self._state_lock:
-                if self._client is client:
-                    self._client = None
-                self._me_cache = None
+            revoke = False
+            try:
+                if client.auth_state_type == "authorizationStateReady":
+                    self._check_account(client, ctx, refresh=True)
+                    revoke = True
+            finally:
+                self._close_account_client(client, revoke=revoke)
         return {}
 
     def handle_login(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
@@ -2352,10 +2400,9 @@ class TelegramService:
         raw_url = _as_str(req.get("url")).strip()
         if not raw_url:
             solen_plugin.fail("unsupported", "resolve 请求缺少 url")
-        link = parse_telegram_url(raw_url, ctx)
-        client = self._require_ready_client(ctx)
-
         expected_id = _as_str(req.get("expected_id")).strip()
+        link = parse_telegram_url(raw_url, ctx, expected_id)
+        client = self._require_ready_client(ctx)
         media_id, extracted, chat_info = self._resolve_message(client, ctx, link, expected_id)
         fmt = _build_wire_format(extracted, link.canonical_url)
         media_out: dict[str, object] = {
@@ -2390,9 +2437,12 @@ class TelegramService:
         extracted = extract_media_from_message(message)
         if extracted is None:
             solen_plugin.fail("unavailable", "此消息不包含可下载的媒体文件")
-        if link.file_uid is not None and link.file_uid != extracted.unique_id:
+        media_id = f"{chat_id}:{link.message_id}"
+        if link.is_import and (
+            not ctx.account_id or _browse_url(ctx.account_id, media_id, extracted.unique_id) != link.canonical_url
+        ):
             solen_plugin.fail("changed", "原消息的附件已更换，请从插件重新选择媒体")
-        return f"{chat_id}:{link.message_id}", extracted, chat
+        return media_id, extracted, chat
 
     def _locate_message(
         self,
@@ -2409,14 +2459,14 @@ class TelegramService:
             if link.message_id != saved_mid or (chat_id is not None and chat_id != saved_chat_id):
                 solen_plugin.fail("changed", "消息链接与原任务不匹配，请重新选择媒体")
             chat_id = saved_chat_id
-        elif link.file_uid is None:
+        elif not link.is_import:
             info = client.call({"@type": "getMessageLinkInfo", "url": link.canonical_url}, ctx=ctx)
             resolved_id = _as_int(info.get("chat_id"))
             if chat_id is not None and chat_id != resolved_id:
                 solen_plugin.fail("unavailable", "无法确认链接对应的 Telegram 频道或超级群")
             chat_id = resolved_id
             message = _as_dict(info.get("message"))
-        if not chat_id or (link.file_uid is None and not _is_channel_number(-CHANNEL_BASE - chat_id)):
+        if not chat_id or (not link.is_import and not _is_channel_number(-CHANNEL_BASE - chat_id)):
             solen_plugin.fail("unavailable", "无法确认消息所属的频道或超级群，请在插件中选择会话")
         if not message:
             message = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": link.message_id}, ctx=ctx)
@@ -2984,16 +3034,15 @@ class TelegramService:
     def handle_download(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """经 TDLib 下载或续传文件：刷新 `file_id`、限速与协作取消、落盘并释放内部缓存确保 `nlink == 1`。"""
         raw_url = _as_str(req.get("url")).strip()
-        link = parse_telegram_url(raw_url, ctx)
+        fmt = _as_dict(req.get("format"))
+        expected_uid = _as_str(fmt.get("id")).strip()
+        media_id = _as_str(req.get("media_id")).strip()
+        link = parse_telegram_url(raw_url, ctx, media_id, expected_uid)
         client = self._require_ready_client(ctx)
         out_dir = Path(_as_str(req.get("dir")))
         out_name = _as_str(req.get("name"))
         if not out_name:
             solen_plugin.fail("other", "download 请求缺少输出文件名")
-
-        fmt = _as_dict(req.get("format"))
-        expected_uid = _as_str(fmt.get("id")).strip()
-        media_id = _as_str(req.get("media_id")).strip()
 
         _, extracted, _ = self._resolve_message(client, ctx, link, media_id)
         if extracted.unique_id != expected_uid:
@@ -3231,6 +3280,10 @@ class TelegramService:
         media_id = _as_str(req.get("media_id")).strip()
         if not media_id:
             return {}
+        self._check_account(client, ctx, refresh=True)
+        url = _as_str(req.get("url")).strip()
+        if url.startswith(BROWSE_PREFIX):
+            _parse_browse_link(url, ctx, media_id, _as_str(req.get("format_id")))
         chat_id, message_id = _parse_media_id(media_id)
         with contextlib.suppress(Exception):
             msg = client.call(

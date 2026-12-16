@@ -1522,6 +1522,52 @@ def test_browse_reopens_exact_account_chat_and_message_after_restart(tmp_path: P
         pipe.close()
 
 
+def test_resume_after_account_directory_replacement_requires_original_account_and_attachment(tmp_path: Path) -> None:
+    cid, mid = 888888, 17 << 20
+    url = _import_media(tmp_path / "previous", cid, mid)
+    resume = {"op": "resolve", "url": url, "expected_id": f"{cid}:{mid}"}
+    fake, _, _ = _make_download_fake(b"resumed", tmp_path / "cache", 777)
+    other, _ = _open_pipe(fake, tmp_path / "other", _HelloOpts(account_id="7999"))
+    try:
+        other.send({**resume, "id": 1})
+        assert _obj(other.recv_terminal(1)[0]["error"])["kind"] == "changed"
+        assert not fake.sent_requests
+    finally:
+        other.close()
+
+    pipe, _ = _open_pipe(fake, tmp_path / "relogin")
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": url})
+        error = _obj(pipe.recv_terminal(1)[0]["error"])
+        assert error["kind"] == "unavailable"
+        assert "会话列表重新导入" in str(error["message"])
+        pipe.send({**resume, "id": 2, "expected_id": f"{-cid}:{mid}"})
+        assert _obj(pipe.recv_terminal(2)[0]["error"])["kind"] == "changed"
+        assert not fake.sent_requests
+
+        pipe.send({**resume, "id": 3})
+        media = _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["media"])
+        assert media["id"] == resume["expected_id"]
+        download = {
+            "op": "download",
+            "url": url,
+            "media_id": media["id"],
+            "dir": str(tmp_path),
+            "name": "resume.mp4",
+        }
+        pipe.send({**download, "id": 4, "format": {"id": "other"}})
+        assert _obj(pipe.recv_terminal(4)[0]["error"])["kind"] == "changed"
+        assert not (tmp_path / "resume.mp4").exists()
+        pipe.send({**download, "id": 5, "format": _items(media["formats"])[0]})
+        assert pipe.recv_terminal(5)[0] == {"id": 5, "ok": {}}
+        assert (tmp_path / "resume.mp4").read_bytes() == b"resumed"
+        fake.handlers["getMessage"] = lambda _t, _r: _video_message(_VideoSpec(cid, mid, 80, unique_id="replaced"))
+        pipe.send({**resume, "id": 6})
+        assert _obj(pipe.recv_terminal(6)[0]["error"])["kind"] == "changed"
+    finally:
+        pipe.close()
+
+
 def test_import_index_retries_after_write_failure_and_accepts_concurrent_submissions(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     fake.handlers["searchChatMessages"] = lambda _t, _r: {
@@ -1558,7 +1604,51 @@ def test_import_rejects_a_different_signed_in_account_even_with_the_same_local_i
     try:
         pipe.send({"id": 1, "op": "resolve", "url": url})
         assert _obj(pipe.recv_terminal(1)[0]["error"])["kind"] == "account_required"
-        assert not any(r["@type"] == "getMessage" for r in fake.sent_requests)
+        assert any(r["@type"] == "close" for r in fake.sent_requests)
+        pipe.send({"id": 2, "op": "cleanup", "media_id": f"888888:{17 << 20}", "format_id": "uid-stable-777"})
+        assert "ok" in pipe.recv_terminal(2)[0]
+        pipe.send({"id": 3, "op": "logout", "account_id": "7001"})
+        assert _obj(pipe.recv_terminal(3)[0]["error"])["kind"] == "account_required"
+        assert not any(
+            r["@type"] in {"getMessage", "logOut", "cancelDownloadFile", "deleteFile"} for r in fake.sent_requests
+        )
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("op", ["logout", "cleanup"])
+def test_account_mutation_rechecks_cached_identity_before_acting(tmp_path: Path, op: str) -> None:
+    fake = _make_resolve_fake()
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": "https://t.me/telegram/200"})
+        media = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
+        fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": 7002}
+        pipe.send({"id": 2, "op": op, "account_id": "7001", "media_id": media["id"], "format_id": "uid-pub-200"})
+        assert _obj(pipe.recv_terminal(2)[0]["error"])["kind"] == "account_required"
+        types = {r["@type"] for r in fake.sent_requests}
+        assert "close" in types
+        assert types.isdisjoint({"logOut", "getMessage", "cancelDownloadFile", "deleteFile"})
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("auth", ["authorizationStateReady", "authorizationStateWaitPhoneNumber"])
+def test_logout_closes_offline_or_unauthorized_session_locally(tmp_path: Path, auth: str) -> None:
+    fake = FakeTdTransport(initial_auth_state={"@type": auth})
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "error", "code": 500, "message": "NETWORK_UNAVAILABLE"}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        (tmp_path / "data" / "db").mkdir()
+        pipe.send({"id": 1, "op": "logout", "account_id": "7001"})
+        response = pipe.recv_terminal(1)[0]
+        if auth == "authorizationStateReady":
+            assert _obj(response["error"])["kind"] == "network"
+        else:
+            assert "ok" in response
+        types = {r["@type"] for r in fake.sent_requests}
+        assert "close" in types
+        assert "logOut" not in types
     finally:
         pipe.close()
 
