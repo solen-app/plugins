@@ -1900,7 +1900,17 @@ class TelegramService:
                 self._login_flows.pop(flow_id, None)
             return {"cancelled": True}
         if event == "open":
-            return self._login_open(ctx, flow_id)
+            result = self._login_open(ctx, flow_id)
+            if "view" in result:
+                reminder = _i18n(
+                    "重新登录后，请从会话列表重新导入预览中尚未解析的项目。",
+                    "重新登入後，請從對話清單重新匯入預覽中尚未解析的項目。",
+                    "After signing in again, reimport any unresolved preview items from your chat list.",
+                )
+                view = cast("dict[str, object]", result["view"])
+                blocks = cast("list[object]", view["blocks"])
+                blocks.append({"type": "note", "text": reminder["zh-Hans"], "text_i18n": reminder})
+            return result
         if event == "poll":
             return self._login_poll(ctx, req, flow_id)
         if event == "submit":
