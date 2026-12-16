@@ -28,6 +28,11 @@ def load_plugin_module(plugin_id: str, module_name: str = "main") -> ModuleType:
         raise RuntimeError(msg)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[qual_name] = mod
-    spec.loader.exec_module(mod)
+    # 模拟 SDK --boot 为入口提供同目录模块的导入路径。
+    sys.path.insert(0, str(script_path.parent))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.pop(0)
     _LOADED[key] = mod
     return mod

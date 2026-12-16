@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 tg_mod: Any = load_plugin_module("telegram", "main")
 
 EXPECTED_PROTOCOL_V2 = 2
-EXPECTED_UI_V1 = 1
+EXPECTED_UI_V2 = 2
 EXPECTED_REV_2 = 2
 EXPECTED_REV_3 = 3
 EXPECTED_REV_4 = 4
@@ -116,6 +117,8 @@ class FakeTdTransport:
             self._dispatch_request(q_cid, q_req)
 
     def _local_response(self, req_type: str, req: dict[str, object]) -> dict[str, object] | None:
+        if req_type == "getCurrentState" and req_type not in self.handlers:
+            return {"@type": "updates", "updates": []}
         if (
             req_type == "createPrivateChat"
             and req_type not in self.handlers
@@ -294,7 +297,7 @@ def _hello_frame(tmp_path: Path, opts: _HelloOpts | None = None) -> dict[str, ob
         "id": 0,
         "op": "hello",
         "protocol": 2,
-        "ui_versions": [1],
+        "ui_versions": [1, 2],
         "session": {
             "mode": "multiplex",
             "scope": "account",
@@ -375,7 +378,7 @@ def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
     assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
     assert manifest["min_solen_version"] == "0.7.1"
     assert manifest["session"] == {"mode": "multiplex", "scope": "account"}
-    assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V1
+    assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
     assert "非官方" in str(manifest["name"])
     assert "Unofficial" in str(_obj(manifest["name_i18n"])["en"])
     settings_by_key = {str(item["key"]): item for item in _items(manifest["settings"])}
@@ -394,7 +397,7 @@ def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
         ack_ok = _obj(ack["ok"])
         assert ack_ok["id"] == "telegram"
         assert ack_ok["protocol"] == EXPECTED_PROTOCOL_V2
-        assert ack_ok["ui_version"] == EXPECTED_UI_V1
+        assert ack_ok["ui_version"] == EXPECTED_UI_V2
         assert ack_ok["session"] == "multiplex"
         assert ack_ok["package_version"] == "1.8.72"
         assert fake.created_clients == 0
@@ -793,6 +796,11 @@ def test_resolve_account_required_missing_and_expired(tmp_path: Path) -> None:
 def _make_resolve_fake() -> FakeTdTransport:
     fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
     fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Tester"}
+    fake.handlers["searchChatMessages"] = lambda _t, _r: {
+        "@type": "foundChatMessages",
+        "messages": [],
+        "next_from_message_id": 0,
+    }
     fake.handlers["getChat"] = lambda _t, req: {
         "@type": "chat",
         "id": req["chat_id"],
@@ -917,12 +925,15 @@ def _browse_view(
     req_id = 1
     if view is not None:
         req_id = int(str(view["rev"])) + 1
-        button = next(a for a in _items(view["actions"]) if a["id"] == action)
+        blocks = _items(view["blocks"])
+        nav = next((b for b in blocks if b.get("action") == action), None)
+        buttons = _items(view["actions"]) + [tool for b in blocks for tool in _items(b.get("tools"))]
+        send = [nav["key"]] if nav else as_list(next(a for a in buttons if a["id"] == action)["send"])
         defaults = {
             str(field["key"]): field["value"]
             for block in _items(view["blocks"])
             for field in (_items(block["fields"]) if block["type"] == "form" else [block])
-            if "key" in field
+            if "key" in field and "value" in field
         }
         defaults.update(values)
         frame = {
@@ -931,12 +942,15 @@ def _browse_view(
             "event": "submit",
             "rev": view["rev"],
             "action": action,
-            "values": {str(k): defaults[str(k)] for k in as_list(button["send"])},
+            "values": {str(k): defaults[str(k)] for k in send},
         }
     pipe.send({"id": req_id, **frame})
-    result = _obj(_obj(pipe.recv_terminal(req_id)[0]["ok"])["view"])
+    response = pipe.recv_terminal(req_id)[0]
+    assert len(json.dumps(response, ensure_ascii=True)) + 1 <= 256 * 1024
+    assert "ok" in response, response
+    result = _obj(_obj(response["ok"])["view"])
     for block in _items(result["blocks"]):
-        if block["type"] == "list":
+        if block["type"] == "navigation" and "value" in block:
             assert block["value"] in [item["id"] for item in _items(block["items"])]
     return result
 
@@ -957,13 +971,203 @@ def _folder_update(*folders: tuple[int, str], position: int = 0) -> dict[str, ob
     }
 
 
-def _ids(view: dict[str, object]) -> list[str]:
-    return [
-        str(item["id"])
-        for block in _items(view["blocks"])
-        if block["type"] == "list"
-        for item in _items(block["items"])
-    ]
+def _block(view: dict[str, object], key: str) -> dict[str, object]:
+    return next(b for b in _items(view["blocks"]) if b.get("key") == key)
+
+
+def _ids(view: dict[str, object], key: str = "chat") -> list[str]:
+    return [str(item["id"]) for item in _items(_block(view, key)["items"])]
+
+
+# 16×16 蓝色 JPEG，使协议测试中的头像可以解码。
+AVATAR = (
+    "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjExLjEwMAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcI"
+    "CAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABLAAEBAAAAAAAAAAAAAAAAAAAABAEBAAAAAAAAAAAAAAAA"
+    "AAAABhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/"
+    "AKQC4Hf/2Q=="
+)
+FORUM_ID = -1000000000123
+
+
+def _topic_message(topic_id: int) -> dict[str, object]:
+    msg = _video_message(_VideoSpec(FORUM_ID, topic_id << 20, topic_id))
+    msg["topic_id"] = {"@type": "messageTopicForum", "forum_topic_id": topic_id}
+    return msg
+
+
+def _forum_transport() -> FakeTdTransport:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [FORUM_ID, 321]}
+    fake.handlers["getChat"] = lambda _t, req: {
+        "@type": "chat",
+        "id": req["chat_id"],
+        "title": "Studio",
+        "chat_lists": [{"@type": "chatListMain"}],
+        "type": {"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": False}
+        if req["chat_id"] == FORUM_ID
+        else {"@type": "chatTypePrivate", "user_id": 321},
+        "photo": {"minithumbnail": {"data": AVATAR}},
+        "usernames": {"editable_username": "studio"},
+    }
+    fake.handlers["getSupergroup"] = lambda _t, _r: {"@type": "supergroup", "id": 123, "is_forum": True}
+
+    def get_topics(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        first = req["offset_forum_topic_id"] == 0
+        return {
+            "@type": "forumTopics",
+            "topics": [
+                {
+                    "info": {"chat_id": FORUM_ID, "forum_topic_id": i, "is_general": i == 1, "name": "Discuss"},
+                    "order": str(100 - i),
+                }
+                for i in ((1, 8) if first else (15,))
+            ],
+            "next_offset_date": 73 if first else 0,
+            "next_offset_message_id": 9 << 20 if first else 0,
+            "next_offset_forum_topic_id": 8 if first else 0,
+        }
+
+    fake.handlers["getForumTopics"] = get_topics
+    fake.handlers["searchChatMessages"] = lambda _t, req: {
+        "@type": "foundChatMessages",
+        "messages": [_topic_message(int(str(_obj(req["topic_id"])["forum_topic_id"])))],
+        "next_from_message_id": 0,
+    }
+    fake.handlers["getForumTopicHistory"] = lambda _t, req: {
+        "@type": "messages",
+        "messages": [_topic_message(int(str(req["forum_topic_id"])))],
+    }
+    return fake
+
+
+def test_browse_forum_keeps_avatars_and_scope_across_paging_search_and_history(tmp_path: Path) -> None:
+    fake = _forum_transport()
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        initial = _browse_view(pipe)
+        topics = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
+        assert _ids(topics, "topic") == ["1", "8"]
+        assert [item["detail"] for item in _items(_block(topics, "topic")["items"])] == ["常规 · #1", "#8"]
+        page = _browse_view(pipe, topics, "next_topics")
+        assert _ids(page, "topic") == ["15"]
+        media = _browse_view(pipe, page, "open_topic", topic="15")
+        assert _ids(media, "preview") == [f"{FORUM_ID}:{15 << 20}"]
+        assert [row.get("avatar_jpeg") for row in _items(_block(media, "chat")["items"])] == [None, AVATAR, AVATAR]
+        back = _browse_view(pipe, media, "back_topics")
+        assert _ids(back, "topic") == ["15"]
+        first = _browse_view(pipe, back, "prev_topics")
+        general = _browse_view(pipe, first, "open_topic", topic="1")
+        lookup = _browse_view(pipe, general, "search", keyword="studio")
+        history = _browse_view(pipe, lookup, "search", keyword="", media_type="all")
+        assert (
+            _ids(general, "preview") == _ids(lookup, "preview") == _ids(history, "preview") == [f"{FORUM_ID}:{1 << 20}"]
+        )
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("wrong", ["chat", "topic", "unspecified"])
+def test_unrelated_messages_never_replace_topic_results(tmp_path: Path, wrong: str) -> None:
+    fake = _forum_transport()
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        topics = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(FORUM_ID))
+        view = _browse_view(pipe, topics, "open_topic", topic="8")
+        other = _topic_message(1 if wrong == "topic" else 8)
+        if wrong == "chat":
+            other["chat_id"] = 321
+        elif wrong == "unspecified":
+            del other["topic_id"]
+        fake.handlers["searchChatMessages"] = lambda _t, _r: {
+            "@type": "foundChatMessages",
+            "messages": [other],
+            "next_from_message_id": 0,
+        }
+        submit: dict[str, object] = {"op": "browse", "flow": "folders", "event": "submit", "rev": view["rev"]}
+        pipe.send(
+            {
+                **submit,
+                "id": 4,
+                "action": "search",
+                "values": {"media_type": "video", "keyword": "x", "page_size": "20"},
+            }
+        )
+        assert _obj(pipe.recv_terminal(4)[0]["error"])["kind"] == "changed"
+        original = _ids(view, "preview")
+        pipe.send({**submit, "id": 5, "action": "import_page", "values": {"preview": original}})
+        assert [item["id"] for item in _items(_obj(pipe.recv_terminal(5)[0]["ok"])["entries"])] == original
+    finally:
+        pipe.close()
+
+
+def _full_page_transport() -> FakeTdTransport:
+    # 合法 JPEG 的 COM 段填充至 4096 字节。表情符号在 SDK 转义后占 12 个字节。
+    raw = base64.b64decode(AVATAR, validate=True)
+    padding = 4096 - len(raw) - 4
+    jpeg = base64.b64encode(raw[:2] + b"\xff\xfe" + (padding + 2).to_bytes(2, "big") + bytes(padding) + raw[2:]).decode(
+        "ascii"
+    )
+    fake = _make_resolve_fake()
+    title = "🌍" * 64
+    folders = _folder_update(*[(i, title) for i in range(1, 21)])
+    fake.handlers["getCurrentState"] = lambda _t, _r: {"@type": "updates", "updates": [folders]}
+    group = {"@type": "chatListFolder", "chat_folder_id": 9}
+    fake.handlers["getChats"] = lambda _t, r: {
+        "@type": "chats",
+        "chat_ids": [FORUM_ID - i for i in range(20)] if r["chat_list"] == group else [],
+    }
+    fake.handlers["getChat"] = lambda _t, r: {
+        "@type": "chat",
+        "id": r["chat_id"],
+        "type": {"@type": "chatTypeSupergroup", "is_channel": True, "supergroup_id": -int(str(r["chat_id"])) - 10**12},
+        "title": title,
+        "photo": {"minithumbnail": {"data": jpeg}},
+        "chat_lists": [group],
+    }
+    fake.handlers["getSupergroup"] = lambda _t, r: {
+        "@type": "supergroup",
+        "id": r["supergroup_id"],
+        "usernames": {"editable_username": "a" * 32},
+    }
+    fake.handlers["getChatSponsoredMessages"] = lambda _t, _r: {
+        "@type": "sponsoredMessages",
+        "messages": [{"title": "🌍" * 1024}] * 4,
+    }
+    fake.handlers["searchChatMessages"] = lambda _t, r: {
+        "@type": "foundChatMessages",
+        "messages": [
+            _video_message(_VideoSpec(FORUM_ID, n << 20, n, file_name=title + ".mp4"))
+            for n in range(1, int(str(r["limit"])) + 1)
+        ],
+        "next_from_message_id": 0,
+    }
+    return fake
+
+
+def test_large_reply_keeps_every_avatar_and_original_import_title(tmp_path: Path) -> None:
+    pipe, _ = _open_pipe(_full_page_transport(), tmp_path)
+    try:
+        page = _browse_view(pipe, _browse_view(pipe), "open_folder", folder="9")
+        view = _browse_view(pipe, page, "open_chat", chat=str(FORUM_ID))
+        full = _browse_view(pipe, view, "search", keyword="🌍" * 1024, page_size="100")
+        assert all(item["avatar_jpeg"] for item in _items(_block(full, "chat")["items"]))
+        ids = _ids(full, "preview")
+        assert ids == [f"{FORUM_ID}:{i << 20}" for i in range(1, 101)]
+        pipe.send(
+            {
+                "id": 5,
+                "op": "browse",
+                "event": "submit",
+                "flow": "folders",
+                "rev": full["rev"],
+                "action": "import_page",
+                "values": {"preview": ids},
+            }
+        )
+        entries = _items(_obj(pipe.recv_terminal(5)[0]["ok"])["entries"])
+        assert [entry["title"] for entry in entries] == ["🌍" * 64 for _ in ids]
+    finally:
+        pipe.close()
 
 
 def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> None:
@@ -984,7 +1188,6 @@ def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> N
         "@type": "updates",
         "updates": [{"@type": "updateOption", "value": "a" * 300_000}, update],
     }
-    fake.handlers["searchChatMessages"] = lambda _t, _r: {"@type": "foundChatMessages", "messages": []}
 
     def chats(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
         group = _obj(req["chat_list"])
@@ -1006,8 +1209,8 @@ def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> N
     try:
         main = _browse_view(pipe)
         assert _ids(main) == ["7001", "200"]
-        folders = _browse_view(pipe, main, "folders", keyword="report")
-        assert _ids(folders) == ["9", "main", "8", "17", "18", "archive"]
+        folders = main
+        assert _ids(folders, "folder") == ["9", "main", "8", "17", "18", "archive"]
         details = {row["id"]: str(row["detail"]) for row in _items(_items(folders["blocks"])[0]["items"])}
         assert "第 1 个" in details["9"]
         assert "第 3 个" in details["8"]
@@ -1016,17 +1219,18 @@ def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> N
         empty = _browse_view(pipe, folders, "open_folder", folder="8")
         assert not _ids(empty)
         assert all(a["id"] != "open_chat" for a in _items(empty["actions"]))
-        archived = _browse_view(pipe, _browse_view(pipe, empty, "folders"), "open_folder", folder="archive")
+        archived = _browse_view(pipe, empty, "open_folder", folder="archive")
         assert _ids(archived) == ["300"]
-        page_one = _browse_view(pipe, _browse_view(pipe, archived, "folders"), "open_folder", folder="9")
-        assert "🗂 工作" in str(page_one["title"])
+        page_one = _browse_view(pipe, archived, "open_folder", folder="9")
+        assert "🗂 工作" in str(_block(page_one, "chat")["label"])
         page_two = _browse_view(pipe, page_one, "next_chats")
         assert _ids(page_one) + _ids(page_two) == [str(cid) for cid in range(110, 132)]
         results = _browse_view(pipe, page_two, "open_chat", chat="131")
-        assert "report" in str(results["blocks"])
-        back = _browse_view(pipe, results, "back_chats")
+        assert _ids(results) == _ids(page_two)
+        returned = _browse_view(pipe, results, "open_folder", folder="main")
+        back = _browse_view(pipe, returned, "open_folder", folder="9")
         assert _ids(back) == _ids(page_two)
-        assert _items(back["blocks"])[0]["value"] == "131"
+        assert _block(back, "chat")["value"] == "131"
         assert _ids(_browse_view(pipe, back, "prev_chats")) == _ids(page_one)
     finally:
         pipe.close()
@@ -1050,15 +1254,15 @@ def test_refresh_accepts_late_folders_and_removed_folder_requires_new_selection(
 
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        initial = _browse_view(pipe, _browse_view(pipe), "folders")
-        assert _ids(initial) == ["main", "archive"]
+        initial = _browse_view(pipe)
+        assert _ids(initial, "folder") == ["main", "archive"]
         fake.handlers["getCurrentState"] = while_refreshing
-        updated = _browse_view(pipe, initial, "folders")
-        assert _ids(updated) == ["main", "9", "archive"]
+        updated = _browse_view(pipe, initial, "refresh_chats")
+        assert _ids(updated, "folder") == ["main", "9", "archive"]
         fake.handlers["getChats"] = remove_folder
         removed = _browse_view(pipe, updated, "open_folder", folder="9")
         assert "文件夹已移除" in str(removed["blocks"])
-        assert _ids(removed) == ["main", "archive"]
+        assert _ids(removed, "folder") == ["main", "archive"]
     finally:
         pipe.close()
 
@@ -1079,29 +1283,27 @@ def test_reordered_chats_keep_each_page_and_selection_until_refresh(tmp_path: Pa
         "chat_lists": [group] if req["chat_id"] in order else [],
         "positions": [{"list": group, "order": "100"}],
     }
-    fake.handlers["searchChatMessages"] = lambda _t, _r: {"@type": "foundChatMessages", "messages": []}
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        folders = _browse_view(pipe, _browse_view(pipe), "folders")
+        folders = _browse_view(pipe)
         first = _browse_view(pipe, folders, "open_folder", folder="9")
         assert _ids(first) == [str(cid) for cid in order[:-1]]
         order.insert(0, order.pop())
-        second = _browse_view(pipe, first, "next_chats", chat="7")
+        selected = _browse_view(pipe, first, "open_chat", chat="7")
+        second = _browse_view(pipe, selected, "next_chats")
         assert _ids(second) == ["21"]
-        results = _browse_view(pipe, second, "open_chat")
-        back = _browse_view(pipe, results, "back_chats")
+        back = _browse_view(pipe, second, "open_chat", chat="21")
         assert _ids(back) == ["21"]
         previous = _browse_view(pipe, back, "prev_chats")
         assert _ids(previous) == _ids(first)
-        assert _items(previous["blocks"])[0]["value"] == "7"
-        results = _browse_view(pipe, previous, "open_chat")
+        assert _block(previous, "chat")["value"] == "7"
         order.remove(7)
-        changed = _browse_view(pipe, results, "back_chats")
+        changed = _browse_view(pipe, previous, "open_folder", folder="9")
         assert "7" not in _ids(changed)
         assert "所选会话已移出列表" in str(changed["blocks"])
         refreshed = _browse_view(pipe, changed, "refresh_chats")
         assert _ids(refreshed) == [str(cid) for cid in order]
-        assert all(a["id"] != "next_chats" for a in _items(refreshed["actions"]))
+        assert all(a["id"] != "next_chats" for a in _items(_block(refreshed, "chat")["tools"]))
     finally:
         pipe.close()
 
@@ -1112,15 +1314,16 @@ def test_chat_refresh_keeps_selection_only_while_visible(tmp_path: Path) -> None
     fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": ids}
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        refreshed = _browse_view(pipe, _browse_view(pipe), "refresh_chats", chat="7")
-        assert _items(refreshed["blocks"])[0]["value"] == "7"
+        selected = _browse_view(pipe, _browse_view(pipe), "open_chat", chat="7")
+        refreshed = _browse_view(pipe, selected, "refresh_chats")
+        assert _block(refreshed, "chat")["value"] == "7"
         ids.insert(0, ids.pop())
         reordered = _browse_view(pipe, refreshed, "refresh_chats")
-        assert _items(reordered["blocks"])[0]["value"] == "7"
+        assert _block(reordered, "chat")["value"] == "7"
         ids.remove(7)
         missing = _browse_view(pipe, reordered, "refresh_chats")
         assert "7" not in _ids(missing)
-        assert _items(missing["blocks"])[0]["value"] == "7001"
+        assert "value" not in _block(missing, "chat")
     finally:
         pipe.close()
 
@@ -1139,11 +1342,12 @@ def test_text_only_history_page_prompts_for_next_page_and_reaches_media(tmp_path
     fake.handlers["getChatHistory"] = lambda _t, r: {"@type": "messages", "messages": pages[r["from_message_id"]]}
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        empty = _browse_view(pipe, _browse_view(pipe), "open_chat", media_type="all")
+        selected = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(SAVED_USER_ID))
+        empty = _browse_view(pipe, selected, "search", media_type="all")
         assert "本页没有可下载的媒体，请试试下一页。" in str(empty["blocks"])
         assert "当前筛选条件下未找到" not in str(empty["blocks"])
         results = _browse_view(pipe, empty, "next_page")
-        assert _ids(results) == [f"{SAVED_USER_ID}:{1 << 20}"]
+        assert _ids(results, "preview") == [f"{SAVED_USER_ID}:{1 << 20}"]
         last = _browse_view(pipe, results, "next_page")
         assert "已到最后一页" in str(last["blocks"])
         assert all(a["id"] != "next_page" for a in _items(last["actions"]))
@@ -1154,24 +1358,19 @@ def test_text_only_history_page_prompts_for_next_page_and_reaches_media(tmp_path
 def test_invalid_keyword_stays_on_current_view_without_searching_or_truncating(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": list(range(1, 22))}
-    fake.handlers["searchChatMessages"] = lambda _t, _r: {"@type": "foundChatMessages", "messages": []}
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         chats = _browse_view(pipe)
         too_long = "中" * 1366
-        for action in ("refresh_chats", "next_chats", "open_chat", "folders"):
-            chats = _browse_view(pipe, chats, action, keyword=too_long)
-            assert "4096" in str(chats["blocks"])
-            assert too_long not in str(chats["blocks"])
-            assert _ids(chats)[0] == "7001"
+        selected = _browse_view(pipe, chats, "open_chat", chat=str(SAVED_USER_ID))
         valid = "中" * 1365 + "a"
-        results = _browse_view(pipe, chats, "open_chat", keyword=valid, page_size="50")
+        results = _browse_view(pipe, selected, "search", keyword=valid, page_size="50")
         retry = _browse_view(pipe, results, "search", keyword=too_long)
         assert "4096" in str(retry["blocks"])
         assert valid in str(retry["blocks"])
         _browse_view(pipe, retry, "search", keyword="ok")
         searches = [(r["query"], r["limit"]) for r in fake.sent_requests if r["@type"] == "searchChatMessages"]
-        assert searches == [(valid, 50), ("ok", 50)]
+        assert searches == [("", 20), (valid, 50), ("ok", 50)]
     finally:
         pipe.close()
 
@@ -1193,7 +1392,7 @@ def test_folder_failure_stays_visible_without_confirmed_removal(
 
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        folders = _browse_view(pipe, _browse_view(pipe), "folders")
+        folders = _browse_view(pipe)
         fake.handlers["getChats"] = fail
         pipe.send(
             {
@@ -1219,17 +1418,6 @@ def test_folder_errors_are_not_empty_results(tmp_path: Path, request_type: str) 
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         request: dict[str, object] = {"id": 1, "op": "browse", "flow": "folders", "event": "open", "entry": "channels"}
-        if request_type == "getCurrentState":
-            start = _browse_view(pipe)
-            request = {
-                "id": 2,
-                "op": "browse",
-                "flow": "folders",
-                "event": "submit",
-                "rev": start["rev"],
-                "action": "folders",
-                "values": {},
-            }
         pipe.send(request)
         assert _obj(pipe.recv_terminal(int(str(request["id"])))[0]["error"])["kind"] == "network"
     finally:
@@ -1242,16 +1430,17 @@ def test_saved_history_in_new_database_and_wrong_account_chat(tmp_path: Path) ->
     fake.handlers["getChatHistory"] = lambda _t, _r: {"@type": "messages", "messages": []}
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        history = _browse_view(pipe, _browse_view(pipe), "open_chat", media_type="all")
+        selected = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(SAVED_USER_ID))
+        history = _browse_view(pipe, selected, "search", media_type="all")
         assert "发给自己的文件" in str(history["blocks"])
-        assert not _ids(history)
+        assert not any(b["type"] == "multi_list" for b in _items(history["blocks"]))
         fake.handlers["createPrivateChat"] = lambda _t, _r: {
             "@type": "chat",
             "id": SAVED_USER_ID,
             "type": {"@type": "chatTypePrivate", "user_id": 888},
         }
-        pipe.send({"id": 3, "op": "browse", "flow": "saved", "event": "open", "entry": "saved"})
-        assert _obj(pipe.recv_terminal(3)[0]["error"])["kind"] == "changed"
+        pipe.send({"id": 4, "op": "browse", "flow": "saved", "event": "open", "entry": "saved"})
+        assert _obj(pipe.recv_terminal(4)[0]["error"])["kind"] == "changed"
     finally:
         pipe.close()
 
@@ -1330,7 +1519,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
     try:
         pipe.send({"id": 1, "op": "browse", "flow": "b_ch", "event": "open", "entry": "channels", "account_id": "7001"})
         v1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
-        chat_list = _items(v1["blocks"])[0]
+        chat_list = _block(v1, "chat")
         assert [str(it["id"]) for it in _items(chat_list["items"])] == ["7001", "-1000000000888"]
 
         pipe.send(
@@ -1341,15 +1530,14 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
                 "event": "submit",
                 "rev": 1,
                 "action": "open_chat",
-                "values": {"chat": "-1000000000888", "media_type": "video", "keyword": "", "page_size": "20"},
+                "values": {"chat": "-1000000000888"},
             }
         )
         v2 = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
         notes = [b for b in _items(v2["blocks"]) if b["type"] == "note"]
         sponsor_note = next(n for n in notes if "Try Sponsor App" in str(n["text"]))
-        # 宿主 Translations 禁止任何 Unicode Cc 控制字符（含 \n 与 C1 \u0085）
-        for translated in _obj(sponsor_note["text_i18n"]).values():
-            assert not any(unicodedata.category(ch) == "Cc" for ch in str(translated))
+        assert not any(unicodedata.category(ch) == "Cc" for ch in str(sponsor_note["text"]))
+        assert any(_obj(note.get("text_i18n")).get("en") == "Sponsored messages" for note in notes)
         assert any(a["id"] == "next_page" for a in _items(v2["actions"]))
 
         pipe.send(
@@ -1365,7 +1553,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
                 "event": "submit",
                 "rev": 3,
                 "action": "import_page",
-                "values": {},
+                "values": {"preview": [f"-1000000000888:{50 << 20}"]},
             }
         )
         entries = _items(_obj(pipe.recv_terminal(4)[0]["ok"])["entries"])
@@ -1384,7 +1572,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
                 "event": "submit",
                 "rev": 1,
                 "action": "import_page",
-                "values": {},
+                "values": {"preview": [f"{SAVED_USER_ID}:{5 << 20}"]},
             }
         )
         sv_entries = _items(_obj(pipe.recv_terminal(6)[0]["ok"])["entries"])
@@ -1395,7 +1583,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
         pipe.close()
 
 
-@pytest.mark.parametrize("scope", ["selected", "page"])
+@pytest.mark.parametrize("scope", ["selected", "subset", "page"])
 def test_browse_imports_selected_or_whole_page_without_guessing_more_results(tmp_path: Path, scope: str) -> None:
     fake = _make_resolve_fake()
     messages = [_video_message(_VideoSpec(SAVED_USER_ID, n << 20, n)) for n in range(20, 0, -1)]
@@ -1413,11 +1601,12 @@ def test_browse_imports_selected_or_whole_page_without_guessing_more_results(tmp
         assert actions[0]["id"] == "search"
         assert "keyword" in as_list(actions[0]["send"])
         pick = next(a for a in actions if a["id"] == "import_page")
-        fields = [f for block in _items(view["blocks"]) if block["type"] == "form" for f in _items(block["fields"])]
-        choice = next(f for f in fields if f["key"] == "scope")
-        assert choice["value"] == "selected"
-        selected_id = f"{SAVED_USER_ID}:{8 << 20}"
-        values = {"preview": selected_id, "scope": scope}
+        preview = _block(view, "preview")
+        assert preview["type"] == "multi_list"
+        assert preview["value"] == []
+        ids = [f"{SAVED_USER_ID}:{msg['id']}" for msg in messages]
+        selected = {"selected": ids[7:8], "subset": ids[2:7:2], "page": ids}[scope]
+        values = {"preview": selected}
         pipe.send(
             {
                 "id": 2,
@@ -1430,10 +1619,7 @@ def test_browse_imports_selected_or_whole_page_without_guessing_more_results(tmp
             }
         )
         entries = _items(_obj(pipe.recv_terminal(2)[0]["ok"])["entries"])
-        if scope == "selected":
-            assert [entry["id"] for entry in entries] == [selected_id]
-        else:
-            assert [entry["id"] for entry in entries] == [f"{SAVED_USER_ID}:{msg['id']}" for msg in messages]
+        assert [entry["id"] for entry in entries] == selected
     finally:
         pipe.close()
 
@@ -1821,6 +2007,7 @@ def _import_media(tmp_path: Path, cid: int, mid: int) -> str:
     fake.handlers["searchChatMessages"] = lambda _t, req: {
         "@type": "foundChatMessages",
         "messages": [_video_message(_VideoSpec(int(str(req["chat_id"])), mid, 77, unique_id="uid-stable-777"))],
+        "next_from_message_id": 0,
     }
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
@@ -1846,7 +2033,7 @@ def _import_media(tmp_path: Path, cid: int, mid: int) -> str:
                 "event": "submit",
                 "rev": selected["rev"],
                 "action": "import_page",
-                "values": {},
+                "values": {"preview": [f"{cid}:{mid}"]},
             }
         )
         entries = _items(_obj(pipe.recv_terminal(3)[0]["ok"])["entries"])
@@ -1942,13 +2129,20 @@ def test_import_index_retries_after_write_failure_and_accepts_concurrent_submiss
     fake.handlers["searchChatMessages"] = lambda _t, _r: {
         "@type": "foundChatMessages",
         "messages": [_video_message(_VideoSpec(SAVED_USER_ID, 17 << 20, 77))],
+        "next_from_message_id": 0,
     }
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         for req_id in (1, 2):
             pipe.send({"id": req_id, "op": "browse", "flow": str(req_id), "event": "open", "entry": "saved"})
             assert "ok" in pipe.recv_terminal(req_id)[0]
-        submit: dict[str, object] = {"op": "browse", "event": "submit", "action": "import_page", "rev": 1, "values": {}}
+        submit: dict[str, object] = {
+            "op": "browse",
+            "event": "submit",
+            "action": "import_page",
+            "rev": 1,
+            "values": {"preview": [f"{SAVED_USER_ID}:{17 << 20}"]},
+        }
         index = tmp_path / "data" / "imports.sqlite3"
         index.mkdir()
         pipe.send({**submit, "id": 3, "flow": "1"})
