@@ -32,7 +32,7 @@ EXPECTED_REV_4 = 4
 EXPECTED_PAGE_TWO_ENTRIES = 1
 EXPECTED_SOCKS_PORT = 7897
 MIN_CLOSE_WAIT_SECONDS = 0.06
-PROTECTED_CHAT_ID = -100999
+PROTECTED_CHAT_ID = -1000000000999
 SAVED_USER_ID = 7001
 PAGE_TWO_SIZE = 7000
 PAGE_TWO_DURATION = 80.0
@@ -729,7 +729,7 @@ def test_comment_links_refuse_original_post_even_with_saved_media_id(tmp_path: P
             {
                 "op": "download",
                 "url": "https://t.me/c/555/15/42?comment=",
-                "media_id": f"-100555:{42 << 20}",
+                "media_id": f"-1000000000555:{42 << 20}",
                 "name": "original.zip",
                 "dir": str(tmp_path),
             },
@@ -778,7 +778,6 @@ def _make_resolve_fake() -> FakeTdTransport:
         "title": "Test Channel",
         "has_protected_content": req["chat_id"] == PROTECTED_CHAT_ID,
     }
-    fake.handlers["getMessageLink"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "not public"}
     fake.handlers["getMessageProperties"] = lambda _t, req: {
         "@type": "messageProperties",
         "can_be_saved": req["chat_id"] != PROTECTED_CHAT_ID,
@@ -790,20 +789,20 @@ def _make_resolve_fake() -> FakeTdTransport:
             return {
                 "@type": "messageLinkInfo",
                 "is_public": True,
-                "chat_id": -100100,
+                "chat_id": -1000000000100,
                 "message": _video_message(
-                    _VideoSpec(chat_id=-100100, msg_id=200 << 20, file_id=10, unique_id="uid-pub-200", size=4096)
+                    _VideoSpec(chat_id=-1000000000100, msg_id=200 << 20, file_id=10, unique_id="uid-pub-200", size=4096)
                 ),
             }
         if url == "https://t.me/c/555/15/42":
             return {
                 "@type": "messageLinkInfo",
                 "is_public": False,
-                "chat_id": -100555,
+                "chat_id": -1000000000555,
                 "message": {
                     "@type": "message",
                     "id": 42 << 20,
-                    "chat_id": -100555,
+                    "chat_id": -1000000000555,
                     "can_be_saved": True,
                     "content": {
                         "@type": "messageDocument",
@@ -851,7 +850,7 @@ def test_resolve_public_private_document_forbidden_and_protected_toggle(tmp_path
         pipe.send({"id": 1, "op": "resolve", "url": "https://t.me/s/telegram/200", "account_id": "7001"})
         media1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
         fmt1 = _items(media1["formats"])[0]
-        assert media1["id"] == f"-100100:{200 << 20}"
+        assert media1["id"] == f"-1000000000100:{200 << 20}"
         assert fmt1["id"] == "uid-pub-200"
         assert fmt1["protocol"] == "mtproto"
         assert fmt1["download"] == "plugin"
@@ -892,7 +891,7 @@ def test_resolve_public_private_document_forbidden_and_protected_toggle(tmp_path
 def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_path: Path) -> None:
     fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
     fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
-    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [-100888]}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [-1000000000888]}
     fake.handlers["getChat"] = lambda _t, req: {
         "@type": "chat",
         "id": req["chat_id"],
@@ -932,8 +931,12 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
             return {
                 "@type": "foundChatMessages",
                 "messages": [
-                    _video_message(_VideoSpec(chat_id=-100888, msg_id=100 << 20, file_id=20, size=5000, duration=60)),
-                    _video_message(_VideoSpec(chat_id=-100888, msg_id=99 << 20, file_id=21, size=6000, duration=70)),
+                    _video_message(
+                        _VideoSpec(chat_id=-1000000000888, msg_id=100 << 20, file_id=20, size=5000, duration=60)
+                    ),
+                    _video_message(
+                        _VideoSpec(chat_id=-1000000000888, msg_id=99 << 20, file_id=21, size=6000, duration=70)
+                    ),
                 ],
                 "next_from_message_id": 99 << 20,
             }
@@ -942,7 +945,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
             "messages": [
                 _video_message(
                     _VideoSpec(
-                        chat_id=-100888,
+                        chat_id=-1000000000888,
                         msg_id=50 << 20,
                         file_id=22,
                         size=PAGE_TWO_SIZE,
@@ -959,7 +962,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
         pipe.send({"id": 1, "op": "browse", "flow": "b_ch", "event": "open", "entry": "channels", "account_id": "7001"})
         v1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
         chat_list = _items(v1["blocks"])[0]
-        assert [str(it["id"]) for it in _items(chat_list["items"])] == ["7001", "-100888"]
+        assert [str(it["id"]) for it in _items(chat_list["items"])] == ["7001", "-1000000000888"]
 
         pipe.send(
             {
@@ -969,7 +972,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
                 "event": "submit",
                 "rev": 1,
                 "action": "open_chat",
-                "values": {"chat": "-100888", "media_type": "video", "keyword": "", "page_size": "20"},
+                "values": {"chat": "-1000000000888", "media_type": "video", "keyword": "", "page_size": "20"},
             }
         )
         v2 = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
@@ -998,7 +1001,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
         )
         entries = _items(_obj(pipe.recv_terminal(4)[0]["ok"])["entries"])
         assert len(entries) == EXPECTED_PAGE_TWO_ENTRIES
-        assert entries[0]["url"] == "https://t.me/cinema_pub/50"
+        assert str(entries[0]["url"]).startswith("https://telegram.solen.invalid/")
         assert entries[0]["size"] == PAGE_TWO_SIZE
         assert entries[0]["duration"] == PAGE_TWO_DURATION
 
@@ -1016,7 +1019,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
             }
         )
         sv_entries = _items(_obj(pipe.recv_terminal(6)[0]["ok"])["entries"])
-        assert sv_entries[0]["url"] == "https://t.me/c/7001/5"
+        assert str(sv_entries[0]["url"]).startswith("https://telegram.solen.invalid/")
         pipe.send({"id": 7, "op": "shutdown"})
         pipe.recv_terminal(7)
     finally:
@@ -1204,7 +1207,7 @@ def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path)
                 "op": "download",
                 "url": "https://t.me/c/100/42",
                 "account_id": "7001",
-                "media_id": "-100100:44040192",
+                "media_id": "-1000000000100:44040192",
                 "format": {"id": "uid-stable-777", "ext": "mp4"},
                 "dir": str(staging_dir),
                 "name": "media.mp4",
@@ -1232,7 +1235,7 @@ def test_download_refresh_file_id_throttle_nlink_one_and_changed(tmp_path: Path)
                 "op": "download",
                 "url": "https://t.me/c/100/42",
                 "account_id": "7001",
-                "media_id": "-100100:44040192",
+                "media_id": "-1000000000100:44040192",
                 "format": {"id": "uid-old-mismatch", "ext": "mp4"},
                 "dir": str(staging_dir),
                 "name": "mismatch.mp4",
@@ -1314,7 +1317,7 @@ def test_download_cooperative_cancel_and_cleanup(tmp_path: Path) -> None:
                 "op": "download",
                 "url": "https://t.me/c/100/42",
                 "account_id": "7001",
-                "media_id": "-100100:44040192",
+                "media_id": "-1000000000100:44040192",
                 "format": {"id": "uid-stable-888", "ext": "mp4"},
                 "dir": str(staging_dir),
                 "name": "cancelled.mp4",
@@ -1336,7 +1339,7 @@ def test_download_cooperative_cancel_and_cleanup(tmp_path: Path) -> None:
                 "op": "cleanup",
                 "url": "https://t.me/c/100/42",
                 "account_id": "7001",
-                "media_id": "-100100:44040192",
+                "media_id": "-1000000000100:44040192",
                 "format_id": "uid-stable-888",
             }
         )
@@ -1376,6 +1379,7 @@ def test_start_failure_closes_client_and_cancel_wakes_blocked_td_call(tmp_path: 
         entered.set()
         return None
 
+    fake_hang.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID}
     fake_hang.handlers["getMessageLinkInfo"] = hang_link_info
     pipe_h, _ = _open_pipe(fake_hang, tmp_path / "hang")
     try:
@@ -1398,41 +1402,184 @@ def test_start_failure_closes_client_and_cancel_wakes_blocked_td_call(tmp_path: 
         pipe_h.close()
 
 
-def test_resolve_large_msg_num_and_private_1v1_fallback(tmp_path: Path) -> None:
-    peer_chat_id = 888888
-    large_msg_num = 1_500_000
-    expected_td_mid = large_msg_num << 20
+@pytest.mark.parametrize("link", ["https://t.me/c/888888/1048576", "https://t.me/newsroom/1048576"])
+def test_missing_server_message_never_falls_back_to_message_one_or_another_chat(tmp_path: Path, link: str) -> None:
+    fake = _make_resolve_fake()
+    channel = -1_000_000_888_888
+    fake.handlers["getMessageLinkInfo"] = lambda _t, _r: {"@type": "messageLinkInfo", "chat_id": channel}
 
-    fake = FakeTdTransport(initial_auth_state={"@type": "authorizationStateReady"})
-    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": SAVED_USER_ID, "first_name": "Alice"}
-    fake.handlers["getMessageLinkInfo"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "Chat not found"}
-    fake.handlers["getChat"] = lambda _t, req: {"@type": "chat", "id": req["chat_id"], "title": "Peer Chat"}
-    fake.handlers["getMessageLink"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "private"}
-    fake.handlers["getMessageProperties"] = lambda _t, _r: {"@type": "messageProperties", "can_be_saved": True}
-
-    def handle_get_msg(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
-        if int(str(req["chat_id"])) == peer_chat_id and int(str(req["message_id"])) == expected_td_mid:
-            return _video_message(
-                _VideoSpec(chat_id=peer_chat_id, msg_id=expected_td_mid, file_id=91, unique_id="uid-1v1-large")
-            )
+    def get_message(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        cid, mid = int(str(req["chat_id"])), int(str(req["message_id"]))
+        if cid in (888888, -888888) or mid == 1 << 20:
+            return _video_message(_VideoSpec(cid, mid, 77))
         return {"@type": "error", "code": 404, "message": "Message not found"}
 
-    fake.handlers["getMessage"] = handle_get_msg
-    pipe, _ = _open_pipe(fake, tmp_path / "large1v1")
+    fake.handlers["getMessage"] = get_message
+    pipe, _ = _open_pipe(fake, tmp_path)
     try:
+        pipe.send({"id": 1, "op": "resolve", "url": link})
+        assert _obj(pipe.recv_terminal(1)[0]["error"])["kind"] == "unavailable"
+        fake.handlers["getMessageLinkInfo"] = lambda _t, _r: {
+            "@type": "error",
+            "code": 400,
+            "message": "CHANNEL_PRIVATE",
+        }
+        pipe.send({"id": 2, "op": "resolve", "url": link})
+        assert _obj(pipe.recv_terminal(2)[0]["error"])["kind"] == "account_required"
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize(("cid", "mid"), [(-1_000_000_000_555, 1 << 20), (555, 42 << 20), (-555, 42 << 20)])
+def test_private_link_rejects_other_message_or_chat(tmp_path: Path, cid: int, mid: int) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getMessageLinkInfo"] = lambda _t, _r: {
+        "@type": "messageLinkInfo",
+        "chat_id": -1_000_000_000_555,
+        "message": _video_message(_VideoSpec(cid, mid, 77)),
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": "https://t.me/c/555/42"})
+        assert _obj(pipe.recv_terminal(1)[0]["error"])["kind"] == "changed"
+    finally:
+        pipe.close()
+
+
+def _import_media(tmp_path: Path, cid: int, mid: int) -> str:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [888888, -888888]}
+    fake.handlers["searchChatMessages"] = lambda _t, req: {
+        "@type": "foundChatMessages",
+        "messages": [_video_message(_VideoSpec(int(str(req["chat_id"])), mid, 77, unique_id="uid-stable-777"))],
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "browse", "flow": "choose", "event": "open", "entry": "channels"})
+        view = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
         pipe.send(
             {
-                "id": 1,
-                "op": "resolve",
-                "url": f"https://t.me/c/{peer_chat_id}/{large_msg_num}",
-                "account_id": "7001",
+                "id": 2,
+                "op": "browse",
+                "flow": "choose",
+                "event": "submit",
+                "rev": view["rev"],
+                "action": "open_chat",
+                "values": {"chat": str(cid)},
             }
         )
+        selected = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
+        pipe.send(
+            {
+                "id": 3,
+                "op": "browse",
+                "flow": "choose",
+                "event": "submit",
+                "rev": selected["rev"],
+                "action": "import_page",
+                "values": {},
+            }
+        )
+        entries = _items(_obj(pipe.recv_terminal(3)[0]["ok"])["entries"])
+        assert [entry["id"] for entry in entries] == [f"{cid}:{mid}"]
+        return str(entries[0]["url"])
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("cid", [888888, -888888, SAVED_USER_ID])
+def test_browse_reopens_exact_account_chat_and_message_after_restart(tmp_path: Path, cid: int) -> None:
+    mid = 1_500_000 << 20
+    url = _import_media(tmp_path, cid, mid)
+    assert url == _import_media(tmp_path, cid, mid)
+    assert url.startswith("https://telegram.solen.invalid/")
+    payload = b"attachment"
+    fake, _, _ = _make_download_fake(payload, tmp_path / "td-cache", 777)
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": url})
         media = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
-        assert media["id"] == f"{peer_chat_id}:{expected_td_mid}"
-        assert _items(media["formats"])[0]["id"] == "uid-1v1-large"
-        pipe.send({"id": 2, "op": "shutdown"})
-        pipe.recv_terminal(2)
+        assert media["id"] == f"{cid}:{mid}"
+        assert media["page_url"] == url
+        download = {
+            "op": "download",
+            "url": url,
+            "media_id": media["id"],
+            "format": _items(media["formats"])[0],
+            "dir": str(tmp_path),
+            "name": "saved.mp4",
+        }
+        pipe.send({**download, "id": 2, "media_id": f"{-cid}:{mid}"})
+        assert _obj(pipe.recv_terminal(2)[0]["error"])["kind"] == "changed"
+        assert not (tmp_path / "saved.mp4").exists()
+        pipe.send({**download, "id": 3})
+        assert pipe.recv_terminal(3)[0] == {"id": 3, "ok": {}}
+        assert (tmp_path / "saved.mp4").read_bytes() == payload
+        requests = [(r["chat_id"], r["message_id"]) for r in fake.sent_requests if r["@type"] == "getMessage"]
+        assert requests == [(cid, mid), (cid, mid)]
+        assert not any(r["@type"] == "getMessageLinkInfo" for r in fake.sent_requests)
+    finally:
+        pipe.close()
+
+
+def test_import_index_retries_after_write_failure_and_accepts_concurrent_submissions(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["searchChatMessages"] = lambda _t, _r: {
+        "@type": "foundChatMessages",
+        "messages": [_video_message(_VideoSpec(SAVED_USER_ID, 17 << 20, 77))],
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        for req_id in (1, 2):
+            pipe.send({"id": req_id, "op": "browse", "flow": str(req_id), "event": "open", "entry": "saved"})
+            assert "ok" in pipe.recv_terminal(req_id)[0]
+        submit: dict[str, object] = {"op": "browse", "event": "submit", "action": "import_page", "rev": 1, "values": {}}
+        index = tmp_path / "data" / "imports.sqlite3"
+        index.mkdir()
+        pipe.send({**submit, "id": 3, "flow": "1"})
+        assert _obj(pipe.recv_terminal(3)[0]["error"])["kind"] == "other"
+        index.rmdir()
+        pipe.send({**submit, "id": 4, "flow": "1"})
+        pipe.send({**submit, "id": 5, "flow": "2"})
+        results = [pipe.recv(), pipe.recv()]
+        assert {reply["id"] for reply in results} == {4, 5}
+        urls = [_items(_obj(reply["ok"])["entries"])[0]["url"] for reply in results]
+        assert urls[0] == urls[1]
+        assert b"demo_clip" not in index.read_bytes()
+    finally:
+        pipe.close()
+
+
+def test_import_rejects_a_different_signed_in_account_even_with_the_same_local_index(tmp_path: Path) -> None:
+    url = _import_media(tmp_path, 888888, 17 << 20)
+    fake = _make_resolve_fake()
+    fake.handlers["getMe"] = lambda _t, _r: {"@type": "user", "id": 7002}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": url})
+        assert _obj(pipe.recv_terminal(1)[0]["error"])["kind"] == "account_required"
+        assert not any(r["@type"] == "getMessage" for r in fake.sent_requests)
+    finally:
+        pipe.close()
+
+
+def test_local_import_rejects_other_accounts_and_replaced_attachments(tmp_path: Path) -> None:
+    cid, mid = 888888, 17 << 20
+    url = _import_media(tmp_path, cid, mid)
+    assert url != _import_media(tmp_path, -cid, mid)
+    fake = _make_resolve_fake()
+    fake.handlers["getMessage"] = lambda _t, _r: _video_message(_VideoSpec(cid, mid, 80, unique_id="replaced"))
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        for request in [
+            {"id": 1, "op": "resolve", "url": url, "expected_id": f"{cid}:{mid}"},
+            {"id": 2, "op": "download", "url": url, "media_id": f"{cid}:{mid}", "dir": str(tmp_path), "name": "a.mp4"},
+        ]:
+            pipe.send({**request, "account_id": "7999"})
+            assert _obj(pipe.recv_terminal(int(str(request["id"])))[0]["error"])["kind"] == "account_required"
+        assert not fake.sent_requests
+        pipe.send({"id": 3, "op": "resolve", "url": url})
+        assert _obj(pipe.recv_terminal(3)[0]["error"])["kind"] == "changed"
     finally:
         pipe.close()
 

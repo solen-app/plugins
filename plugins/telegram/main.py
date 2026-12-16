@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import json
 import os
 import platform
 import re
 import shutil
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -43,6 +45,13 @@ TD_LOGOUT_TIMEOUT_SECONDS = 4.0
 TD_DOWNLOAD_POLL_INTERVAL = 0.2
 TD_MSG_ID_SHIFT = 20
 TD_MSG_ID_UNIT = 1 << TD_MSG_ID_SHIFT
+MAX_SERVER_MESSAGE = (1 << 31) - 1
+CHANNEL_BASE = 1_000_000_000_000
+MAX_CHANNEL_NUMBER = 997_852_516_352
+MIN_MONOFORUM_NUMBER = 1_002_147_483_649
+MAX_MONOFORUM_NUMBER = 3_000_000_000_000
+BROWSE_HOST = "telegram.solen.invalid"
+BROWSE_PREFIX = f"https://{BROWSE_HOST}/"
 
 MAX_LABEL_BYTES = 256
 MAX_ACCOUNT_FIELD_BYTES = 128
@@ -355,13 +364,6 @@ def _to_telegram_msg_num(td_message_id: int) -> int:
     return td_message_id
 
 
-def _candidate_td_message_ids(msg_num: int) -> list[int]:
-    if msg_num <= 0:
-        return []
-    shifted = msg_num << TD_MSG_ID_SHIFT
-    return [shifted, msg_num] if shifted != msg_num else [msg_num]
-
-
 def _system_version() -> str:
     sys_name = platform.system().strip()
     if sys_name == "Darwin":
@@ -444,123 +446,102 @@ def parse_proxy_to_tdlib(proxy_url: str) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class ParsedLink:
-    """解析后的 Telegram 消息链接坐标。"""
+    """message_id 始终使用 TDLib 的消息编号，公开用户名链接需由 TDLib 确定会话。"""
 
-    kind: str
     canonical_url: str
-    msg_num: int
-    username: str | None = None
-    chat_ref: int | None = None
-    topic_id: int | None = None
+    message_id: int
+    chat_id: int | None = None
+    file_uid: str | None = None
 
 
-def parse_telegram_url(raw_url: str) -> ParsedLink:
-    """解析并规范化 Telegram 单条消息链接。"""
-    parsed = urllib.parse.urlsplit(raw_url.strip())
+def _is_channel_number(number: int) -> bool:
+    # TDLib 为加密聊天预留了普通频道与频道私信（monoforum）之间的编号区间。
+    return 0 < number <= MAX_CHANNEL_NUMBER or MIN_MONOFORUM_NUMBER <= number <= MAX_MONOFORUM_NUMBER
+
+
+def _browse_url(account_id: str, media_id: str, file_uid: str) -> str:
+    token = hashlib.sha256(f"{account_id}:{media_id}:{file_uid}".encode()).hexdigest()
+    return BROWSE_PREFIX + token
+
+
+@contextlib.contextmanager
+def _import_index(ctx: solen_plugin.Context) -> Generator[sqlite3.Connection, None, None]:
+    # 仅保存确认导入的坐标和文件标识，随宿主的账号目录一起清除。
+    try:
+        with contextlib.closing(sqlite3.connect(Path(ctx.data_dir) / "imports.sqlite3")) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS imports (url TEXT PRIMARY KEY, media_id TEXT NOT NULL, "
+                "file_uid TEXT NOT NULL) WITHOUT ROWID"
+            )
+            yield db
+    except sqlite3.Error as err:
+        msg = f"无法读写 Telegram 账号的本地导入记录，请检查存储空间和目录权限后重试（{err}）"
+        raise solen_plugin.PluginError(ERR_OTHER, msg) from err
+
+
+def _parse_browse_link(url: str, ctx: solen_plugin.Context) -> ParsedLink:
+    if not ctx.account_id:
+        solen_plugin.fail("account_required", "请使用导入时的 Telegram 账号登录", reason="missing")
+    with _import_index(ctx) as db:
+        row = db.execute("SELECT media_id, file_uid FROM imports WHERE url = ?", (url,)).fetchone()
+    if row is None or _browse_url(ctx.account_id, row[0], row[1]) != url:
+        solen_plugin.fail(
+            "account_required",
+            "当前账号没有这条导入记录，请切换到原账号或从插件重新选择媒体",
+            reason="forbidden",
+            account_id=ctx.account_id,
+        )
+    chat_id, message_id = _parse_media_id(row[0])
+    return ParsedLink(url, message_id, chat_id, row[1])
+
+
+def parse_telegram_url(raw_url: str, ctx: solen_plugin.Context) -> ParsedLink:
+    """本机导入记录仅在当前账号目录中解析。Telegram 消息链接按公开或私有频道规则解析。"""
+    parsed = urllib.parse.urlsplit(raw_url)
     host = (parsed.hostname or "").lower()
+    if host == BROWSE_HOST:
+        return _parse_browse_link(raw_url, ctx)
     if parsed.scheme.lower() not in {"http", "https"} or host not in TELEGRAM_HOSTS:
-        solen_plugin.fail("unsupported", f"不支持的 Telegram 链接主机：{raw_url}")
+        solen_plugin.fail("unsupported", "不支持的 Telegram 链接主机")
     # comment 指向关联讨论组的另一条消息。返回 unavailable 可阻止宿主回退到原帖网页。
     if any(key.lower() == "comment" for key in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)):
         solen_plugin.fail("unavailable", "暂不支持 Telegram 评论链接，请从讨论组复制该条消息的链接")
-    segments = [seg for seg in parsed.path.split("/") if seg]
-    if not segments:
-        solen_plugin.fail("unsupported", "缺少频道或消息路径，请粘贴具体的单条消息链接")
-
-    first = segments[0]
-    if first == "c":
-        return _parse_private_link(segments, raw_url)
-    if first == "s":
-        return _parse_preview_link(segments, raw_url)
-    return _parse_public_link(segments, raw_url)
-
-
-def _parse_private_link(segments: Sequence[str], raw_url: str) -> ParsedLink:
-    min_private_parts = 3
-    topic_private_parts = 4
-    if len(segments) == min_private_parts and DIGITS_RE.match(segments[1]) and DIGITS_RE.match(segments[2]):
-        chat_ref, msg_num = int(segments[1]), int(segments[2])
-        if chat_ref > 0 and msg_num > 0:
-            return ParsedLink(
-                kind="private",
-                canonical_url=f"https://t.me/c/{chat_ref}/{msg_num}",
-                msg_num=msg_num,
-                chat_ref=chat_ref,
-            )
-    if (
-        len(segments) == topic_private_parts
-        and DIGITS_RE.match(segments[1])
-        and DIGITS_RE.match(segments[2])
-        and DIGITS_RE.match(segments[3])
-    ):
-        chat_ref, topic_id, msg_num = int(segments[1]), int(segments[2]), int(segments[3])
-        if chat_ref > 0 and topic_id > 0 and msg_num > 0:
-            return ParsedLink(
-                kind="private",
-                canonical_url=f"https://t.me/c/{chat_ref}/{topic_id}/{msg_num}",
-                msg_num=msg_num,
-                chat_ref=chat_ref,
-                topic_id=topic_id,
-            )
-    msg = f"无法识别的 Telegram 私有消息链接：{raw_url}"
-    raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
+    path = parsed.path.removesuffix("/")
+    private = re.fullmatch(r"/c/([0-9]{1,13})/(?:([0-9]{1,10})/)?([0-9]{1,10})", path)
+    if private:
+        ref, topic, number = private.groups()
+        channel = int(ref)
+        if not _is_channel_number(channel):
+            solen_plugin.fail("unavailable", "无效的 Telegram 频道编号")
+        return _server_link(f"c/{channel}", topic, number, -CHANNEL_BASE - channel)
+    public = re.fullmatch(r"/([^/]+)/(?:([0-9]{1,10})/)?([0-9]{1,10})", path)
+    preview = re.fullmatch(r"/s/([^/]+)/([0-9]{1,10})", path)
+    if preview:
+        username, number = preview.groups()
+        topic = None
+    elif public:
+        username, topic, number = public.groups()
+    else:
+        solen_plugin.fail("unavailable", "请提供具体的 Telegram 单条消息链接")
+    if username.lower() in RESERVED_USERNAMES or not USERNAME_RE.fullmatch(username):
+        solen_plugin.fail("unsupported", "不支持的 Telegram 链接路径")
+    return _server_link(username, topic, number)
 
 
-def _parse_preview_link(segments: Sequence[str], raw_url: str) -> ParsedLink:
-    preview_parts = 3
-    if len(segments) == preview_parts and USERNAME_RE.match(segments[1]) and DIGITS_RE.match(segments[2]):
-        username = segments[1]
-        msg_num = int(segments[2])
-        if msg_num > 0:
-            return ParsedLink(
-                kind="public",
-                canonical_url=f"https://t.me/{username}/{msg_num}",
-                msg_num=msg_num,
-                username=username,
-            )
-    msg = f"无法识别的 Telegram 预览消息链接：{raw_url}"
-    raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
+def _server_link(source: str, topic: str | None, number: str, chat_id: int | None = None) -> ParsedLink:
+    message_num = int(number)
+    if not 0 < message_num <= MAX_SERVER_MESSAGE or (topic is not None and not 0 < int(topic) <= MAX_SERVER_MESSAGE):
+        solen_plugin.fail("unavailable", "无效的 Telegram 话题或消息编号")
+    if topic is not None:
+        source = f"{source}/{int(topic)}"
+    return ParsedLink(f"https://t.me/{source}/{message_num}", message_num << TD_MSG_ID_SHIFT, chat_id)
 
 
-def _parse_public_link(segments: Sequence[str], raw_url: str) -> ParsedLink:
-    username = segments[0]
-    if username.lower() in RESERVED_USERNAMES or not USERNAME_RE.match(username):
-        msg = f"不支持的 Telegram 链接路径：{raw_url}"
-        raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
-    direct_parts = 2
-    topic_parts = 3
-    if len(segments) == direct_parts and DIGITS_RE.match(segments[1]):
-        msg_num = int(segments[1])
-        if msg_num > 0:
-            return ParsedLink(
-                kind="public",
-                canonical_url=f"https://t.me/{username}/{msg_num}",
-                msg_num=msg_num,
-                username=username,
-            )
-    if len(segments) == topic_parts and DIGITS_RE.match(segments[1]) and DIGITS_RE.match(segments[2]):
-        topic_id, msg_num = int(segments[1]), int(segments[2])
-        if topic_id > 0 and msg_num > 0:
-            return ParsedLink(
-                kind="public",
-                canonical_url=f"https://t.me/{username}/{topic_id}/{msg_num}",
-                msg_num=msg_num,
-                username=username,
-                topic_id=topic_id,
-            )
-    msg = f"请提供具体的 Telegram 单条消息链接：{raw_url}"
-    raise solen_plugin.PluginError(ERR_UNSUPPORTED, msg)
-
-
-def parse_media_id(media_id: str) -> tuple[int, int] | None:
-    """将跨进程稳定的 `media_id`（`<chat_id>:<message_id>`）解析为整数坐标。"""
-    if ":" not in media_id:
-        return None
-    left, right = media_id.split(":", 1)
-    try:
-        return int(left), int(right)
-    except ValueError:
-        return None
+def _parse_media_id(media_id: str) -> tuple[int, int]:
+    if not re.fullmatch(r"-?[1-9][0-9]{0,12}:[1-9][0-9]{0,15}", media_id):
+        solen_plugin.fail("changed", "无法确认原消息编号，请重新选择媒体")
+    left, right = media_id.split(":")
+    return int(left), int(right)
 
 
 class TdTransport(Protocol):
@@ -1080,12 +1061,12 @@ def _file_size_info(file_obj: Mapping[str, object]) -> tuple[int | None, bool]:
     return None, False
 
 
-def _file_unique_id(file_obj: Mapping[str, object], chat_id: int, message_id: int) -> str:
+def _file_unique_id(file_obj: Mapping[str, object]) -> str:
     remote = _as_dict(file_obj.get("remote"))
     uid = _as_str(remote.get("unique_id")).strip()
-    if uid:
-        return uid
-    return f"msg-{chat_id}-{message_id}"
+    if not uid:
+        solen_plugin.fail("unavailable", "无法确认 Telegram 附件标识，请在原消息上传完成后重试")
+    return uid
 
 
 def _title_from(file_name: str, caption: str, fallback: str) -> str:
@@ -1107,7 +1088,7 @@ def extract_media_from_message(message: Mapping[str, object]) -> ExtractedMedia 
     caption = _extract_caption(content)
     fallback_title = f"telegram_{chat_id}_{_to_telegram_msg_num(message_id)}"
 
-    extractors: dict[str, Callable[[Mapping[str, object], int, int, str, str], ExtractedMedia | None]] = {
+    extractors: dict[str, Callable[[Mapping[str, object], str, str], ExtractedMedia | None]] = {
         "messageVideo": _extract_video,
         "messageDocument": _extract_document,
         "messageAudio": _extract_audio,
@@ -1119,13 +1100,11 @@ def extract_media_from_message(message: Mapping[str, object]) -> ExtractedMedia 
     extractor = extractors.get(ctype)
     if extractor is None:
         return None
-    return extractor(content, chat_id, message_id, caption, fallback_title)
+    return extractor(content, caption, fallback_title)
 
 
 def _extract_video(
     content: Mapping[str, object],
-    chat_id: int,
-    message_id: int,
     caption: str,
     fallback: str,
 ) -> ExtractedMedia | None:
@@ -1142,7 +1121,7 @@ def _extract_video(
     height = _as_int(video.get("height"))
     return ExtractedMedia(
         file_id=fid,
-        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        unique_id=_file_unique_id(fobj),
         title=_title_from(file_name, caption, fallback),
         ext=_ext_from_name_or_mime(file_name, mime, "mp4"),
         video=None,
@@ -1158,8 +1137,6 @@ def _extract_video(
 
 def _extract_document(
     content: Mapping[str, object],
-    chat_id: int,
-    message_id: int,
     caption: str,
     fallback: str,
 ) -> ExtractedMedia | None:
@@ -1186,7 +1163,7 @@ def _extract_document(
         kind_label = "文件"
     return ExtractedMedia(
         file_id=fid,
-        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        unique_id=_file_unique_id(fobj),
         title=_title_from(file_name, caption, fallback),
         ext=_ext_from_name_or_mime(file_name, mime),
         video=video_track,
@@ -1202,8 +1179,6 @@ def _extract_document(
 
 def _extract_audio(
     content: Mapping[str, object],
-    chat_id: int,
-    message_id: int,
     caption: str,
     fallback: str,
 ) -> ExtractedMedia | None:
@@ -1226,7 +1201,7 @@ def _extract_audio(
     dur = _as_int(audio.get("duration"))
     return ExtractedMedia(
         file_id=fid,
-        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        unique_id=_file_unique_id(fobj),
         title=title,
         ext=_ext_from_name_or_mime(file_name, mime, "mp3"),
         video="none",
@@ -1242,8 +1217,6 @@ def _extract_audio(
 
 def _extract_animation(
     content: Mapping[str, object],
-    chat_id: int,
-    message_id: int,
     caption: str,
     fallback: str,
 ) -> ExtractedMedia | None:
@@ -1260,7 +1233,7 @@ def _extract_animation(
     height = _as_int(anim.get("height"))
     return ExtractedMedia(
         file_id=fid,
-        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        unique_id=_file_unique_id(fobj),
         title=_title_from(file_name, caption, fallback),
         ext=_ext_from_name_or_mime(file_name, mime, "mp4"),
         video=None,
@@ -1276,8 +1249,6 @@ def _extract_animation(
 
 def _extract_voice_note(
     content: Mapping[str, object],
-    chat_id: int,
-    message_id: int,
     caption: str,
     fallback: str,
 ) -> ExtractedMedia | None:
@@ -1291,7 +1262,7 @@ def _extract_voice_note(
     dur = _as_int(voice.get("duration"))
     return ExtractedMedia(
         file_id=fid,
-        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        unique_id=_file_unique_id(fobj),
         title=_title_from("", caption, fallback),
         ext=_ext_from_name_or_mime("", mime, "ogg"),
         video="none",
@@ -1307,8 +1278,6 @@ def _extract_voice_note(
 
 def _extract_video_note(
     content: Mapping[str, object],
-    chat_id: int,
-    message_id: int,
     caption: str,
     fallback: str,
 ) -> ExtractedMedia | None:
@@ -1322,7 +1291,7 @@ def _extract_video_note(
     length = _as_int(vnote.get("length"))
     return ExtractedMedia(
         file_id=fid,
-        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        unique_id=_file_unique_id(fobj),
         title=_title_from("", caption, fallback),
         ext="mp4",
         video=None,
@@ -1338,8 +1307,6 @@ def _extract_video_note(
 
 def _extract_photo(
     content: Mapping[str, object],
-    chat_id: int,
-    message_id: int,
     caption: str,
     fallback: str,
 ) -> ExtractedMedia | None:
@@ -1364,7 +1331,7 @@ def _extract_photo(
     size, exact = _file_size_info(fobj)
     return ExtractedMedia(
         file_id=fid,
-        unique_id=_file_unique_id(fobj, chat_id, message_id),
+        unique_id=_file_unique_id(fobj),
         title=_title_from("", caption, fallback),
         ext="jpg",
         video="none",
@@ -1572,7 +1539,6 @@ class _BrowseChatInfo:
     detail: str
     is_channel: bool
     is_saved: bool = False
-    username: str | None = None
 
 
 @dataclass
@@ -1584,14 +1550,12 @@ class _BrowseFlowState:
     chat_title: str = ""
     is_saved: bool = False
     is_channel: bool = False
-    chat_username: str | None = None
     media_type: str = "video"
     keyword: str = ""
     page_size: int = DEFAULT_PAGE_SIZE
     page_num: int = 1
     next_from_id: int = 0
-    entries: list[dict[str, object]] = field(default_factory=list)
-    preview_items: list[dict[str, object]] = field(default_factory=list)
+    entries: dict[str, ExtractedMedia] = field(default_factory=dict)
     sponsored_notes: list[dict[str, object]] = field(default_factory=list)
 
 
@@ -1808,6 +1772,13 @@ class TelegramService:
             solen_plugin.fail(
                 "account_required",
                 "当前 Telegram 账号登录状态已失效，请重新登录",
+                reason="expired",
+                account_id=ctx.account_id,
+            )
+        if str(self._get_me(client, ctx.account_id, ctx=ctx).get("id")) != ctx.account_id:
+            solen_plugin.fail(
+                "account_required",
+                "Telegram 会话与当前账号不一致，请重新登录",
                 reason="expired",
                 account_id=ctx.account_id,
             )
@@ -2381,26 +2352,17 @@ class TelegramService:
         raw_url = _as_str(req.get("url")).strip()
         if not raw_url:
             solen_plugin.fail("unsupported", "resolve 请求缺少 url")
-        link = parse_telegram_url(raw_url)
+        link = parse_telegram_url(raw_url, ctx)
         client = self._require_ready_client(ctx)
 
         expected_id = _as_str(req.get("expected_id")).strip()
-        message, chat_info = self._resolve_message(client, ctx, link, expected_id)
-        chat_id = _as_int(message.get("chat_id"))
-        message_id = _as_int(message.get("id"))
-
-        self._enforce_protected_policy(client, ctx, message, chat_info)
-        extracted = extract_media_from_message(message)
-        if extracted is None:
-            solen_plugin.fail("unavailable", "此消息不包含可下载的视频、音频或文件")
-
-        canonical_url = self._canonical_message_url(client, chat_id, message_id, link.canonical_url, chat_info)
-        fmt = _build_wire_format(extracted, canonical_url)
+        media_id, extracted, chat_info = self._resolve_message(client, ctx, link, expected_id)
+        fmt = _build_wire_format(extracted, link.canonical_url)
         media_out: dict[str, object] = {
             "source": PLUGIN_ID,
-            "id": f"{chat_id}:{message_id}",
+            "id": media_id,
             "title": extracted.title,
-            "page_url": canonical_url,
+            "page_url": link.canonical_url,
             "formats": [fmt],
         }
         if extracted.duration is not None:
@@ -2416,89 +2378,51 @@ class TelegramService:
         ctx: solen_plugin.Context,
         link: ParsedLink,
         expected_id: str,
-    ) -> tuple[dict[str, object], dict[str, object]]:
-        # 已定稿任务续传/恢复身份核对时优先按稳定坐标精确拉取
-        coords = parse_media_id(expected_id) if expected_id else None
-        if coords is not None:
-            chat_id, message_id = coords
-            try:
-                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id}, ctx=ctx)
-                chat = self._fetch_chat_safe(client, chat_id, ctx=ctx)
-            except TdCallError as err:
-                raise map_td_error(
-                    err,
-                    account_id=ctx.account_id,
-                    private_context=link.kind == "private",
-                ) from err
-            return msg, chat
-
+    ) -> tuple[str, ExtractedMedia, dict[str, object]]:
         try:
-            info = client.call({"@type": "getMessageLinkInfo", "url": link.canonical_url}, ctx=ctx)
+            chat_id, message = self._locate_message(client, ctx, link, expected_id)
+            chat = client.call({"@type": "getChat", "chat_id": chat_id}, ctx=ctx)
         except TdCallError as err:
-            # Saved Messages、1v1 私聊或基础群规范链接回退按坐标查 getMessage
-            fallback = self._fallback_private_message(client, ctx, link)
-            if fallback is not None:
-                return fallback
-            raise map_td_error(
-                err,
-                account_id=ctx.account_id,
-                private_context=link.kind == "private",
-            ) from err
+            raise map_td_error(err, account_id=ctx.account_id, private_context=link.chat_id is not None) from err
+        if chat.get("id") != chat_id:
+            solen_plugin.fail("changed", "无法确认 Telegram 会话，请重新选择媒体")
+        self._enforce_protected_policy(client, ctx, message, chat)
+        extracted = extract_media_from_message(message)
+        if extracted is None:
+            solen_plugin.fail("unavailable", "此消息不包含可下载的媒体文件")
+        if link.file_uid is not None and link.file_uid != extracted.unique_id:
+            solen_plugin.fail("changed", "原消息的附件已更换，请从插件重新选择媒体")
+        return f"{chat_id}:{link.message_id}", extracted, chat
 
-        msg = _as_dict(info.get("message"))
-        chat_id = _as_int(info.get("chat_id"))
-        if not msg and chat_id != 0:
-            msg = self._fetch_message_by_candidates(client, chat_id, link.msg_num, ctx=ctx) or {}
-        if not msg:
-            fallback = self._fallback_private_message(client, ctx, link)
-            if fallback is not None:
-                return fallback
-            if link.kind == "private" and not info.get("is_public", False):
-                solen_plugin.fail(
-                    "account_required",
-                    "当前账号无权访问此私有频道或群组的消息",
-                    reason="forbidden",
-                    account_id=ctx.account_id,
-                )
-            solen_plugin.fail("unavailable", "未能找到此 Telegram 消息")
-        resolved_chat_id = _as_int(msg.get("chat_id")) or chat_id
-        chat = self._fetch_chat_safe(client, resolved_chat_id, ctx=ctx)
-        return msg, chat
-
-    def _fallback_private_message(
+    def _locate_message(
         self,
         client: TdClient,
         ctx: solen_plugin.Context,
         link: ParsedLink,
-    ) -> tuple[dict[str, object], dict[str, object]] | None:
-        if link.kind != "private" or link.chat_ref is None:
-            return None
-        me = self._get_me(client, ctx.account_id, ctx=ctx)
-        my_id = _as_int(me.get("id"))
-        if link.chat_ref == my_id:
-            candidate_chat_ids = [my_id, int(f"-100{link.chat_ref}"), -link.chat_ref]
-        else:
-            candidate_chat_ids = [int(f"-100{link.chat_ref}"), -link.chat_ref, link.chat_ref]
-        for cid in candidate_chat_ids:
-            msg = self._fetch_message_by_candidates(client, cid, link.msg_num, ctx=ctx)
-            if msg is not None:
-                return msg, self._fetch_chat_safe(client, cid, ctx=ctx)
-        return None
-
-    def _fetch_message_by_candidates(
-        self,
-        client: TdClient,
-        chat_id: int,
-        msg_num: int,
-        *,
-        ctx: solen_plugin.Context | None = None,
-    ) -> dict[str, object] | None:
-        for td_mid in _candidate_td_message_ids(msg_num):
-            try:
-                return client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": td_mid}, ctx=ctx)
-            except TdCallError:
-                continue
-        return None
+        expected_id: str,
+    ) -> tuple[int, dict[str, object]]:
+        # 续传按已确认的会话定位，公开用户名可能改名或转让。
+        chat_id = link.chat_id
+        message: dict[str, object] = {}
+        if expected_id:
+            saved_chat_id, saved_mid = _parse_media_id(expected_id)
+            if link.message_id != saved_mid or (chat_id is not None and chat_id != saved_chat_id):
+                solen_plugin.fail("changed", "消息链接与原任务不匹配，请重新选择媒体")
+            chat_id = saved_chat_id
+        elif link.file_uid is None:
+            info = client.call({"@type": "getMessageLinkInfo", "url": link.canonical_url}, ctx=ctx)
+            resolved_id = _as_int(info.get("chat_id"))
+            if chat_id is not None and chat_id != resolved_id:
+                solen_plugin.fail("unavailable", "无法确认链接对应的 Telegram 频道或超级群")
+            chat_id = resolved_id
+            message = _as_dict(info.get("message"))
+        if not chat_id or (link.file_uid is None and not _is_channel_number(-CHANNEL_BASE - chat_id)):
+            solen_plugin.fail("unavailable", "无法确认消息所属的频道或超级群，请在插件中选择会话")
+        if not message:
+            message = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": link.message_id}, ctx=ctx)
+        if message.get("chat_id") != chat_id or message.get("id") != link.message_id:
+            solen_plugin.fail("changed", "返回的会话或消息编号不匹配，请重新选择媒体")
+        return chat_id, message
 
     def _fetch_chat_safe(
         self,
@@ -2546,32 +2470,6 @@ class TelegramService:
                 "此消息所在频道或群组限制保存内容；若你拥有合法下载权限，可在插件设置中开启「允许下载受保存限制的内容」（需自行承担相应责任与账号风险）",
             )
 
-    def _canonical_message_url(
-        self,
-        client: TdClient,
-        chat_id: int,
-        message_id: int,
-        fallback_url: str,
-        chat_info: Mapping[str, object],
-    ) -> str:
-        with contextlib.suppress(TdCallError):
-            res = client.call({"@type": "getMessageLink", "chat_id": chat_id, "message_id": message_id})
-            link = _as_str(res.get("link")).strip()
-            if link.startswith(("https://t.me/", "http://t.me/")):
-                return link
-        if fallback_url.startswith(("https://", "http://")):
-            return fallback_url
-        return self._synthesize_message_url(chat_id, message_id, _chat_username(chat_info))
-
-    def _synthesize_message_url(self, chat_id: int, message_id: int, username: str | None) -> str:
-        msg_num = _to_telegram_msg_num(message_id)
-        if username:
-            return f"https://t.me/{username}/{msg_num}"
-        chat_str = str(chat_id)
-        if chat_str.startswith("-100"):
-            return f"https://t.me/c/{chat_str[4:]}/{msg_num}"
-        return f"https://t.me/c/{abs(chat_id)}/{msg_num}"
-
     # --- browse ---
 
     def handle_browse(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
@@ -2608,7 +2506,6 @@ class TelegramService:
             flow.chat_title = "已保存的消息"
             flow.is_saved = True
             flow.is_channel = False
-            flow.chat_username = None
             return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
 
         flow.chats = self._list_browse_chats(client, ctx)
@@ -2627,7 +2524,7 @@ class TelegramService:
         if action == "next_page":
             return self._browse_next_page(client, ctx, flow)
         if action == "import_page":
-            return self._browse_import_page(flow, flow_id, values)
+            return self._browse_import_page(ctx, flow, flow_id, values)
         if action == "back_chats":
             if not flow.chats:
                 flow.chats = self._list_browse_chats(client, ctx)
@@ -2669,14 +2566,14 @@ class TelegramService:
         return self._load_browse_page(client, ctx, flow, from_message_id=flow.next_from_id, reset_page=False)
 
     def _browse_import_page(
-        self, flow: _BrowseFlowState, flow_id: str, values: Mapping[str, object]
+        self, ctx: solen_plugin.Context, flow: _BrowseFlowState, flow_id: str, values: Mapping[str, object]
     ) -> dict[str, object]:
         if flow.step != "results" or not flow.entries:
             solen_plugin.fail("other", "当前页没有可导入的媒体条目")
         entries = flow.entries
         if len(entries) > 1:
             if values.get("scope") == "selected":
-                entries = [entry for entry in entries if entry["id"] == values.get("preview")]
+                entries = {key: media for key, media in entries.items() if key == values.get("preview")}
                 if not entries:
                     return self._render_media_results(
                         flow,
@@ -2689,9 +2586,26 @@ class TelegramService:
                     notice=_i18n("请选择导入范围。", "請選擇匯入範圍。", "Choose what to import."),
                     error_notice=True,
                 )
+        if not ctx.account_id:
+            solen_plugin.fail("account_required", "请先登录 Telegram 账号", reason="missing")
+        rows: list[tuple[str, str, str]] = []
+        selected: list[dict[str, object]] = []
+        for media_id, media in entries.items():
+            url = _browse_url(ctx.account_id, media_id, media.unique_id)
+            rows.append((url, media_id, media.unique_id))
+            entry: dict[str, object] = {"id": media_id, "title": media.title, "url": url}
+            if media.duration is not None:
+                entry["duration"] = media.duration
+            if media.size is not None:
+                entry["size"] = media.size
+            selected.append(entry)
+        with _import_index(ctx) as db:
+            db.executemany(
+                "INSERT INTO imports(url, media_id, file_uid) VALUES (?, ?, ?) ON CONFLICT(url) DO NOTHING", rows
+            )
         with self._state_lock:
             self._browse_flows.pop(flow_id, None)
-        return {"entries": entries}
+        return {"entries": selected}
 
     def _browse_open_selected_chat(
         self,
@@ -2708,7 +2622,6 @@ class TelegramService:
         flow.chat_title = chosen.title
         flow.is_saved = chosen.is_saved
         flow.is_channel = chosen.is_channel
-        flow.chat_username = chosen.username
         flow.media_type = _normalize_media_type(_as_str(values.get("media_type")))
         flow.keyword = _as_str(values.get("keyword")).strip()
         flow.page_size = _normalize_page_size(values.get("page_size"))
@@ -2763,7 +2676,6 @@ class TelegramService:
                     title=title,
                     detail=_single_line(detail, MAX_LABEL_BYTES),
                     is_channel=is_channel,
-                    username=username,
                 )
             )
         return chats
@@ -2822,7 +2734,7 @@ class TelegramService:
         if not reset_page and not messages and not next_id:
             return self._render_media_results(flow, notice=_i18n("已到最后一页。", "已到最後一頁。", "End of results."))
         flow.page_num = 1 if reset_page else flow.page_num + 1
-        flow.entries, flow.preview_items = self._build_browse_entries(flow, messages)
+        flow.entries = self._build_browse_entries(flow, messages)
         return self._render_media_results(flow)
 
     def _fetch_browse_messages(
@@ -2875,29 +2787,17 @@ class TelegramService:
         self,
         flow: _BrowseFlowState,
         messages: Sequence[Mapping[str, object]],
-    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-        entries: list[dict[str, object]] = []
-        preview_items: list[dict[str, object]] = []
+    ) -> dict[str, ExtractedMedia]:
+        entries: dict[str, ExtractedMedia] = {}
         for msg in messages:
-            extracted = extract_media_from_message(msg)
-            cid = _as_int(msg.get("chat_id")) or flow.chat_id
-            mid = _as_int(msg.get("id"))
-            if extracted is None or mid <= 0:
+            media = extract_media_from_message(msg)
+            if media is None:
                 continue
-            entry_id = f"{cid}:{mid}"
-            entry: dict[str, object] = {
-                "id": entry_id,
-                "title": extracted.title,
-                "url": self._synthesize_message_url(cid, mid, flow.chat_username),
-            }
-            if extracted.duration is not None:
-                entry["duration"] = extracted.duration
-            if extracted.size is not None:
-                entry["size"] = extracted.size
-            entries.append(entry)
-            if len(preview_items) < MAX_LIST_ITEMS:
-                preview_items.append(_make_preview_item(entry_id, extracted))
-        return entries, preview_items
+            mid = _as_int(msg.get("id"))
+            if msg.get("chat_id") != flow.chat_id or not flow.chat_id or mid <= 0:
+                solen_plugin.fail("unavailable", "无法确认媒体所属的会话或消息，请重新选择会话")
+            entries[f"{flow.chat_id}:{mid}"] = media
+        return entries
 
     def _render_chat_picker(self, flow: _BrowseFlowState) -> dict[str, object]:
         flow.rev += 1
@@ -3008,15 +2908,16 @@ class TelegramService:
             fields.append(_import_scope_field(count))
         blocks.append({"type": "form", "fields": fields})
 
-        if flow.preview_items:
+        if flow.entries:
+            preview_items = [_make_preview_item(key, media) for key, media in flow.entries.items()]
             blocks.append(
                 {
                     "type": "list",
                     "key": "preview",
                     "label": "本页媒体",
                     "label_i18n": _i18n("本页媒体", "本頁媒體", "Media on this page"),
-                    "items": flow.preview_items,
-                    "value": flow.preview_items[0]["id"],
+                    "items": preview_items,
+                    "value": preview_items[0]["id"],
                 }
             )
         else:
@@ -3083,7 +2984,7 @@ class TelegramService:
     def handle_download(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """经 TDLib 下载或续传文件：刷新 `file_id`、限速与协作取消、落盘并释放内部缓存确保 `nlink == 1`。"""
         raw_url = _as_str(req.get("url")).strip()
-        link = parse_telegram_url(raw_url) if raw_url else None
+        link = parse_telegram_url(raw_url, ctx)
         client = self._require_ready_client(ctx)
         out_dir = Path(_as_str(req.get("dir")))
         out_name = _as_str(req.get("name"))
@@ -3094,16 +2995,11 @@ class TelegramService:
         expected_uid = _as_str(fmt.get("id")).strip()
         media_id = _as_str(req.get("media_id")).strip()
 
-        message, chat_info = self._refresh_message_for_transfer(client, ctx, media_id, link)
-        self._enforce_protected_policy(client, ctx, message, chat_info)
-        extracted = extract_media_from_message(message)
-        if extracted is None:
-            solen_plugin.fail("unavailable", "原消息不再包含可下载的媒体文件")
-        if expected_uid and extracted.unique_id != expected_uid:
+        _, extracted, _ = self._resolve_message(client, ctx, link, media_id)
+        if extracted.unique_id != expected_uid:
             solen_plugin.fail("changed", "远端消息关联的文件已变更，请重新解析")
 
         file_id = extracted.file_id
-        total_size = extracted.size
         self._acquire_file_ref(file_id)
 
         def _on_cancel_download() -> None:
@@ -3113,7 +3009,7 @@ class TelegramService:
         ctx.on_cancel(_on_cancel_download)
         try:
             ctx.stage("downloading")
-            local_path = self._pull_file_with_throttle(client, ctx, file_id, total_size)
+            local_path = self._pull_file_with_throttle(client, ctx, extracted)
             shared_active = self._file_ref_count(file_id) > 1
             self._materialize_and_release_cache(
                 client,
@@ -3126,39 +3022,18 @@ class TelegramService:
         finally:
             self._release_file_ref(file_id)
 
-    def _refresh_message_for_transfer(
-        self,
-        client: TdClient,
-        ctx: solen_plugin.Context,
-        media_id: str,
-        link: ParsedLink | None,
-    ) -> tuple[dict[str, object], dict[str, object]]:
-        coords = parse_media_id(media_id)
-        if coords is not None:
-            chat_id, message_id = coords
-            try:
-                msg = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": message_id}, ctx=ctx)
-                return msg, self._fetch_chat_safe(client, chat_id, ctx=ctx)
-            except TdCallError as err:
-                raise map_td_error(err, account_id=ctx.account_id, private_context=True) from err
-        if link is not None:
-            return self._resolve_message(client, ctx, link, "")
-        msg_err = "download 请求缺少有效的 media_id 与 url"
-        raise solen_plugin.PluginError(ERR_OTHER, msg_err)
-
     def _pull_file_with_throttle(
         self,
         client: TdClient,
         ctx: solen_plugin.Context,
-        file_id: int,
-        total_size: int | None,
+        media: ExtractedMedia,
     ) -> str:
         ctx.check_cancelled()
-        current = self._query_file_state(client, file_id, ctx)
+        current = self._query_file_state(client, media.file_id, ctx)
         local = _as_dict(current.get("local"))
         transfer = _TransferState(
-            file_id=file_id,
-            total_size=total_size,
+            file_id=media.file_id,
+            total_size=media.size,
             current=current,
             last_reported=_downloaded_bytes(local),
         )
@@ -3175,6 +3050,8 @@ class TelegramService:
                 self._pull_unthrottled_until_done_or_limited(client, ctx, transfer)
             local = _as_dict(transfer.current.get("local"))
 
+        if transfer.current.get("id") != media.file_id or _file_unique_id(transfer.current) != media.unique_id:
+            solen_plugin.fail("changed", "下载的附件与已选文件不匹配，请重新选择媒体")
         local_path = _as_str(local.get("path")).strip()
         if not local_path or not Path(local_path).is_file():
             solen_plugin.fail("disk", "TDLib 报告下载完成但本地缓存文件不存在")
@@ -3351,18 +3228,24 @@ class TelegramService:
             client = self._client
         if client is None or client.auth_state_type != "authorizationStateReady":
             return {}
-        coords = parse_media_id(_as_str(req.get("media_id")).strip())
-        if coords is None:
+        media_id = _as_str(req.get("media_id")).strip()
+        if not media_id:
             return {}
-        chat_id, message_id = coords
+        chat_id, message_id = _parse_media_id(media_id)
         with contextlib.suppress(Exception):
             msg = client.call(
                 {"@type": "getMessage", "chat_id": chat_id, "message_id": message_id},
                 timeout=3.0,
                 ctx=ctx,
             )
+            if msg.get("chat_id") != chat_id or msg.get("id") != message_id:
+                return {}
             extracted = extract_media_from_message(msg)
-            if extracted is not None and self._file_ref_count(extracted.file_id) == 0:
+            if (
+                extracted is not None
+                and extracted.unique_id == req.get("format_id")
+                and self._file_ref_count(extracted.file_id) == 0
+            ):
                 client.send_nowait(
                     {"@type": "cancelDownloadFile", "file_id": extracted.file_id, "only_if_pending": False}
                 )

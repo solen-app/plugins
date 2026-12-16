@@ -90,6 +90,10 @@
   ],
   "claims": [
     {
+      "hosts": ["telegram.solen.invalid"],
+      "pattern": "^https://telegram\\.solen\\.invalid/[a-f0-9]{64}$"
+    },
+    {
       "hosts": ["t.me", "telegram.me", "telegram.dog"],
       "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$"
     },

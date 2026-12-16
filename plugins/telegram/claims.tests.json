@@ -1,4 +1,7 @@
 [
+  { "url": "https://telegram.solen.invalid/c3f0cecedc91a634d37589eb170c282cd606e4bbba3fcd45ae13285f0825919a", "expect": "claim" },
+  { "url": "https://telegram.solen.invalid/123", "expect": "none" },
+  { "url": "http://telegram.solen.invalid/c3f0cecedc91a634d37589eb170c282cd606e4bbba3fcd45ae13285f0825919a", "expect": "none" },
   { "url": "https://t.me/telegram/200", "expect": "claim" },
   { "url": "https://t.me/durov/123?single", "expect": "claim" },
   { "url": "https://t.me/public_forum/15/42", "expect": "claim" },
