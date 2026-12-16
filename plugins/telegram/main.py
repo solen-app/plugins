@@ -460,6 +460,9 @@ def parse_telegram_url(raw_url: str) -> ParsedLink:
     host = (parsed.hostname or "").lower()
     if parsed.scheme.lower() not in {"http", "https"} or host not in TELEGRAM_HOSTS:
         solen_plugin.fail("unsupported", f"不支持的 Telegram 链接主机：{raw_url}")
+    # comment 指向关联讨论组的另一条消息。返回 unavailable 可阻止宿主回退到原帖网页。
+    if any(key.lower() == "comment" for key in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)):
+        solen_plugin.fail("unavailable", "暂不支持 Telegram 评论链接，请从讨论组复制该条消息的链接")
     segments = [seg for seg in parsed.path.split("/") if seg]
     if not segments:
         solen_plugin.fail("unsupported", "缺少频道或消息路径，请粘贴具体的单条消息链接")
@@ -749,18 +752,11 @@ class TdClient:
         self._recv_thread = threading.Thread(target=self._recv_loop, name="tdlib-recv", daemon=True)
         self._recv_thread.start()
 
-        proxy_pending: tuple[str, _PendingCall, object] | None = None
         try:
-            # 先将 addProxy 非阻塞入队（TDLib 在收到 setTdlibParameters 前不会回包），
-            # 既消除连接 DC 的直连泄漏窗口，又避免启动期死锁超时
+            # TDLib 会从账号数据库恢复代理。直连也要显式下发，且必须等参数就绪后再等代理响应。
             normalized_proxy = config.proxy.strip()
-            if normalized_proxy:
-                proxy_payload = parse_proxy_to_tdlib(normalized_proxy)
-                proxy_extra, proxy_waiter = self._send_call(proxy_payload, ctx=ctx)
-                proxy_pending = (proxy_extra, proxy_waiter, proxy_payload.get("@type"))
-            else:
-                self._applied_proxy = ""
-
+            proxy_payload = parse_proxy_to_tdlib(normalized_proxy)
+            proxy_extra, proxy_waiter = self._send_call(proxy_payload, ctx=ctx)
             self.call(
                 {
                     "@type": "setTdlibParameters",
@@ -782,20 +778,14 @@ class TdClient:
                 timeout=TD_START_TIMEOUT_SECONDS,
                 ctx=ctx,
             )
-            if proxy_pending is not None:
-                proxy_extra, proxy_waiter, proxy_req_type = proxy_pending
-                try:
-                    self._await_call(proxy_req_type, proxy_extra, proxy_waiter, timeout=10.0, ctx=ctx)
-                except TdCallError as err:
-                    raise map_td_error(err, default_kind="proxy") from err
-                self._applied_proxy = normalized_proxy
-                proxy_pending = None
+            try:
+                self._await_call(proxy_payload["@type"], proxy_extra, proxy_waiter, timeout=10.0, ctx=ctx)
+            except TdCallError as err:
+                raise map_td_error(err, default_kind="proxy") from err
+            self._applied_proxy = normalized_proxy
             self._started = True
             self.wait_auth_not_in({"", "authorizationStateWaitTdlibParameters"}, timeout=TD_START_TIMEOUT_SECONDS)
         except BaseException:
-            if proxy_pending is not None:
-                with self._seq_lock:
-                    self._pending.pop(proxy_pending[0], None)
             self.close(timeout=1.0)
             raise
 
@@ -811,10 +801,9 @@ class TdClient:
         with self._proxy_lock:
             if self._applied_proxy == normalized:
                 return
-            if self._client_id is None:
-                self._applied_proxy = normalized
-                return
             payload = parse_proxy_to_tdlib(normalized)
+            # 超时并不代表 TDLib 没有执行请求。
+            self._applied_proxy = None
             try:
                 self.call(payload, timeout=timeout, ctx=ctx)
             except TdCallError as err:
@@ -1618,7 +1607,7 @@ class TelegramService:
         if closing is not None and closing not in {client, starting}:
             closing.close(timeout=TD_CLOSE_TIMEOUT_SECONDS)
 
-    def _ensure_client(self, ctx: solen_plugin.Context, *, initial_proxy_hint: str | None = None) -> TdClient:
+    def _ensure_client(self, ctx: solen_plugin.Context) -> TdClient:
         if ctx.session_role == "quick":
             solen_plugin.fail("unsupported", "快速查询槽不打开 TDLib 会话")
         with self._state_lock:
@@ -1630,7 +1619,7 @@ class TelegramService:
 
         api_id, api_hash = _resolve_credentials(settings_snapshot)
         with self._init_lock:
-            return self._start_client_locked(ctx, api_id, api_hash, initial_proxy_hint)
+            return self._start_client_locked(ctx, api_id, api_hash)
 
     def _reset_ephemeral_login_client(self, ctx: solen_plugin.Context) -> TdClient:
         """在临时 `login` 槽内关闭旧客户端、清空临时 `db/` 并重启至 `authorizationStateWaitPhoneNumber`。"""
@@ -1660,74 +1649,57 @@ class TelegramService:
                     if self._closing_client is old_client:
                         self._closing_client = None
             _rmtree_with_retry(Path(data_dir) / "db")
-            return self._start_client_locked(ctx, api_id, api_hash, None)
+            return self._start_client_locked(ctx, api_id, api_hash)
 
     def _start_client_locked(
         self,
         ctx: solen_plugin.Context,
         api_id: int,
         api_hash: str,
-        initial_proxy_hint: str | None,
     ) -> TdClient:
         with self._state_lock:
             if self._shutting_down:
                 raise solen_plugin.CancelledError
             if self._client is not None:
                 return self._client
-            effective_proxy = ctx.proxy or self._proxy or (initial_proxy_hint or "")
             config = _TdStartConfig(
                 data_dir=ctx.data_dir or self._data_dir,
                 cache_dir=ctx.cache_dir or self._cache_dir,
                 api_id=api_id,
                 api_hash=api_hash,
-                proxy=effective_proxy,
+                proxy=self._proxy,
             )
             client = TdClient(self._transport_factory())
             self._starting_client = client
 
         try:
             client.start(config, ctx=ctx)
+            return self._commit_started_client(client, config.proxy, ctx)
         except BaseException:
+            client.close(timeout=1.0)
             with self._state_lock:
                 if self._starting_client is client:
                     self._starting_client = None
             raise
 
-        return self._commit_started_client(client, effective_proxy, ctx)
-
-    def _commit_started_client(
-        self,
-        client: TdClient,
-        effective_proxy: str,
-        ctx: solen_plugin.Context,
-    ) -> TdClient:
-        with self._state_lock:
-            if self._starting_client is client:
-                self._starting_client = None
-            if self._shutting_down:
-                should_close = True
-                latest_proxy = effective_proxy
-            else:
-                should_close = False
-                self._client = client
+    def _commit_started_client(self, client: TdClient, applied_proxy: str, ctx: solen_plugin.Context) -> TdClient:
+        # 启动期间 control 可多次变更代理。同步到当前配置后再向并发请求公开客户端。
+        while True:
+            with self._state_lock:
+                if self._shutting_down:
+                    raise solen_plugin.CancelledError
                 latest_proxy = self._proxy
-
-        if should_close:
-            client.close(timeout=1.0)
-            raise solen_plugin.CancelledError
-        if latest_proxy != effective_proxy:
+                if applied_proxy == latest_proxy:
+                    self._starting_client = None
+                    self._client = client
+                    return client
             client.apply_proxy(latest_proxy, timeout=TD_CONTROL_PROXY_TIMEOUT_SECONDS, ctx=ctx)
-        return client
+            applied_proxy = latest_proxy
 
-    def _require_ready_client(
-        self,
-        ctx: solen_plugin.Context,
-        *,
-        initial_proxy_hint: str | None = None,
-    ) -> TdClient:
+    def _require_ready_client(self, ctx: solen_plugin.Context) -> TdClient:
         if ctx.account_id is None:
             solen_plugin.fail("account_required", "此内容需要登录 Telegram 账号后才能访问", reason="missing")
-        client = self._ensure_client(ctx, initial_proxy_hint=initial_proxy_hint)
+        client = self._ensure_client(ctx)
         state = client.auth_state_type
         if state != "authorizationStateReady":
             # 若刚启动仍在过渡态，短等片刻确认是否能进入 Ready
@@ -1781,9 +1753,8 @@ class TelegramService:
 
     # --- login / logout ---
 
-    def handle_logout(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+    def handle_logout(self, ctx: solen_plugin.Context) -> dict[str, object]:
         """注销服务端会话并等待 `authorizationStateClosed`。"""
-        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
         with self._state_lock:
             client = self._client
             data_dir = ctx.data_dir or self._data_dir
@@ -1791,8 +1762,7 @@ class TelegramService:
             # 账号目录存在且有有效凭据时尝试按需拉起以便通知服务端吊销会话
             db_dir = Path(data_dir) / "db"
             if db_dir.is_dir():
-                with contextlib.suppress(Exception):
-                    client = self._ensure_client(ctx, initial_proxy_hint=proxy_hint)
+                client = self._ensure_client(ctx)
         if client is not None:
             client.logout_and_close(timeout=TD_LOGOUT_TIMEOUT_SECONDS)
             with self._state_lock:
@@ -1812,7 +1782,7 @@ class TelegramService:
                 self._login_flows.pop(flow_id, None)
             return {"cancelled": True}
         if event == "open":
-            return self._login_open(ctx, req, flow_id)
+            return self._login_open(ctx, flow_id)
         if event == "poll":
             return self._login_poll(ctx, req, flow_id)
         if event == "submit":
@@ -1820,9 +1790,8 @@ class TelegramService:
         msg = f"未知的 login 事件：{event}"
         raise solen_plugin.PluginError(ERR_OTHER, msg)
 
-    def _login_open(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
-        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._ensure_client(ctx, initial_proxy_hint=proxy_hint)
+    def _login_open(self, ctx: solen_plugin.Context, flow_id: str) -> dict[str, object]:
+        client = self._ensure_client(ctx)
         flow = _LoginFlowState()
         with self._state_lock:
             self._login_flows[flow_id] = flow
@@ -2287,8 +2256,7 @@ class TelegramService:
         if not raw_url:
             solen_plugin.fail("unsupported", "resolve 请求缺少 url")
         link = parse_telegram_url(raw_url)
-        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._require_ready_client(ctx, initial_proxy_hint=proxy_hint)
+        client = self._require_ready_client(ctx)
 
         expected_id = _as_str(req.get("expected_id")).strip()
         message, chat_info = self._resolve_message(client, ctx, link, expected_id)
@@ -2498,8 +2466,7 @@ class TelegramService:
         raise solen_plugin.PluginError(ERR_OTHER, msg)
 
     def _browse_open(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
-        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._require_ready_client(ctx, initial_proxy_hint=proxy_hint)
+        client = self._require_ready_client(ctx)
         entry = _as_str(req.get("entry")).strip() or "channels"
         if entry not in {"channels", "saved"}:
             solen_plugin.fail("other", f"未知的 browse 入口：{entry}")
@@ -2970,8 +2937,9 @@ class TelegramService:
 
     def handle_download(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """经 TDLib 下载或续传文件：刷新 `file_id`、限速与协作取消、落盘并释放内部缓存确保 `nlink == 1`。"""
-        proxy_hint = _as_str(req.get("proxy")) if isinstance(req.get("proxy"), str) else None
-        client = self._require_ready_client(ctx, initial_proxy_hint=proxy_hint)
+        raw_url = _as_str(req.get("url")).strip()
+        link = parse_telegram_url(raw_url) if raw_url else None
+        client = self._require_ready_client(ctx)
         out_dir = Path(_as_str(req.get("dir")))
         out_name = _as_str(req.get("name"))
         if not out_name:
@@ -2980,9 +2948,8 @@ class TelegramService:
         fmt = _as_dict(req.get("format"))
         expected_uid = _as_str(fmt.get("id")).strip()
         media_id = _as_str(req.get("media_id")).strip()
-        raw_url = _as_str(req.get("url")).strip()
 
-        message, chat_info = self._refresh_message_for_transfer(client, ctx, media_id, raw_url)
+        message, chat_info = self._refresh_message_for_transfer(client, ctx, media_id, link)
         self._enforce_protected_policy(client, ctx, message, chat_info)
         extracted = extract_media_from_message(message)
         if extracted is None:
@@ -3019,7 +2986,7 @@ class TelegramService:
         client: TdClient,
         ctx: solen_plugin.Context,
         media_id: str,
-        raw_url: str,
+        link: ParsedLink | None,
     ) -> tuple[dict[str, object], dict[str, object]]:
         coords = parse_media_id(media_id)
         if coords is not None:
@@ -3029,8 +2996,7 @@ class TelegramService:
                 return msg, self._fetch_chat_safe(client, chat_id, ctx=ctx)
             except TdCallError as err:
                 raise map_td_error(err, account_id=ctx.account_id, private_context=True) from err
-        if raw_url:
-            link = parse_telegram_url(raw_url)
+        if link is not None:
             return self._resolve_message(client, ctx, link, "")
         msg_err = "download 请求缺少有效的 media_id 与 url"
         raise solen_plugin.PluginError(ERR_OTHER, msg_err)
@@ -3419,8 +3385,8 @@ def create_plugin(
         return svc.handle_login(ctx, req)
 
     @app.on("logout")
-    def on_logout(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_logout(ctx, req)
+    def on_logout(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        return svc.handle_logout(ctx)
 
     @app.on("browse")
     def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:

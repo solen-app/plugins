@@ -8,7 +8,7 @@
     "zh-Hant": "Telegram（非官方）",
     "en": "Telegram (Unofficial)"
   },
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",
   "description_i18n": {
     "zh-Hans": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",

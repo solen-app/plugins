@@ -719,6 +719,29 @@ def test_login_phone_otp_and_idempotent_cancel(tmp_path: Path) -> None:
         pipe.close()
 
 
+def test_comment_links_refuse_original_post_even_with_saved_media_id(tmp_path: Path) -> None:
+    pipe, _ = _open_pipe(_make_resolve_fake(), tmp_path)
+    try:
+        requests = [
+            {"op": "resolve", "url": "https://t.me/telegram/200?comment=91"},
+            {"op": "resolve", "url": "https://t.me/s/telegram/200?single&%63omment=92"},
+            {
+                "op": "download",
+                "url": "https://t.me/c/555/15/42?comment=",
+                "media_id": f"-100555:{42 << 20}",
+                "name": "original.zip",
+                "dir": str(tmp_path),
+            },
+        ]
+        for rid, req in enumerate(requests, start=1):
+            pipe.send({"id": rid, **req})
+            err = _obj(pipe.recv_terminal(rid)[0]["error"])
+            assert err["kind"] == "unavailable"
+            assert "讨论组" in str(err["message"])
+    finally:
+        pipe.close()
+
+
 def test_resolve_account_required_missing_and_expired(tmp_path: Path) -> None:
     fake_anon = FakeTdTransport()
     pipe_a, _ = _open_pipe(fake_anon, tmp_path / "anon", _HelloOpts(role="anonymous", account_id=None))
@@ -1372,6 +1395,23 @@ def test_start_pipelines_add_proxy_without_deadlock_and_propagates_proxy_error(t
         pipe_err.recv_terminal(2)
     finally:
         pipe_err.close()
+
+
+def test_direct_start_propagates_disable_proxy_failure_despite_stale_request_proxy(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["disableProxy"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "Proxy rejected"}
+    proxy = "http://127.0.0.1:7897"
+    pipe, _ = _open_pipe(fake, tmp_path, _HelloOpts(proxy=proxy))
+    try:
+        pipe.send({"id": 1, "op": "control", "proxy": ""})
+        assert pipe.recv_terminal(1)[0] == {"id": 1, "ok": {}}
+        pipe.send({"id": 2, "op": "resolve", "url": "https://t.me/telegram/200", "proxy": proxy})
+        assert _obj(pipe.recv_terminal(2)[0]["error"])["kind"] == "proxy"
+        del fake.handlers["disableProxy"]
+        pipe.send({"id": 3, "op": "resolve", "url": "https://t.me/telegram/200"})
+        assert "media" in _obj(pipe.recv_terminal(3)[0]["ok"])
+    finally:
+        pipe.close()
 
 
 def _make_qr_to_phone_fake(
