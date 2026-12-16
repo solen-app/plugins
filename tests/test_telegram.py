@@ -1066,8 +1066,17 @@ def test_browse_forum_keeps_avatars_and_scope_across_paging_search_and_history(t
         pipe.close()
 
 
-@pytest.mark.parametrize("name", ["默认话题", "預設話題", "DEFAULT TOPIC"])
-def test_default_topic_title_keeps_only_distinct_status_and_id(tmp_path: Path, name: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "hans", "hant", "en"),
+    [
+        ("默认话题", "默认", "預設話題", "Default topic"),
+        ("預設話題", "默认话题", "預設", "Default topic"),
+        ("DEFAULT TOPIC", "默认话题", "預設話題", "Default"),
+    ],
+)
+def test_default_topic_label_only_shortens_in_matching_locale(
+    tmp_path: Path, name: str, hans: str, hant: str, en: str
+) -> None:
     fake = _forum_transport()
     topic: dict[str, object] = {"chat_id": FORUM_ID, "forum_topic_id": 1, "is_general": True, "name": name}
     items: list[dict[str, object]] = [{"info": topic, "order": "10"}]
@@ -1083,14 +1092,15 @@ def test_default_topic_title_keeps_only_distinct_status_and_id(tmp_path: Path, n
         topics = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(FORUM_ID))
         [first] = _items(_block(topics, "topic")["items"])
         assert first["title"] == name
-        assert "detail" not in first
-        assert "detail_i18n" not in first
+        assert first["detail"] == hans
+        assert first["detail_i18n"] == {"zh-Hans": hans, "zh-Hant": hant, "en": en}
         topic.update(is_closed=True, is_hidden=True)
         items.append({"info": {"chat_id": FORUM_ID, "forum_topic_id": 8, "name": name}, "order": "9"})
         updated = _browse_view(pipe, topics, "refresh_topics")
         first, second = _items(_block(updated, "topic")["items"])
-        assert first["detail"] == "已关闭 · 已隐藏 · #1"
-        assert _obj(first["detail_i18n"])["en"] == "Closed · Hidden · #1"
+        assert first["detail"] == f"{hans} · 已关闭 · 已隐藏 · #1"
+        assert _obj(first["detail_i18n"])["zh-Hant"] == f"{hant} · 已關閉 · 已隱藏 · #1"
+        assert _obj(first["detail_i18n"])["en"] == f"{en} · Closed · Hidden · #1"
         assert second["detail"] == "#8"
     finally:
         pipe.close()
