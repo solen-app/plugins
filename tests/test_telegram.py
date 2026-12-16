@@ -12,13 +12,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
 from plugin_loader import load_plugin_module
 from registry_pack import as_dict, as_list
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    import pytest
     import solen_plugin
 
 tg_mod: Any = load_plugin_module("telegram", "main")
@@ -1018,6 +1019,92 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
         assert sv_entries[0]["url"] == "https://t.me/c/7001/5"
         pipe.send({"id": 7, "op": "shutdown"})
         pipe.recv_terminal(7)
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("scope", ["selected", "page"])
+def test_browse_imports_selected_or_whole_page_without_guessing_more_results(tmp_path: Path, scope: str) -> None:
+    fake = _make_resolve_fake()
+    messages = [_video_message(_VideoSpec(SAVED_USER_ID, n << 20, n)) for n in range(20, 0, -1)]
+    fake.handlers["searchChatMessages"] = lambda _t, _r: {
+        "@type": "foundChatMessages",
+        "messages": messages,
+        "next_from_message_id": 0,
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "browse", "flow": "pick", "event": "open", "entry": "saved"})
+        view = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
+        actions = _items(view["actions"])
+        assert not any(action["id"] == "next_page" for action in actions)
+        assert actions[0]["id"] == "search"
+        assert "keyword" in as_list(actions[0]["send"])
+        pick = next(a for a in actions if a["id"] == "import_page")
+        fields = [f for block in _items(view["blocks"]) if block["type"] == "form" for f in _items(block["fields"])]
+        choice = next(f for f in fields if f["key"] == "scope")
+        assert choice["value"] == "selected"
+        selected_id = f"{SAVED_USER_ID}:{8 << 20}"
+        values = {"preview": selected_id, "scope": scope}
+        pipe.send(
+            {
+                "id": 2,
+                "op": "browse",
+                "flow": "pick",
+                "event": "submit",
+                "rev": view["rev"],
+                "action": pick["id"],
+                "values": {str(k): values[str(k)] for k in as_list(pick["send"])},
+            }
+        )
+        entries = _items(_obj(pipe.recv_terminal(2)[0]["ok"])["entries"])
+        if scope == "selected":
+            assert [entry["id"] for entry in entries] == [selected_id]
+        else:
+            assert [entry["id"] for entry in entries] == [f"{SAVED_USER_ID}:{msg['id']}" for msg in messages]
+    finally:
+        pipe.close()
+
+
+def test_expired_login_code_can_be_replaced_without_reopening_login(tmp_path: Path) -> None:
+    fake, phones = _make_qr_to_phone_fake("example", 5)
+    fake.handlers["checkAuthenticationCode"] = lambda _t, _r: {
+        "@type": "error",
+        "code": 400,
+        "message": "PHONE_CODE_EXPIRED: 12345",
+    }
+    phone = "+8613800001234"
+    pipe, _ = _open_pipe(fake, tmp_path, _HelloOpts(role="login", account_id=None))
+    try:
+        pipe.send({"id": 1, "op": "login", "event": "open", "flow": "retry"})
+        view = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
+        actions: list[tuple[str, dict[str, str]]] = [
+            ("use_phone", {}),
+            ("send_code", {"phone": phone}),
+            ("verify_code", {"code": "12345"}),
+            ("send_code", {"phone": phone}),
+        ]
+        for rid, (action, values) in enumerate(actions, start=2):
+            assert any(a["id"] == action for a in _items(view["actions"]))
+            pipe.send(
+                {
+                    "id": rid,
+                    "op": "login",
+                    "flow": "retry",
+                    "event": "submit",
+                    "rev": view["rev"],
+                    "action": action,
+                    "values": values,
+                }
+            )
+            view = _obj(_obj(pipe.recv_terminal(rid)[0]["ok"])["view"])
+            if action == "verify_code":
+                note, form = _items(view["blocks"])
+                assert "expired" in str(_obj(note["text_i18n"])["en"])
+                assert "12345" not in str(view)
+                assert _items(form["fields"])[0]["value"] == phone
+        assert phones == [phone, phone]
+        assert any(a["id"] == "verify_code" for a in _items(view["actions"]))
     finally:
         pipe.close()
 

@@ -9,11 +9,11 @@
     "en": "Telegram (Unofficial)"
   },
   "version": "0.1.1",
-  "description": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",
+  "description": "粘贴消息链接，或从频道、会话和「已保存的消息」中选取视频、图片与文件。支持断点续传。",
   "description_i18n": {
-    "zh-Hans": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",
-    "zh-Hant": "基於 Telegram API（TDLib）的非官方影片與媒體下載外掛，支援掃碼或驗證碼登入、頻道瀏覽與斷點續傳",
-    "en": "Unofficial Telegram API (TDLib) media downloader plugin with QR or code login, channel browsing, and resumable transfers"
+    "zh-Hans": "粘贴消息链接，或从频道、会话和「已保存的消息」中选取视频、图片与文件。支持断点续传。",
+    "zh-Hant": "貼上訊息連結，或從頻道、對話和「已儲存的訊息」中選取影片、圖片與檔案。支援斷點續傳。",
+    "en": "Paste a message link or pick videos, photos and files from chats, channels or Saved Messages. Resume interrupted downloads."
   },
   "author": "solen",
   "entry": "main.py",
@@ -57,22 +57,22 @@
   "settings": [
     {
       "key": "api_id",
-      "title": "自定义 Telegram API ID（可选，留空使用内置凭据）",
+      "title": "自定义 API ID（可选）",
       "title_i18n": {
-        "zh-Hans": "自定义 Telegram API ID（可选，留空使用内置凭据）",
-        "zh-Hant": "自訂 Telegram API ID（選填，留空使用內建憑證）",
-        "en": "Custom Telegram API ID (optional; leave empty for built-in)"
+        "zh-Hans": "自定义 API ID（可选）",
+        "zh-Hant": "自訂 API ID（選填）",
+        "en": "Custom API ID (optional)"
       },
       "type": "string",
       "default": ""
     },
     {
       "key": "api_hash",
-      "title": "自定义 Telegram API Hash（可选，留空使用内置凭据）",
+      "title": "API Hash（与 API ID 一并填写）",
       "title_i18n": {
-        "zh-Hans": "自定义 Telegram API Hash（可选，留空使用内置凭据）",
-        "zh-Hant": "自訂 Telegram API Hash（選填，留空使用內建憑證）",
-        "en": "Custom Telegram API Hash (optional; leave empty for built-in)"
+        "zh-Hans": "API Hash（与 API ID 一并填写）",
+        "zh-Hant": "API Hash（與 API ID 一併填寫）",
+        "en": "API Hash (required with API ID)"
       },
       "type": "secret"
     },

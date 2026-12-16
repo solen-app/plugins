@@ -1521,6 +1521,50 @@ def _otp_delivery_hint(code_type: str, *, resent: bool = False) -> tuple[str, st
     )
 
 
+def _login_error(err: TdCallError, *, qr: bool = False) -> dict[str, str]:
+    # Telegram 的错误消息可能带用户输入，仅显示可操作的原因与状态码。
+    reason = err.message.upper()
+    if err.code == TD_ERR_TOO_MANY_REQUESTS or "FLOOD_WAIT" in reason:
+        return _i18n("请求过于频繁，请稍后重试。", "請求過於頻繁，請稍後重試。", "Too many attempts. Try again later.")
+    if qr:
+        return _i18n(
+            f"二维码加载失败（{err.code}），请改用手机号登录或检查代理设置。",
+            f"QR 碼載入失敗（{err.code}），請改用手機號碼登入或檢查代理設定。",
+            f"Could not load the QR code ({err.code}). Sign in by phone or check your proxy.",
+        )
+    return _verification_error(err.code, reason)
+
+
+def _verification_error(code: int, reason: str) -> dict[str, str]:
+    if "PHONE_CODE_EXPIRED" in reason:
+        return _i18n(
+            "验证码已过期，请重新获取。", "驗證碼已過期，請重新取得。", "Your code expired. Request a new one."
+        )
+    if "PHONE_CODE_INVALID" in reason:
+        return _i18n(
+            "验证码不正确，请输入最新收到的验证码。",
+            "驗證碼不正確，請輸入最新收到的驗證碼。",
+            "Incorrect code. Enter the most recent code you received.",
+        )
+    if "PASSWORD_HASH_INVALID" in reason:
+        return _i18n(
+            "两步验证密码不正确，请重试。",
+            "兩步驟驗證密碼不正確，請重試。",
+            "Incorrect two-step verification password. Try again.",
+        )
+    if "PHONE_NUMBER_INVALID" in reason:
+        return _i18n("请检查手机号和国际区号。", "請檢查手機號碼和國碼。", "Check your phone number and country code.")
+    return _i18n(
+        f"Telegram 未能完成验证（{code}），请稍后重试。",
+        f"Telegram 未能完成驗證（{code}），請稍後重試。",
+        f"Telegram could not verify your request ({code}). Try again later.",
+    )
+
+
+def _login_error_note(message: dict[str, str]) -> dict[str, object]:
+    return {"type": "note", "text": message["zh-Hans"], "text_i18n": message, "tone": "error"}
+
+
 @dataclass
 class _BrowseChatInfo:
     chat_id: int
@@ -1538,6 +1582,7 @@ class _BrowseFlowState:
     chats: list[_BrowseChatInfo] = field(default_factory=list)
     chat_id: int = 0
     chat_title: str = ""
+    is_saved: bool = False
     is_channel: bool = False
     chat_username: str | None = None
     media_type: str = "video"
@@ -1919,7 +1964,7 @@ class TelegramService:
         client: TdClient,
         request: Mapping[str, object],
         ctx: solen_plugin.Context,
-    ) -> tuple[TdClient, dict[str, object], str | None]:
+    ) -> tuple[TdClient, dict[str, object], TdCallError | None]:
         prev = client.auth_state
         if _as_str(prev.get("@type")) != "authorizationStateWaitPhoneNumber" and ctx.session_role == "login":
             client = self._reset_ephemeral_login_client(ctx)
@@ -1928,13 +1973,13 @@ class TelegramService:
             client.call(request, ctx=ctx)
         except TdCallError as err:
             if "unexpected" not in err.message.lower() or ctx.session_role != "login":
-                return client, prev, err.message
+                return client, prev, err
             client = self._reset_ephemeral_login_client(ctx)
             prev = client.auth_state
             try:
                 client.call(request, ctx=ctx)
             except TdCallError as retry_err:
-                return client, prev, retry_err.message
+                return client, prev, retry_err
         return client, prev, None
 
     def _resume_terminal_or_qr_state(
@@ -1969,14 +2014,14 @@ class TelegramService:
         resumed = self._resume_terminal_or_qr_state(client, flow, flow_id, ctx)
         if resumed is not None:
             return resumed
-        client, prev, err_msg = self._call_wait_phone_auth(
+        client, prev, failure = self._call_wait_phone_auth(
             client,
             {"@type": "requestQrCodeAuthentication", "other_user_ids": []},
             ctx,
         )
-        if err_msg is not None:
+        if failure is not None:
             flow.mode = "phone"
-            return self._render_phone_view(flow, error_msg=f"获取登录二维码失败，可改用手机号登录：{err_msg}")
+            return self._render_phone_view(flow, error_msg=_login_error(failure, qr=True))
         state = client.wait_auth_change(prev, timeout=10.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
@@ -1987,7 +2032,14 @@ class TelegramService:
         link = _as_str(state.get("link")).strip()
         if not link:
             flow.mode = "phone"
-            return self._render_phone_view(flow, error_msg="未能获取登录二维码，请改用手机号登录或检查代理设置")
+            return self._render_phone_view(
+                flow,
+                error_msg=_i18n(
+                    "未能获取二维码，请改用手机号登录或检查代理设置。",
+                    "無法取得 QR 碼，請改用手機號碼登入或檢查代理設定。",
+                    "Could not load the QR code. Sign in by phone or check your proxy.",
+                ),
+            )
         flow.mode = "qr"
         flow.last_qr_link = link
         return self._render_qr_view(flow, link)
@@ -2001,13 +2053,13 @@ class TelegramService:
         ctx: solen_plugin.Context,
     ) -> dict[str, object]:
         flow.phone = phone
-        client, prev, err_msg = self._call_wait_phone_auth(
+        client, prev, failure = self._call_wait_phone_auth(
             client,
             {"@type": "setAuthenticationPhoneNumber", "phone_number": phone},
             ctx,
         )
-        if err_msg is not None:
-            return self._render_phone_view(flow, error_msg=f"手机号提交失败：{err_msg}")
+        if failure is not None:
+            return self._render_phone_view(flow, error_msg=_login_error(failure))
         state = client.wait_auth_change(prev, timeout=15.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
@@ -2018,7 +2070,19 @@ class TelegramService:
         if stype == "authorizationStateWaitCode":
             _update_flow_code_info(flow, state)
             return self._render_otp_view(flow)
-        return self._render_phone_view(flow, error_msg="未能发送验证码，请检查手机号格式（含国际区号）后重试")
+        return self._render_phone_view(
+            flow,
+            error_msg=_i18n(
+                "未能发送验证码，请检查手机号和国际区号。",
+                "無法傳送驗證碼，請檢查手機號碼和國碼。",
+                "Could not send a code. Check your phone number and country code.",
+            ),
+        )
+
+    def _otp_error_view(self, flow: _LoginFlowState, err: TdCallError) -> dict[str, object]:
+        if "PHONE_CODE_EXPIRED" in err.message.upper():
+            return self._render_phone_view(flow, error_msg=_login_error(err))
+        return self._render_otp_view(flow, error_msg=_login_error(err))
 
     def _resend_otp(
         self,
@@ -2036,7 +2100,7 @@ class TelegramService:
                 ctx=ctx,
             )
         except TdCallError as err:
-            return self._render_otp_view(flow, error_msg=f"重新发送验证码失败：{err.message}")
+            return self._otp_error_view(flow, err)
         state = client.wait_auth_change(prev, timeout=5.0)
         if _as_str(state.get("@type")) == "authorizationStateWaitCode":
             _update_flow_code_info(flow, state)
@@ -2054,7 +2118,7 @@ class TelegramService:
         try:
             client.call({"@type": "checkAuthenticationCode", "code": code}, ctx=ctx)
         except TdCallError as err:
-            return self._render_otp_view(flow, error_msg=f"验证码校验失败：{err.message}")
+            return self._otp_error_view(flow, err)
         state = client.wait_auth_change(prev, timeout=15.0)
         stype = _as_str(state.get("@type"))
         if stype == "authorizationStateReady":
@@ -2062,7 +2126,10 @@ class TelegramService:
         if stype == "authorizationStateWaitPassword":
             flow.password_hint = _as_str(state.get("password_hint"))
             return self._render_password_view(flow)
-        return self._render_otp_view(flow, error_msg="验证码未通过验证，请重新输入")
+        return self._render_otp_view(
+            flow,
+            error_msg=_i18n("验证未完成，请重试。", "驗證未完成，請重試。", "Verification did not finish. Try again."),
+        )
 
     def _submit_password(
         self,
@@ -2076,11 +2143,18 @@ class TelegramService:
         try:
             client.call({"@type": "checkAuthenticationPassword", "password": password}, ctx=ctx)
         except TdCallError as err:
-            return self._render_password_view(flow, error_msg=f"两步验证密码错误：{err.message}")
+            return self._render_password_view(flow, error_msg=_login_error(err))
         state = client.wait_auth_change(prev, timeout=15.0)
         if _as_str(state.get("@type")) == "authorizationStateReady":
             return self._finish_login(client, flow_id, ctx)
-        return self._render_password_view(flow, error_msg="两步验证未完成，请重试")
+        return self._render_password_view(
+            flow,
+            error_msg=_i18n(
+                "两步验证未完成，请重试。",
+                "兩步驟驗證未完成，請重試。",
+                "Two-step verification did not finish. Try again.",
+            ),
+        )
 
     def _finish_login(self, client: TdClient, flow_id: str, ctx: solen_plugin.Context) -> dict[str, object]:
         me = self._get_me(client, account_id=None, ctx=ctx)
@@ -2115,18 +2189,12 @@ class TelegramService:
                     },
                     {
                         "type": "note",
-                        "text": (
-                            "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；"
-                            "过期后会自动刷新。身边无手机设备时，可点击下方「使用手机号登录」。"
-                        ),
+                        "text": "在手机 Telegram 中打开「设置 → 设备 → 连接桌面设备」。二维码会自动刷新。",
                         "text_i18n": _i18n(
-                            "打开手机 Telegram → 设置 → 设备 → 连接桌面设备，扫描上方二维码；"
-                            "过期后会自动刷新。身边无手机设备时，可点击下方「使用手机号登录」。",
-                            "開啟手機 Telegram → 設定 → 裝置 → 連結桌面裝置，掃描上方二維碼；"
-                            "過期後會自動重新整理。身邊無手機裝置時，可點擊下方「使用手機號碼登入」。",
-                            "Open Telegram on your phone -> Settings -> Devices -> Link Desktop Device. "
-                            "The QR code refreshes automatically. "
-                            "If your phone is not nearby, click 'Sign in with phone number' below.",
+                            "在手机 Telegram 中打开「设置 → 设备 → 连接桌面设备」。二维码会自动刷新。",
+                            "在手機 Telegram 中開啟「設定 → 裝置 → 連結桌面裝置」。QR 碼會自動更新。",
+                            "On your phone, open Telegram → Settings → Devices → Link Desktop Device. "
+                            "The QR code refreshes automatically.",
                         ),
                     },
                 ],
@@ -2141,11 +2209,13 @@ class TelegramService:
             }
         }
 
-    def _render_phone_view(self, flow: _LoginFlowState, *, error_msg: str | None = None) -> dict[str, object]:
+    def _render_phone_view(
+        self, flow: _LoginFlowState, *, error_msg: dict[str, str] | None = None
+    ) -> dict[str, object]:
         flow.rev += 1
         blocks: list[dict[str, object]] = []
         if error_msg:
-            blocks.append({"type": "note", "text": _multiline_note(error_msg), "tone": "error"})
+            blocks.append(_login_error_note(error_msg))
         blocks.append(
             {
                 "type": "form",
@@ -2197,13 +2267,13 @@ class TelegramService:
         self,
         flow: _LoginFlowState,
         *,
-        error_msg: str | None = None,
+        error_msg: dict[str, str] | None = None,
         resent: bool = False,
     ) -> dict[str, object]:
         flow.rev += 1
         blocks: list[dict[str, object]] = []
         if error_msg:
-            blocks.append({"type": "note", "text": _multiline_note(error_msg), "tone": "error"})
+            blocks.append(_login_error_note(error_msg))
         else:
             zh_hans, zh_hant, en = _otp_delivery_hint(flow.code_type, resent=resent)
             blocks.append({"type": "note", "text": zh_hans, "text_i18n": _i18n(zh_hans, zh_hant, en)})
@@ -2257,11 +2327,13 @@ class TelegramService:
             }
         }
 
-    def _render_password_view(self, flow: _LoginFlowState, *, error_msg: str | None = None) -> dict[str, object]:
+    def _render_password_view(
+        self, flow: _LoginFlowState, *, error_msg: dict[str, str] | None = None
+    ) -> dict[str, object]:
         flow.rev += 1
         blocks: list[dict[str, object]] = []
         if error_msg:
-            blocks.append({"type": "note", "text": _multiline_note(error_msg), "tone": "error"})
+            blocks.append(_login_error_note(error_msg))
         if flow.password_hint:
             hint_safe = _single_line(flow.password_hint, MAX_LABEL_BYTES)
             blocks.append(
@@ -2534,6 +2606,7 @@ class TelegramService:
             my_id = _as_int(me.get("id"))
             flow.chat_id = my_id
             flow.chat_title = "已保存的消息"
+            flow.is_saved = True
             flow.is_channel = False
             flow.chat_username = None
             return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
@@ -2554,7 +2627,7 @@ class TelegramService:
         if action == "next_page":
             return self._browse_next_page(client, ctx, flow)
         if action == "import_page":
-            return self._browse_import_page(flow, flow_id)
+            return self._browse_import_page(flow, flow_id, values)
         if action == "back_chats":
             if not flow.chats:
                 flow.chats = self._list_browse_chats(client, ctx)
@@ -2592,14 +2665,30 @@ class TelegramService:
         flow: _BrowseFlowState,
     ) -> dict[str, object]:
         if flow.next_from_id <= 0:
-            return self._render_media_results(flow, notice="已经是最后一页")
-        flow.page_num += 1
+            return self._render_media_results(flow, notice=_i18n("已到最后一页。", "已到最後一頁。", "End of results."))
         return self._load_browse_page(client, ctx, flow, from_message_id=flow.next_from_id, reset_page=False)
 
-    def _browse_import_page(self, flow: _BrowseFlowState, flow_id: str) -> dict[str, object]:
-        if not flow.entries:
-            return self._render_media_results(flow, notice="当前页没有可导入的媒体条目", error_notice=True)
-        entries = list(flow.entries)
+    def _browse_import_page(
+        self, flow: _BrowseFlowState, flow_id: str, values: Mapping[str, object]
+    ) -> dict[str, object]:
+        if flow.step != "results" or not flow.entries:
+            solen_plugin.fail("other", "当前页没有可导入的媒体条目")
+        entries = flow.entries
+        if len(entries) > 1:
+            if values.get("scope") == "selected":
+                entries = [entry for entry in entries if entry["id"] == values.get("preview")]
+                if not entries:
+                    return self._render_media_results(
+                        flow,
+                        notice=_i18n("请重新选择本页媒体。", "請重新選擇本頁媒體。", "Select an item on this page."),
+                        error_notice=True,
+                    )
+            elif values.get("scope") != "page":
+                return self._render_media_results(
+                    flow,
+                    notice=_i18n("请选择导入范围。", "請選擇匯入範圍。", "Choose what to import."),
+                    error_notice=True,
+                )
         with self._state_lock:
             self._browse_flows.pop(flow_id, None)
         return {"entries": entries}
@@ -2617,6 +2706,7 @@ class TelegramService:
             solen_plugin.fail("other", f"未找到选中的会话：{selected}")
         flow.chat_id = chosen.chat_id
         flow.chat_title = chosen.title
+        flow.is_saved = chosen.is_saved
         flow.is_channel = chosen.is_channel
         flow.chat_username = chosen.username
         flow.media_type = _normalize_media_type(_as_str(values.get("media_type")))
@@ -2724,13 +2814,14 @@ class TelegramService:
         from_message_id: int,
         reset_page: bool,
     ) -> dict[str, object]:
-        if reset_page:
-            flow.page_num = 1
         flow.step = "results"
         flow.sponsored_notes = self._fetch_sponsored_notes(client, flow.chat_id, ctx=ctx) if flow.is_channel else []
 
         messages, next_id = self._fetch_browse_messages(client, ctx, flow, from_message_id)
         flow.next_from_id = next_id
+        if not reset_page and not messages and not next_id:
+            return self._render_media_results(flow, notice=_i18n("已到最后一页。", "已到最後一頁。", "End of results."))
+        flow.page_num = 1 if reset_page else flow.page_num + 1
         flow.entries, flow.preview_items = self._build_browse_entries(flow, messages)
         return self._render_media_results(flow)
 
@@ -2774,11 +2865,11 @@ class TelegramService:
 
         messages = [_as_dict(m) for m in _as_list(resp.get("messages"))]
         next_id = _as_int(resp.get("next_from_message_id"))
-        if next_id == 0 and messages and (use_history or len(messages) >= flow.page_size):
-            last_id = _as_int(messages[-1].get("id"))
-            if last_id > 0 and last_id != from_message_id:
-                next_id = last_id
-        return messages, next_id
+        if use_history and messages:
+            # getChatHistory 用上一页最后一条消息定位，返回值可能包含该条。
+            next_id = _as_int(messages[-1].get("id"))
+            messages = [m for m in messages if _as_int(m.get("id")) != from_message_id]
+        return messages, 0 if next_id == from_message_id else next_id
 
     def _build_browse_entries(
         self,
@@ -2815,7 +2906,11 @@ class TelegramService:
             {
                 "id": str(chat.chat_id),
                 "title": chat.title,
-                "detail": chat.detail,
+                **(
+                    {"title_i18n": _i18n("已保存的消息", "已儲存的訊息", "Saved Messages")}
+                    if chat.is_saved
+                    else {"detail": chat.detail}
+                ),
             }
             for chat in flow.chats[:MAX_LIST_ITEMS]
         ]
@@ -2828,7 +2923,7 @@ class TelegramService:
                     "label": "选择频道或会话",
                     "label_i18n": _i18n("选择频道或会话", "選擇頻道或對話", "Select chat or channel"),
                     "items": list_items,
-                    "value": list_items[0]["id"],
+                    "value": str(flow.chat_id) if flow.chat_id else list_items[0]["id"],
                 }
             )
             blocks.append({"type": "form", "fields": _filter_form_fields(flow, include_page_size=True)})
@@ -2879,7 +2974,7 @@ class TelegramService:
         self,
         flow: _BrowseFlowState,
         *,
-        notice: str | None = None,
+        notice: dict[str, str] | None = None,
         error_notice: bool = False,
     ) -> dict[str, object]:
         flow.rev += 1
@@ -2888,15 +2983,15 @@ class TelegramService:
         blocks.extend(flow.sponsored_notes[:4])
 
         if notice:
-            note_block: dict[str, object] = {"type": "note", "text": _multiline_note(notice)}
+            note_block: dict[str, object] = {"type": "note", "text": notice["zh-Hans"], "text_i18n": notice}
             if error_notice:
                 note_block["tone"] = "error"
             blocks.append(note_block)
 
         count = len(flow.entries)
-        summary_hans = f"{flow.chat_title} · 第 {flow.page_num} 页，找到 {count} 条可下载媒体"
-        summary_hant = f"{flow.chat_title} · 第 {flow.page_num} 頁，找到 {count} 條可下載媒體"
-        summary_en = f"{flow.chat_title} · Page {flow.page_num}, {count} downloadable item(s)"
+        summary_hans = f"第 {flow.page_num} 页 · {count} 条媒体"
+        summary_hant = f"第 {flow.page_num} 頁 · {count} 則媒體"
+        summary_en = f"Page {flow.page_num} · {count} media {'item' if count == 1 else 'items'}"
         blocks.append(
             {
                 "type": "note",
@@ -2908,19 +3003,18 @@ class TelegramService:
                 ),
             }
         )
-        blocks.append({"type": "form", "fields": _filter_form_fields(flow, include_page_size=False)})
+        fields = _filter_form_fields(flow, include_page_size=False)
+        if count > 1:
+            fields.append(_import_scope_field(count))
+        blocks.append({"type": "form", "fields": fields})
 
         if flow.preview_items:
             blocks.append(
                 {
                     "type": "list",
                     "key": "preview",
-                    "label": "本页媒体预览（点击导入进入批量多选）",
-                    "label_i18n": _i18n(
-                        "本页媒体预览（点击导入进入批量多选）",
-                        "本頁媒體預覽（點擊匯入進入批次多選）",
-                        "Media on this page (import to select in batch preview)",
-                    ),
+                    "label": "本页媒体",
+                    "label_i18n": _i18n("本页媒体", "本頁媒體", "Media on this page"),
                     "items": flow.preview_items,
                     "value": flow.preview_items[0]["id"],
                 }
@@ -2939,28 +3033,24 @@ class TelegramService:
                 }
             )
 
-        actions: list[dict[str, object]] = []
-        if count > 0:
-            actions.append(
-                {
-                    "id": "import_page",
-                    "label": f"导入本页全部（{count}）",
-                    "label_i18n": _i18n(
-                        f"导入本页全部（{count}）",
-                        f"匯入本頁全部（{count}）",
-                        f"Import page ({count})",
-                    ),
-                    "send": [],
-                }
-            )
-        actions.append(
+        # 主操作响应关键词框的回车，导入必须显式选择。
+        actions: list[dict[str, object]] = [
             {
                 "id": "search",
                 "label": "应用筛选",
                 "label_i18n": _i18n("应用筛选", "套用篩選", "Apply filter"),
                 "send": ["media_type", "keyword"],
             }
-        )
+        ]
+        if count > 0:
+            actions.append(
+                {
+                    "id": "import_page",
+                    "label": "预览下载",
+                    "label_i18n": _i18n("预览下载", "預覽下載", "Review downloads"),
+                    "send": ["scope", "preview"] if count > 1 else [],
+                }
+            )
         if flow.next_from_id > 0:
             actions.append(
                 {
@@ -2973,8 +3063,8 @@ class TelegramService:
         actions.append(
             {
                 "id": "back_chats",
-                "label": "切换频道",
-                "label_i18n": _i18n("切换频道", "切換頻道", "Change chat"),
+                "label": "切换会话",
+                "label_i18n": _i18n("切换会话", "切換對話", "Change chat"),
                 "send": [],
             }
         )
@@ -2982,6 +3072,7 @@ class TelegramService:
             "view": {
                 "rev": flow.rev,
                 "title": _single_line(flow.chat_title or "浏览媒体", MAX_LABEL_BYTES),
+                **({"title_i18n": _i18n("已保存的消息", "已儲存的訊息", "Saved Messages")} if flow.is_saved else {}),
                 "blocks": blocks,
                 "actions": actions,
             }
@@ -3370,6 +3461,28 @@ def _normalize_page_size(raw: object) -> int:
     if parsed in {20, 50, 100}:
         return parsed
     return DEFAULT_PAGE_SIZE
+
+
+def _import_scope_field(count: int) -> dict[str, object]:
+    return {
+        "type": "enum",
+        "key": "scope",
+        "label": "导入范围",
+        "label_i18n": _i18n("导入范围", "匯入範圍", "Import"),
+        "value": "selected",
+        "options": [
+            {"value": "selected", "label": "仅选中项", "label_i18n": _i18n("仅选中项", "僅所選項目", "Selected item")},
+            {
+                "value": "page",
+                "label": f"本页全部 {count} 项，下一步多选",
+                "label_i18n": _i18n(
+                    f"本页全部 {count} 项，下一步多选",
+                    f"本頁全部 {count} 項，下一步多選",
+                    f"All {count} on this page · select in preview",
+                ),
+            },
+        ],
+    }
 
 
 def _filter_form_fields(flow: _BrowseFlowState, *, include_page_size: bool) -> list[dict[str, object]]:

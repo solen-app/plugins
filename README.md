@@ -1,6 +1,10 @@
 # Solen 官方插件仓库（`solen-app/plugins`）
 
-本仓库托管 Solen 的默认公开插件目录与通用仓库工作流。所有插件遵循 [Solen 插件协议（第 1 版）](https://github.com/solen-app/solen/blob/dev/PLUGINS.md)，采用统一的目录结构、跨平台依赖锁定与沙盒一致性检查，不区分官方维护与社区贡献的插件。
+在 [Solen](https://github.com/solen-app/solen) 的「插件」页面选择插件，查看权限后安装并启用。Solen 会一并安装运行时和所需依赖。
+
+- [Telegram（非官方）](plugins/telegram/README.md) 支持粘贴消息链接，或从频道、会话与「已保存的消息」挑选媒体。需要 Solen 0.7.1 或更高版本。
+- [yt-dlp](plugins/yt-dlp/README.md) 提供网站视频与音频解析，支持清晰度选择、直播流提取和浏览器登录信息。
+- [示例插件](plugins/example/README.md) 面向开发者，演示网址认领、媒体解析和断点续传。开发规范见 [Solen 插件协议](https://github.com/solen-app/solen/blob/dev/PLUGINS.md)。
 
 ## 收录范围与合规边界
 
