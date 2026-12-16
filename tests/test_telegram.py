@@ -1294,15 +1294,19 @@ def test_start_failure_closes_client_and_cancel_wakes_blocked_td_call(tmp_path: 
     try:
         pipe_h.send({"id": 1, "op": "resolve", "url": "https://t.me/telegram/200", "account_id": "7001"})
         assert entered.wait(timeout=3.0)
+        # 另一条走不同代理的请求不能将已在途的请求切换到自己的线路。
+        pipe_h.send({"id": 2, "op": "resolve", "url": "https://t.me/telegram/200", "proxy": "socks5://127.0.0.1:7897"})
+        assert _obj(pipe_h.recv_terminal(2)[0]["error"])["kind"] == "proxy"
+        assert not any(r.get("@type") == "addProxy" for r in fake_hang.sent_requests)
         t0 = time.monotonic()
-        pipe_h.send({"id": 2, "op": "cancel", "target_id": 1})
-        assert pipe_h.recv_terminal(2)[0] == {"id": 2, "ok": {"cancelled": True}}
+        pipe_h.send({"id": 3, "op": "cancel", "target_id": 1})
+        assert pipe_h.recv_terminal(3)[0] == {"id": 3, "ok": {"cancelled": True}}
         cancelled_resp = pipe_h.recv_terminal(1, timeout=3.0)[0]
         assert _obj(cancelled_resp["error"])["kind"] == "cancelled"
         max_cancel_latency = 2.0
         assert time.monotonic() - t0 < max_cancel_latency
-        pipe_h.send({"id": 3, "op": "shutdown"})
-        pipe_h.recv_terminal(3)
+        pipe_h.send({"id": 4, "op": "shutdown"})
+        pipe_h.recv_terminal(4)
     finally:
         pipe_h.close()
 
@@ -1397,7 +1401,42 @@ def test_start_pipelines_add_proxy_without_deadlock_and_propagates_proxy_error(t
         pipe_err.close()
 
 
-def test_direct_start_propagates_disable_proxy_failure_despite_stale_request_proxy(tmp_path: Path) -> None:
+def test_request_proxy_survives_speed_control_and_invalid_switch_stops_client(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    pipe, _ = _open_pipe(fake, tmp_path)
+    request = {"op": "resolve", "url": "https://t.me/telegram/200"}
+    proxy = "socks5://127.0.0.1:7897"
+    unsupported = "socks4://127.0.0.1:7897"
+    try:
+        pipe.send({"id": 1, **request, "proxy": ""})
+        assert "media" in _obj(pipe.recv_terminal(1)[0]["ok"])
+        # 握手完成后请求指定的代理可能不同于握手快照，调速不能切回旧代理。
+        pipe.send({"id": 2, **request, "proxy": proxy})
+        assert "media" in _obj(pipe.recv_terminal(2)[0]["ok"])
+        pipe.send({"id": 3, "op": "control", "speed_limit": 1024})
+        assert "ok" in pipe.recv_terminal(3)[0]
+        updates = [r for r in fake.sent_requests if r["@type"] in ("addProxy", "disableProxy")]
+        assert [r["@type"] for r in updates] == ["disableProxy", "addProxy"]
+        assert _obj(updates[-1]["proxy"])["port"] == EXPECTED_SOCKS_PORT
+
+        pipe.send({"id": 4, "op": "control", "proxy": unsupported})
+        assert "error" in pipe.recv_terminal(4)[0]
+        assert fake.sent_requests[-1]["@type"] == "close"
+        sent = len(fake.sent_requests)
+        pipe.send({"id": 5, **request, "proxy": unsupported})
+        assert _obj(pipe.recv_terminal(5)[0]["error"])["kind"] == "proxy"
+        assert len(fake.sent_requests) == sent
+
+        pipe.send({"id": 6, "op": "control", "proxy": proxy})
+        assert "ok" in pipe.recv_terminal(6)[0]
+        pipe.send({"id": 7, **request, "proxy": ""})
+        assert "media" in _obj(pipe.recv_terminal(7)[0]["ok"])
+        assert fake.sent_requests[sent]["@type"] == "disableProxy"
+    finally:
+        pipe.close()
+
+
+def test_direct_start_propagates_disable_proxy_failure_and_retries(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     fake.handlers["disableProxy"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "Proxy rejected"}
     proxy = "http://127.0.0.1:7897"
@@ -1405,7 +1444,7 @@ def test_direct_start_propagates_disable_proxy_failure_despite_stale_request_pro
     try:
         pipe.send({"id": 1, "op": "control", "proxy": ""})
         assert pipe.recv_terminal(1)[0] == {"id": 1, "ok": {}}
-        pipe.send({"id": 2, "op": "resolve", "url": "https://t.me/telegram/200", "proxy": proxy})
+        pipe.send({"id": 2, "op": "resolve", "url": "https://t.me/telegram/200", "proxy": ""})
         assert _obj(pipe.recv_terminal(2)[0]["error"])["kind"] == "proxy"
         del fake.handlers["disableProxy"]
         pipe.send({"id": 3, "op": "resolve", "url": "https://t.me/telegram/200"})

@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 import solen_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
 PLUGIN_ID = "telegram"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
@@ -404,15 +404,15 @@ def parse_proxy_to_tdlib(proxy_url: str) -> dict[str, object]:
     trimmed = proxy_url.strip()
     if not trimmed:
         return {"@type": "disableProxy"}
-    parsed = urllib.parse.urlsplit(trimmed)
-    scheme = parsed.scheme.lower()
-    host = parsed.hostname or ""
     try:
+        parsed = urllib.parse.urlsplit(trimmed)
         port = parsed.port
     except ValueError as err:
-        solen_plugin.fail("proxy", f"代理端口不合法：{err}", cause=err)
+        solen_plugin.fail("proxy", "代理地址或端口不合法", cause=err)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
     if not host or port is None or not (MIN_PORT <= port <= MAX_PORT):
-        solen_plugin.fail("proxy", f"代理地址缺少有效主机或端口：{trimmed}")
+        solen_plugin.fail("proxy", "代理地址缺少有效主机或端口")
     username = urllib.parse.unquote(parsed.username or "")
     password = urllib.parse.unquote(parsed.password or "")
     if scheme in {"socks5", "socks5h"}:
@@ -738,6 +738,8 @@ class TdClient:
         """初始化 TDLib 客户端、应用初始代理并等待离开 `WaitTdlibParameters` 状态；任一步失败均回收客户端与线程。"""
         if self._started:
             return
+        normalized_proxy = config.proxy.strip()
+        proxy_payload = parse_proxy_to_tdlib(normalized_proxy)
         with contextlib.suppress(Exception):
             self._transport.execute(
                 json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode("utf-8")
@@ -754,8 +756,6 @@ class TdClient:
 
         try:
             # TDLib 会从账号数据库恢复代理。直连也要显式下发，且必须等参数就绪后再等代理响应。
-            normalized_proxy = config.proxy.strip()
-            proxy_payload = parse_proxy_to_tdlib(normalized_proxy)
             proxy_extra, proxy_waiter = self._send_call(proxy_payload, ctx=ctx)
             self.call(
                 {
@@ -801,11 +801,12 @@ class TdClient:
         with self._proxy_lock:
             if self._applied_proxy == normalized:
                 return
-            payload = parse_proxy_to_tdlib(normalized)
-            # 超时并不代表 TDLib 没有执行请求。
+            # 超时并不代表 TDLib 没有执行请求。失败后不能再按旧线路发送业务请求。
             self._applied_proxy = None
+            payload = parse_proxy_to_tdlib(normalized)
             try:
-                self.call(payload, timeout=timeout, ctx=ctx)
+                extra, waiter = self._send_call(payload, ctx=ctx)
+                self._await_call(payload["@type"], extra, waiter, timeout=timeout, ctx=ctx)
             except TdCallError as err:
                 raise map_td_error(err, default_kind="proxy") from err
             self._applied_proxy = normalized
@@ -881,7 +882,11 @@ class TdClient:
         ctx: solen_plugin.Context | None = None,
     ) -> dict[str, object]:
         """发送带唯一 `@extra` 的请求并阻塞等待匹配的 TDLib 响应（支持 `ctx` 协作取消即时唤醒）。"""
-        extra, waiter = self._send_call(request, ctx=ctx)
+        # 与代理切换互斥的只有发包，等待响应时仍允许其他请求和控制帧并发。
+        with self._proxy_lock:
+            if self._started and self._applied_proxy is None:
+                solen_plugin.fail("proxy", "代理切换失败，请检查代理设置后重试")
+            extra, waiter = self._send_call(request, ctx=ctx)
         return self._await_call(request.get("@type"), extra, waiter, timeout=timeout, ctx=ctx)
 
     def wait_auth_not_in(self, excluded: set[str], *, timeout: float) -> dict[str, object]:
@@ -917,11 +922,13 @@ class TdClient:
         deadline = time.monotonic() + timeout
         with self._file_cond:
             while True:
+                if self._stop.is_set():
+                    raise solen_plugin.CancelledError
                 current = self._files.get(file_id)
                 if current is not None and current != prev_snapshot:
                     return dict(current)
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or self._stop.is_set():
+                if remaining <= 0:
                     return dict(current) if current is not None else None
                 self._file_cond.wait(timeout=min(remaining, TD_DOWNLOAD_POLL_INTERVAL))
 
@@ -1559,7 +1566,11 @@ class TelegramService:
         self._cache_dir = ""
         self._settings: dict[str, object] = {}
         self._session_role = "worker"
+        self._route_lock = threading.Lock()
         self._proxy = ""
+        self._control_proxy: str | None = None
+        self._active_requests = 0
+        self._last_request = 0
 
         self._login_flows: dict[str, _LoginFlowState] = {}
         self._browse_flows: dict[str, _BrowseFlowState] = {}
@@ -1575,16 +1586,59 @@ class TelegramService:
             self._settings = dict(ctx.settings)
             self._session_role = ctx.session_role
             self._proxy = ctx.proxy
+            self._control_proxy = ctx.proxy
             self._shutting_down = False
         return transport.version
 
     def handle_control(self, update: solen_plugin.ControlUpdate) -> None:
-        """响应宿主 `op: "control"`，在短临界区外以短超时下发代理变更，不阻塞控制面。"""
+        """SDK 也会在仅调速时传入上次的进程代理快照，不能覆盖按站点选取的请求代理。"""
+        with self._route_lock:
+            if update.proxy == self._control_proxy:
+                return
+            self._control_proxy = None
+            self._set_proxy(update.proxy)
+            self._control_proxy = update.proxy
+
+    def _set_proxy(self, proxy: str) -> None:
         with self._state_lock:
-            self._proxy = update.proxy
+            self._proxy = proxy
             client = self._client
-        if client is not None:
-            client.apply_proxy(update.proxy, timeout=TD_CONTROL_PROXY_TIMEOUT_SECONDS)
+        if client is None:
+            parse_proxy_to_tdlib(proxy)
+            return
+        try:
+            client.apply_proxy(proxy, timeout=TD_CONTROL_PROXY_TIMEOUT_SECONDS)
+        except BaseException:
+            # TDLib 还会在后台拉取已发起的下载。配置失败时关闭会话，不能留用旧线路。
+            with self._state_lock:
+                if self._client is client:
+                    self._client = None
+                    self._me_cache = None
+            client.close(timeout=1.0)
+            raise
+
+    @contextlib.contextmanager
+    def route(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> Generator[None, None, None]:
+        """同一账号共享一条 TDLib 线路。只有宿主主动切换代理时，才允许改动在途请求的线路。"""
+        if req.get("op") in ("login", "browse") and req.get("event") == "cancel":
+            yield
+            return
+        with self._route_lock:
+            ctx.check_cancelled()
+            target = req.get("proxy", self._proxy)
+            if not isinstance(target, str):
+                solen_plugin.fail("proxy", "代理地址必须是字符串")
+            if target != self._proxy:
+                if self._active_requests or ctx.req_id < self._last_request:
+                    solen_plugin.fail("proxy", "此账号已有请求使用不同的代理，请稍后重试")
+                self._set_proxy(target)
+            self._last_request = max(self._last_request, ctx.req_id)
+            self._active_requests += 1
+        try:
+            yield
+        finally:
+            with self._route_lock:
+                self._active_requests -= 1
 
     def handle_shutdown(self) -> None:
         """响应宿主 `op: "shutdown"` 或断连，立即中断启动中、关闭中或运行中客户端并等待 `authorizationStateClosed`。"""
@@ -3382,27 +3436,33 @@ def create_plugin(
 
     @app.on("login")
     def on_login(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_login(ctx, req)
+        with svc.route(ctx, req):
+            return svc.handle_login(ctx, req)
 
     @app.on("logout")
-    def on_logout(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_logout(ctx)
+    def on_logout(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        with svc.route(ctx, req):
+            return svc.handle_logout(ctx)
 
     @app.on("browse")
     def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_browse(ctx, req)
+        with svc.route(ctx, req):
+            return svc.handle_browse(ctx, req)
 
     @app.on("resolve")
     def on_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_resolve(ctx, req)
+        with svc.route(ctx, req):
+            return svc.handle_resolve(ctx, req)
 
     @app.on("download")
     def on_download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_download(ctx, req)
+        with svc.route(ctx, req):
+            return svc.handle_download(ctx, req)
 
     @app.on("cleanup")
     def on_cleanup(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_cleanup(ctx, req)
+        with svc.route(ctx, req):
+            return svc.handle_cleanup(ctx, req)
 
     return app, svc
 
