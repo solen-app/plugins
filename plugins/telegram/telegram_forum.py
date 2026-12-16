@@ -12,8 +12,9 @@ import solen_plugin
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-# 一页 20 个头像经 Base64 编码后最多占 107 KiB，其余空间用于会话、媒体与提示。
-_MAX_AVATAR_BYTES = 4096
+# 一页 20 个常规头像经 Base64 编码后最多占 107 KiB。大图按页面剩余字节分配。
+DEFAULT_AVATAR_BYTES = 4096
+_MAX_AVATAR_BYTES = 64 * 1024
 _MAX_AVATAR_CHARS = 4 * ((_MAX_AVATAR_BYTES + 2) // 3)
 _LOCAL_TIMEOUT = 1.0
 _TOPIC_PAGE_SIZE = 20
@@ -205,7 +206,7 @@ def messages(
     return selected, 0 if next_id == from_message_id else next_id
 
 
-def jpeg_data(value: object) -> str | None:
+def jpeg_data(value: object, *, expected_size: int | None = None) -> str | None:
     """检查 Base64 编码、文件边界和大小，图像解码与尺寸校验由宿主负责。"""
     if not isinstance(value, str) or len(value) > _MAX_AVATAR_CHARS:
         return None
@@ -213,6 +214,8 @@ def jpeg_data(value: object) -> str | None:
         raw = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as error:
         solen_plugin.fail("other", "Telegram 头像编码无效，请刷新", cause=error)
+    if expected_size is not None and len(raw) != expected_size:
+        solen_plugin.fail("changed", "Telegram 头像缓存已变更，请刷新")
     if len(raw) > _MAX_AVATAR_BYTES or not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9"):
         return None
     return base64.b64encode(raw).decode("ascii")
@@ -222,18 +225,23 @@ def _small_photo(client: _Client, ctx: solen_plugin.Context, photo: Mapping[str,
     file_id = _positive(photo.get("id"))
     size = _number(photo.get("size"))
     local = solen_plugin.as_mapping(photo.get("local"))
-    if not local or size > _MAX_AVATAR_BYTES:
+    if size > _MAX_AVATAR_BYTES:
         return None
+    if not local:
+        solen_plugin.fail("other", "Telegram 未返回头像缓存状态，请刷新")
     if local.get("is_downloading_completed") is True:
         # readFilePart 的 count=0 表示读取整个文件。只请求已知大小的完整缓存。
         if not size:
-            return None
+            solen_plugin.fail("changed", "无法确定 Telegram 头像大小，请刷新")
         result = client.call(
             {"@type": "readFilePart", "file_id": file_id, "offset": 0, "count": size},
             ctx=ctx,
             timeout=_LOCAL_TIMEOUT,
         )
-        return jpeg_data(result.get("data"))
+        image = jpeg_data(result.get("data"), expected_size=size)
+        if image is None:
+            solen_plugin.fail("changed", "Telegram 头像缓存无效，请刷新")
+        return image
     if _number(local.get("downloaded_size", 0)) >= _MAX_AVATAR_BYTES:
         return None
     if local.get("can_be_downloaded") is True and local.get("is_downloading_active") is not True:

@@ -1144,13 +1144,63 @@ def test_unrelated_messages_never_replace_topic_results(tmp_path: Path, wrong: s
         pipe.close()
 
 
-def _full_page_transport() -> FakeTdTransport:
-    # 合法 JPEG 的 COM 段填充至 4096 字节。表情符号在 SDK 转义后占 12 个字节。
+def _jpeg_of_size(size: int) -> str:
+    # 用 JPEG 的 COM 段填充到指定字节数，不改变图像像素。
     raw = base64.b64decode(AVATAR, validate=True)
-    padding = 4096 - len(raw) - 4
-    jpeg = base64.b64encode(raw[:2] + b"\xff\xfe" + (padding + 2).to_bytes(2, "big") + bytes(padding) + raw[2:]).decode(
+    padding = size - len(raw) - 4
+    return base64.b64encode(raw[:2] + b"\xff\xfe" + (padding + 2).to_bytes(2, "big") + bytes(padding) + raw[2:]).decode(
         "ascii"
     )
+
+
+def test_avatar_cache_failure_preserves_browsing_and_refresh_respects_wire_budget(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    sizes = {1: 4096, 2: 4097, 3: 6144, 4: 65536, 5: 65536, 6: 65536}
+    photos = {i: _jpeg_of_size(size) for i, size in sizes.items()}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": list(sizes)}
+    fake.handlers["getChat"] = lambda _t, r: {
+        "@type": "chat",
+        "id": r["chat_id"],
+        "title": "Studio",
+        "chat_lists": [{"@type": "chatListMain"}],
+        "photo": {
+            "small": {
+                "id": r["chat_id"],
+                "size": sizes[int(str(r["chat_id"]))],
+                "local": {"is_downloading_completed": True},
+            }
+        },
+    }
+
+    def photo(_t: FakeTdTransport, r: dict[str, object]) -> dict[str, object]:
+        return {"@type": "filePart", "data": photos[int(str(r["file_id"]))]}
+
+    fake.handlers["readFilePart"] = lambda t, r: (
+        {"@type": "error", "code": 400, "message": "File unavailable"} if r["file_id"] == 1 else photo(t, r)
+    )
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        view = _browse_view(pipe)
+        assert "TDLib 400" in str(view["blocks"])
+        assert _ids(view) == [str(SAVED_USER_ID), *map(str, sizes)]
+        rows = _items(_block(view, "chat")["items"])
+        assert "avatar_jpeg" not in rows[1]
+        assert rows[2]["avatar_jpeg"] == photos[2]
+        assert rows[3]["avatar_jpeg"] == photos[3]
+        fake.handlers["readFilePart"] = photo
+        refreshed = _browse_view(pipe, view, "refresh_chats")
+        assert "TDLib 400" not in str(refreshed["blocks"])
+        rows = _items(_block(refreshed, "chat")["items"])
+        assert rows[1]["avatar_jpeg"] == photos[1]
+        assert any("avatar_jpeg" in row for row in rows[4:])
+        assert any("avatar_jpeg" not in row for row in rows[4:])
+    finally:
+        pipe.close()
+
+
+def _full_page_transport() -> FakeTdTransport:
+    # 表情符号在 SDK 转义后占 12 个字节。
+    jpeg = _jpeg_of_size(4096)
     fake = _make_resolve_fake()
     title = "🌍" * 64
     folders = _folder_update(*[(i, title) for i in range(1, 21)])

@@ -1659,6 +1659,21 @@ class _BrowseChatInfo:
     is_supergroup: bool = False
     is_forum: bool = False
     avatar_jpeg: str | None = None
+    avatar_error: str | None = None
+
+    def load_avatar(self, client: TdClient, ctx: solen_plugin.Context, chat: Mapping[str, object]) -> None:
+        """头像读取独立于会话内容。登录、限流及用户取消等整次请求错误继续上抛。"""
+        try:
+            self.avatar_jpeg = forum.avatar(client, ctx, chat)
+        except TdCallError as err:
+            failure = map_td_error(err, account_id=ctx.account_id)
+            if failure.kind not in {"network", "other", "unavailable"}:
+                raise failure from err
+            self.avatar_error = f"TDLib {err.code}"
+        except solen_plugin.PluginError as err:
+            if err.kind not in {"network", "other", "changed"}:
+                raise
+            self.avatar_error = err.kind
 
     def item(self) -> dict[str, object]:
         """会话编号在不同分组中保持一致，标题和头像只用于显示。"""
@@ -1790,6 +1805,18 @@ class _BrowseFlowState:
         self.keyword = _as_str(values.get("keyword")).strip()
         self.page_size = int(page_size)
 
+    def append_avatar_notice(self, blocks: list[dict[str, object]]) -> None:
+        errors = sorted({c.avatar_error for c in self.chats if c.avatar_error})
+        if not errors:
+            return
+        codes = ", ".join(errors)
+        label = _i18n(
+            f"部分头像加载失败（{codes}）。请刷新会话列表重试。",
+            f"部分頭像載入失敗（{codes}）。請重新整理對話清單再試。",
+            f"Some avatars failed to load ({codes}). Refresh the chat list to retry.",
+        )
+        blocks.append({"type": "note", "tone": "error", "text": label["zh-Hans"], "text_i18n": label})
+
     def navigation(self) -> list[dict[str, object]]:
         """直接打开「已保存的消息」不需要读取账号的其他会话。"""
         if not self.folders:
@@ -1845,7 +1872,7 @@ def _navigation(
 
 
 def _fit_browse_reply(req_id: int, result: dict[str, object]) -> None:
-    """宿主限制含请求编号的整行长度。只缩短展示标题，保留头像、全部条目及导入时的原名。"""
+    """宿主限制含请求编号的整行长度。优先保留常规头像和每条媒体，展示标题的长度不影响导入原名。"""
 
     def encoded_size() -> int:
         # 与 SDK 的 _ReplyChannel 同样使用 ASCII 转义和默认分隔符，包括行尾换行符。
@@ -1860,6 +1887,21 @@ def _fit_browse_reply(req_id: int, result: dict[str, object]) -> None:
         for row in _as_list(_as_dict(block).get("items"))
         if isinstance(row, dict) and "title_i18n" not in row
     ]
+
+    def avatar_bytes(row: dict[str, object]) -> int:
+        # 以解码长度区分 4096 和 4097 字节的图像，两者的 Base64 字符数相同。
+        data = _as_str(row.get("avatar_jpeg"))
+        return len(data) // 4 * 3 - data.count("=")
+
+    # 按大小移除无法随本页显示的大图。只改变输出视图，切换到较短的结果页时可重新显示。
+    large = [row for row in rows if avatar_bytes(row) > forum.DEFAULT_AVATAR_BYTES]
+    for row in sorted(large, key=avatar_bytes, reverse=True):
+        previous_size = len(json.dumps(row))
+        del row["avatar_jpeg"]
+        size -= previous_size - len(json.dumps(row))
+        if size <= MAX_BROWSE_REPLY_BYTES:
+            return
+
     titles = [_as_str(row["title"]) for row in rows]
     available = MAX_BROWSE_REPLY_BYTES - size + sum(len(json.dumps(text)) for text in titles)
     # 短标题保持原样，为长标题选取能放入整行的最大统一 UTF-8 字节上限。
@@ -1893,6 +1935,7 @@ def _render_navigation(flow: _BrowseFlowState, *, notice: dict[str, str] | None 
             )
         else:
             notice = _i18n("此文件夹中没有会话。", "此資料夾中沒有對話。", "This folder is empty.")
+    flow.append_avatar_notice(blocks)
     if notice is not None:
         blocks.append({"type": "note", "text": notice["zh-Hans"], "text_i18n": notice})
     flow.rev += 1
@@ -3227,15 +3270,16 @@ class TelegramService:
         detail = _chat_detail(ctype, is_channel=is_channel, is_forum=is_forum)
         if username:
             detail = {lang: _single_line(f"{kind} · @{username}") for lang, kind in detail.items()}
-        return _BrowseChatInfo(
+        info = _BrowseChatInfo(
             cid,
             title,
             detail,
             is_channel=is_channel,
             is_supergroup=is_supergroup and not is_channel,
             is_forum=is_forum,
-            avatar_jpeg=forum.avatar(client, ctx, chat_obj),
         )
+        info.load_avatar(client, ctx, chat_obj)
+        return info
 
     def _fetch_sponsored_notes(
         self,
@@ -3326,6 +3370,7 @@ class TelegramService:
     ) -> dict[str, object]:
         flow.rev += 1
         blocks = flow.navigation()
+        flow.append_avatar_notice(blocks)
         # 赞助消息正文由 Telegram 提供。仅标题需要翻译，避免重复传输正文。
         if flow.sponsored_notes:
             heading = _i18n("官方赞助消息", "官方贊助訊息", "Sponsored messages")

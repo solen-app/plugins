@@ -54,12 +54,20 @@ def test_avatar_budget_is_measured_after_decoding() -> None:
     # Base64 中这两种长度占用的字符数相同，保留 JPEG 首尾标记以单独验证容量。
     start = b"\xff\xd8\xff"
     end = b"\xff\xd9"
-    padding = bytes(4096 - len(start) - len(end))
+    padding = bytes(64 * 1024 - len(start) - len(end))
     exact = base64.b64encode(start + padding + end).decode("ascii")
     over = base64.b64encode(start + padding + b"\0" + end).decode("ascii")
     assert len(exact) == len(over)
-    assert forum.jpeg_data(exact) == exact
+    assert forum.jpeg_data(exact, expected_size=64 * 1024) == exact
     assert forum.jpeg_data(over) is None
+
+
+def test_avatar_cache_size_change_requires_refresh() -> None:
+    raw = b"\xff\xd8\xff" + bytes(6000) + b"\xff\xd9"
+    image = base64.b64encode(raw).decode("ascii")
+    with pytest.raises(solen_plugin.PluginError, match="请刷新") as failure:
+        forum.jpeg_data(image, expected_size=len(raw) + 1)
+    assert failure.value.kind == "changed"
 
 
 def test_avatar_rejects_other_formats_and_invalid_base64() -> None:
