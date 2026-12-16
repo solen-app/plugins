@@ -1656,7 +1656,7 @@ class _BrowseChatInfo:
     detail: dict[str, str]
     is_channel: bool
     is_saved: bool = False
-    is_supergroup: bool = False
+    supergroup_id: int | None = None
     is_forum: bool = False
     avatar_jpeg: str | None = None
     avatar_error: str | None = None
@@ -1694,6 +1694,19 @@ SAVED_TITLE = _i18n("已保存的消息", "已儲存的訊息", "Saved Messages"
 REFRESH = _i18n("刷新", "重新整理", "Refresh")
 PREVIOUS = _i18n("上一页", "上一頁", "Previous")
 NEXT = _i18n("下一页", "下一頁", "Next")
+
+
+def _supergroup_info(
+    client: TdClient, ctx: solen_plugin.Context, group_id: int, *, is_channel: bool
+) -> dict[str, object]:
+    if group_id <= 0:
+        solen_plugin.fail("changed", "无法确认超级群编号，请刷新列表")
+    group = client.call({"@type": "getSupergroup", "supergroup_id": group_id}, ctx=ctx)
+    if group.get("id") != group_id:
+        solen_plugin.fail("changed", "无法确认超级群信息，请刷新列表")
+    if not is_channel and not isinstance(group.get("is_forum"), bool):
+        solen_plugin.fail("other", "无法确认群组是否包含话题，请刷新列表")
+    return group
 
 
 def _chat_detail(ctype: Mapping[str, object], *, is_channel: bool, is_forum: bool) -> dict[str, str]:
@@ -3079,7 +3092,7 @@ class TelegramService:
         if index is None:
             solen_plugin.fail("other", "未找到选中的会话，请刷新列表")
         chosen = flow.chats[index]
-        if chosen.is_supergroup:
+        if chosen.supergroup_id is not None:
             # 管理员可能在会话列表加载后启用或关闭话题。进入时重新读取成员关系和群组信息。
             current = self._browse_chat_info(client, ctx, chosen.chat_id, flow.folder)
             if current is None:
@@ -3257,13 +3270,7 @@ class TelegramService:
         sg_id = _as_int(ctype.get("supergroup_id"))
         is_forum = False
         if is_supergroup:
-            if sg_id <= 0:
-                solen_plugin.fail("changed", "无法确认超级群编号，请刷新列表")
-            group = client.call({"@type": "getSupergroup", "supergroup_id": sg_id}, ctx=ctx)
-            if group.get("id") != sg_id:
-                solen_plugin.fail("changed", "无法确认超级群信息，请刷新列表")
-            if not is_channel and not isinstance(group.get("is_forum"), bool):
-                solen_plugin.fail("other", "无法确认群组是否包含话题，请刷新列表")
+            group = _supergroup_info(client, ctx, sg_id, is_channel=is_channel)
             username = username or _chat_username(group)
             is_forum = not is_channel and group.get("is_forum") is True
         title = _single_line(_as_str(chat_obj.get("title")) or f"Chat {cid}")
@@ -3275,7 +3282,7 @@ class TelegramService:
             title,
             detail,
             is_channel=is_channel,
-            is_supergroup=is_supergroup and not is_channel,
+            supergroup_id=sg_id if is_supergroup and not is_channel else None,
             is_forum=is_forum,
         )
         info.load_avatar(client, ctx, chat_obj)
@@ -3336,9 +3343,24 @@ class TelegramService:
             MEDIA_TYPE_FILTERS[flow.media_type],
         )
         try:
-            return forum.messages(client, ctx, search, from_message_id)
+            messages, next_id = forum.messages(client, ctx, search, from_message_id)
+            # 群组关闭话题后，历史消息仍可能带话题标记。只在全群查询遇到标记时核对一次当前设置。
+            group_id = flow.selected.supergroup_id
+            if (
+                group_id is not None
+                and flow.topic is None
+                and any(
+                    _as_dict(msg.get("topic_id")).get("@type") == "messageTopicForum"
+                    or _as_dict(msg.get("content")).get("@type") == "messageForumTopicCreated"
+                    for msg in messages
+                )
+            ):
+                group = _supergroup_info(client, ctx, group_id, is_channel=False)
+                if group["is_forum"]:
+                    solen_plugin.fail("changed", "群组话题设置已更改，请刷新会话列表后重新选择话题")
         except TdCallError as err:
             raise map_td_error(err, account_id=ctx.account_id) from err
+        return messages, next_id
 
     def _build_browse_entries(
         self,
@@ -3348,13 +3370,6 @@ class TelegramService:
         entries: dict[str, ExtractedMedia] = {}
         chat = flow.selected
         for msg in messages:
-            # 普通群组的查询与话题开启可能并发。支持话题的机器人私聊不受群组设置约束。
-            if (
-                chat.is_supergroup
-                and flow.topic is None
-                and _as_dict(msg.get("topic_id")).get("@type") == "messageTopicForum"
-            ):
-                solen_plugin.fail("changed", "群组话题设置已更改，请刷新会话列表后重新选择话题")
             media = extract_media_from_message(msg)
             if media is None:
                 continue

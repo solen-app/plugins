@@ -1081,14 +1081,22 @@ def test_chat_opens_new_forum_without_loading_unscoped_history(tmp_path: Path) -
         pipe.close()
 
 
-def test_unscoped_forum_messages_are_rejected_only_in_supergroups(tmp_path: Path) -> None:
+@pytest.mark.parametrize("activate", [True, False])
+def test_group_topic_setting_can_change_while_loading_history(tmp_path: Path, *, activate: bool) -> None:
     fake = _forum_transport()
-    fake.handlers["getSupergroup"] = lambda _t, _r: {"@type": "supergroup", "id": 123, "is_forum": False}
-    fake.handlers["searchChatMessages"] = lambda _t, req: {
-        "@type": "foundChatMessages",
-        "messages": [{**_topic_message(1), "chat_id": req["chat_id"]}],
-        "next_from_message_id": 0,
-    }
+    group: dict[str, object] = {"@type": "supergroup", "id": 123, "is_forum": False}
+    fake.handlers["getSupergroup"] = lambda _t, _r: group
+
+    def search(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        if req["chat_id"] == FORUM_ID:
+            group["is_forum"] = activate
+        return {
+            "@type": "foundChatMessages",
+            "messages": [{**_topic_message(1), "chat_id": req["chat_id"]}],
+            "next_from_message_id": 0,
+        }
+
+    fake.handlers["searchChatMessages"] = search
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         initial = _browse_view(pipe)
@@ -1105,7 +1113,12 @@ def test_unscoped_forum_messages_are_rejected_only_in_supergroups(tmp_path: Path
                 "values": {"chat": str(FORUM_ID)},
             }
         )
-        assert _obj(pipe.recv_terminal(3)[0]["error"])["kind"] == "changed"
+        response = pipe.recv_terminal(3)[0]
+        if activate:
+            assert _obj(response["error"])["kind"] == "changed"
+        else:
+            history = _obj(_obj(response["ok"])["view"])
+            assert _ids(history, "preview") == [f"{FORUM_ID}:{1 << 20}"]
     finally:
         pipe.close()
 
