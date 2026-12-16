@@ -1427,10 +1427,19 @@ def test_request_proxy_survives_speed_control_and_invalid_switch_stops_client(tm
         assert _obj(pipe.recv_terminal(5)[0]["error"])["kind"] == "proxy"
         assert len(fake.sent_requests) == sent
 
-        pipe.send({"id": 6, "op": "control", "proxy": proxy})
-        assert "ok" in pipe.recv_terminal(6)[0]
-        pipe.send({"id": 7, **request, "proxy": ""})
-        assert "media" in _obj(pipe.recv_terminal(7)[0]["ok"])
+        # SDK 的调速帧还会附上被拒绝的代理，不能干扰已经按业务请求恢复的会话。
+        pipe.send({"id": 6, **request, "proxy": proxy})
+        assert "media" in _obj(pipe.recv_terminal(6)[0]["ok"])
+        assert fake.sent_requests[sent]["@type"] == "addProxy"
+        sent = len(fake.sent_requests)
+        pipe.send({"id": 7, "op": "control", "speed_limit": 2048})
+        assert "ok" in pipe.recv_terminal(7)[0]
+        assert len(fake.sent_requests) == sent
+
+        pipe.send({"id": 8, "op": "control", "proxy": proxy})
+        assert "ok" in pipe.recv_terminal(8)[0]
+        pipe.send({"id": 9, **request, "proxy": ""})
+        assert "media" in _obj(pipe.recv_terminal(9)[0]["ok"])
         assert fake.sent_requests[sent]["@type"] == "disableProxy"
     finally:
         pipe.close()

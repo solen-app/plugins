@@ -1568,7 +1568,7 @@ class TelegramService:
         self._session_role = "worker"
         self._route_lock = threading.Lock()
         self._proxy = ""
-        self._control_proxy: str | None = None
+        self._control_proxy = ""
         self._active_requests = 0
         self._last_request = 0
 
@@ -1595,9 +1595,9 @@ class TelegramService:
         with self._route_lock:
             if update.proxy == self._control_proxy:
                 return
-            self._control_proxy = None
-            self._set_proxy(update.proxy)
+            # SDK 即使在插件拒绝代理后也保留该值。它只表示最后收到的控制快照。
             self._control_proxy = update.proxy
+            self._set_proxy(update.proxy)
 
     def _set_proxy(self, proxy: str) -> None:
         with self._state_lock:
