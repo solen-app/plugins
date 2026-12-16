@@ -9,11 +9,11 @@
     "en": "Telegram (Unofficial)"
   },
   "version": "0.1.1",
-  "description": "粘贴消息链接，或从频道、会话和「已保存的消息」中选取视频、图片与文件。支持断点续传。",
+  "description": "粘贴消息链接，或按文件夹浏览频道与会话。在「已保存的消息」中选取发给自己的文件。支持断点续传。",
   "description_i18n": {
-    "zh-Hans": "粘贴消息链接，或从频道、会话和「已保存的消息」中选取视频、图片与文件。支持断点续传。",
-    "zh-Hant": "貼上訊息連結，或從頻道、對話和「已儲存的訊息」中選取影片、圖片與檔案。支援斷點續傳。",
-    "en": "Paste a message link or pick videos, photos and files from chats, channels or Saved Messages. Resume interrupted downloads."
+    "zh-Hans": "粘贴消息链接，或按文件夹浏览频道与会话。在「已保存的消息」中选取发给自己的文件。支持断点续传。",
+    "zh-Hant": "貼上訊息連結，或按資料夾瀏覽頻道與對話。在「已儲存的訊息」中選取傳給自己的檔案。支援斷點續傳。",
+    "en": "Paste a message link, browse chats by folder or open Saved Messages for files you sent to yourself. Resume interrupted downloads."
   },
   "author": "solen",
   "entry": "main.py",

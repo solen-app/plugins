@@ -67,12 +67,14 @@ class FakeTdTransport:
     _params_ready: bool = False
     _pre_params_queue: list[tuple[int, dict[str, object]]] = field(default_factory=list)
     _auth_state_type: str = ""
+    _saved_chat_ready: bool = False
 
     def create_client_id(self) -> int:
         """创建模拟客户端编号并推送初始 `WaitTdlibParameters` 事件。"""
         self.created_clients += 1
         self._client_id = self.created_clients
         self._params_ready = False
+        self._saved_chat_ready = False
         self._pre_params_queue.clear()
         self._auth_state_type = ""
         self.push_event(
@@ -113,7 +115,26 @@ class FakeTdTransport:
         for q_cid, q_req in queued:
             self._dispatch_request(q_cid, q_req)
 
-    def _check_auth_precondition(self, req_type: str) -> dict[str, object] | None:
+    def _local_response(self, req_type: str, req: dict[str, object]) -> dict[str, object] | None:
+        if (
+            req_type == "createPrivateChat"
+            and req_type not in self.handlers
+            and req.get("user_id") == SAVED_USER_ID
+            and req.get("force") is True
+        ):
+            self._saved_chat_ready = True
+            return {
+                "@type": "chat",
+                "id": SAVED_USER_ID,
+                "type": {"@type": "chatTypePrivate", "user_id": SAVED_USER_ID},
+            }
+        if (
+            req_type in {"getMessage", "getChatHistory", "searchChatMessages"}
+            and req.get("chat_id") == SAVED_USER_ID
+            and not self._saved_chat_ready
+        ):
+            return {"@type": "error", "code": 400, "message": "Chat not found"}
+
         required_state = {
             "requestQrCodeAuthentication": "authorizationStateWaitPhoneNumber",
             "setAuthenticationPhoneNumber": "authorizationStateWaitPhoneNumber",
@@ -148,9 +169,9 @@ class FakeTdTransport:
                 wire["@extra"] = extra
             self._inbox.put(json.dumps(wire, ensure_ascii=False).encode("utf-8"))
 
-        precond_err = self._check_auth_precondition(req_type)
-        if precond_err is not None:
-            reply(precond_err)
+        local = self._local_response(req_type, req)
+        if local is not None:
+            reply(local)
             return
 
         custom = self.handlers.get(req_type)
@@ -886,6 +907,184 @@ def test_resolve_public_private_document_forbidden_and_protected_toggle(tmp_path
         pipe_allow.recv_terminal(2)
     finally:
         pipe_allow.close()
+
+
+def _browse_view(
+    pipe: _LivePipe, view: dict[str, object] | None = None, action: str = "", **values: str
+) -> dict[str, object]:
+    frame: dict[str, object] = {"op": "browse", "flow": "folders", "event": "open", "entry": "channels"}
+    req_id = 1
+    if view is not None:
+        req_id = int(str(view["rev"])) + 1
+        button = next(a for a in _items(view["actions"]) if a["id"] == action)
+        defaults = {
+            str(field["key"]): field["value"]
+            for block in _items(view["blocks"])
+            for field in (_items(block["fields"]) if block["type"] == "form" else [block])
+            if "key" in field
+        }
+        defaults.update(values)
+        frame = {
+            "op": "browse",
+            "flow": "folders",
+            "event": "submit",
+            "rev": view["rev"],
+            "action": action,
+            "values": {str(k): defaults[str(k)] for k in as_list(button["send"])},
+        }
+    pipe.send({"id": req_id, **frame})
+    result = _obj(_obj(pipe.recv_terminal(req_id)[0]["ok"])["view"])
+    for block in _items(result["blocks"]):
+        if block["type"] == "list":
+            assert block["value"] in [item["id"] for item in _items(block["items"])]
+    return result
+
+
+def _folder_update(*folders: tuple[int, str], position: int = 0) -> dict[str, object]:
+    return {
+        "@type": "updateChatFolders",
+        "chat_folders": [
+            {
+                "@type": "chatFolderInfo",
+                "id": key,
+                "name": {"@type": "chatFolderName", "text": {"@type": "formattedText", "text": name, "entities": []}},
+            }
+            for key, name in folders
+        ],
+        "main_chat_list_position": position,
+        "are_tags_enabled": False,
+    }
+
+
+def _ids(view: dict[str, object]) -> list[str]:
+    return [
+        str(item["id"])
+        for block in _items(view["blocks"])
+        if block["type"] == "list"
+        for item in _items(block["items"])
+    ]
+
+
+def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    update = _folder_update((9, "🗂 工作"), (8, "🗂 工作"), position=1)
+    fake.handlers["getCurrentState"] = lambda _t, _r: {
+        "@type": "updates",
+        "updates": [{"@type": "updateOption", "value": "a" * 300_000}, update],
+    }
+    fake.handlers["searchChatMessages"] = lambda _t, _r: {"@type": "foundChatMessages", "messages": []}
+
+    def chats(_t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        group = _obj(req["chat_list"])
+        if group == {"@type": "chatListMain"}:
+            ids = [SAVED_USER_ID, 200]
+        elif group == {"@type": "chatListArchive"}:
+            ids = [300]
+        elif group == {"@type": "chatListFolder", "chat_folder_id": 9}:
+            ids = list(range(110, 132))
+        elif group == {"@type": "chatListFolder", "chat_folder_id": 8}:
+            ids = []
+        else:
+            return {"@type": "error", "code": 400, "message": "Chat list not found"}
+        return {"@type": "chats", "chat_ids": ids[: int(str(req["limit"]))]}
+
+    fake.handlers["getChats"] = chats
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        main = _browse_view(pipe)
+        assert _ids(main) == ["7001", "200"]
+        folders = _browse_view(pipe, main, "folders", keyword="report")
+        assert _ids(folders) == ["9", "main", "8", "archive"]
+        empty = _browse_view(pipe, folders, "open_folder", folder="8")
+        assert not _ids(empty)
+        assert all(a["id"] != "open_chat" for a in _items(empty["actions"]))
+        archived = _browse_view(pipe, _browse_view(pipe, empty, "folders"), "open_folder", folder="archive")
+        assert _ids(archived) == ["300"]
+        page_one = _browse_view(pipe, _browse_view(pipe, archived, "folders"), "open_folder", folder="9")
+        assert "🗂 工作" in str(page_one["title"])
+        page_two = _browse_view(pipe, page_one, "next_chats")
+        assert _ids(page_one) + _ids(page_two) == [str(cid) for cid in range(110, 132)]
+        results = _browse_view(pipe, page_two, "open_chat", chat="131")
+        assert "report" in str(results["blocks"])
+        back = _browse_view(pipe, results, "back_chats")
+        assert _ids(back) == _ids(page_two)
+        assert _items(back["blocks"])[0]["value"] == "131"
+        assert _ids(_browse_view(pipe, back, "prev_chats")) == _ids(page_one)
+    finally:
+        pipe.close()
+
+
+def test_refresh_accepts_late_folders_and_removed_folder_requires_new_selection(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getCurrentState"] = lambda _t, _r: {"@type": "updates", "updates": []}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+
+    def while_refreshing(t: FakeTdTransport, _req: dict[str, object]) -> dict[str, object]:
+        t.push_event(_folder_update((9, "🌏 News")))
+        return {"@type": "updates", "updates": [_folder_update((8, "Old"))]}
+
+    def remove_folder(t: FakeTdTransport, _req: dict[str, object]) -> dict[str, object]:
+        t.push_event(_folder_update())
+        return {"@type": "chats", "chat_ids": []}
+
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        initial = _browse_view(pipe, _browse_view(pipe), "folders")
+        assert _ids(initial) == ["main", "archive"]
+        fake.handlers["getCurrentState"] = while_refreshing
+        updated = _browse_view(pipe, initial, "folders")
+        assert _ids(updated) == ["main", "9", "archive"]
+        fake.handlers["getChats"] = remove_folder
+        removed = _browse_view(pipe, updated, "open_folder", folder="9")
+        assert "文件夹已移除" in str(removed["blocks"])
+        assert _ids(removed) == ["main", "archive"]
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("request_type", ["getChats", "getChat", "getCurrentState"])
+def test_folder_errors_are_not_empty_results(tmp_path: Path, request_type: str) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [123]}
+    fake.handlers[request_type] = lambda _t, _r: {"@type": "error", "code": 500, "message": "NETWORK_UNAVAILABLE"}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        request: dict[str, object] = {"id": 1, "op": "browse", "flow": "folders", "event": "open", "entry": "channels"}
+        if request_type == "getCurrentState":
+            start = _browse_view(pipe)
+            request = {
+                "id": 2,
+                "op": "browse",
+                "flow": "folders",
+                "event": "submit",
+                "rev": start["rev"],
+                "action": "folders",
+                "values": {},
+            }
+        pipe.send(request)
+        assert _obj(pipe.recv_terminal(int(str(request["id"])))[0]["error"])["kind"] == "network"
+    finally:
+        pipe.close()
+
+
+def test_saved_history_in_new_database_and_wrong_account_chat(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    fake.handlers["getChatHistory"] = lambda _t, _r: {"@type": "messages", "messages": []}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        history = _browse_view(pipe, _browse_view(pipe), "open_chat", media_type="all")
+        assert "发给自己的文件" in str(history["blocks"])
+        assert not _ids(history)
+        fake.handlers["createPrivateChat"] = lambda _t, _r: {
+            "@type": "chat",
+            "id": SAVED_USER_ID,
+            "type": {"@type": "chatTypePrivate", "user_id": 888},
+        }
+        pipe.send({"id": 3, "op": "browse", "flow": "saved", "event": "open", "entry": "saved"})
+        assert _obj(pipe.recv_terminal(3)[0]["error"])["kind"] == "changed"
+    finally:
+        pipe.close()
 
 
 def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_path: Path) -> None:

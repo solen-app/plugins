@@ -706,6 +706,9 @@ class TdClient:
         self._auth_cond = threading.Condition()
         self._auth_state: dict[str, object] = {}
 
+        self._folders_lock = threading.Lock()
+        self._folders_update: dict[str, object] | None = None
+
         self._file_cond = threading.Condition()
         self._files: dict[int, dict[str, object]] = {}
 
@@ -880,6 +883,34 @@ class TdClient:
             extra, waiter = self._send_call(request, ctx=ctx)
         return self._await_call(request.get("@type"), extra, waiter, timeout=timeout, ctx=ctx)
 
+    def folder_state(self, ctx: solen_plugin.Context) -> dict[str, object] | None:
+        """文件夹按账号完整替换。首次打开时可能尚未收到推送，读取一次状态快照。"""
+        with self._folders_lock:
+            if self._folders_update is not None:
+                return self._folders_update
+        state = self.call({"@type": "getCurrentState"}, ctx=ctx)
+        if not isinstance(state.get("updates"), list):
+            solen_plugin.fail("other", "Telegram 未返回当前会话状态，请刷新文件夹")
+        updates = (_as_dict(item) for item in reversed(_as_list(state["updates"])))
+        snapshot = next((u for u in updates if u.get("@type") == "updateChatFolders"), None)
+        with self._folders_lock:
+            # 查询期间可能收到更新，过期快照不能覆盖新分组。
+            if self._folders_update is None:
+                self._folders_update = snapshot
+            return self._folders_update
+
+    def ensure_saved_chat(self, chat_id: int, ctx: solen_plugin.Context) -> None:
+        """已核对账号的本人私聊在新数据库中可能尚未建立，先在本地初始化再读取消息。"""
+        if str(chat_id) != ctx.account_id:
+            return
+        try:
+            chat = self.call({"@type": "createPrivateChat", "user_id": chat_id, "force": True}, ctx=ctx)
+        except TdCallError as err:
+            raise map_td_error(err, account_id=ctx.account_id) from err
+        kind = _as_dict(chat.get("type"))
+        if chat.get("id") != chat_id or kind.get("@type") != "chatTypePrivate" or kind.get("user_id") != chat_id:
+            solen_plugin.fail("changed", "无法确认当前账号的「已保存的消息」会话，请重新登录")
+
     def wait_auth_not_in(self, excluded: set[str], *, timeout: float) -> dict[str, object]:
         """等待 `authorizationState` 离开 `excluded` 集合或超时。"""
         deadline = time.monotonic() + timeout
@@ -1025,6 +1056,9 @@ class TdClient:
                 with self._auth_cond:
                     self._auth_state = state
                     self._auth_cond.notify_all()
+        elif ev_type == "updateChatFolders":
+            with self._folders_lock:
+                self._folders_update = event
         elif ev_type == "updateFile":
             file_obj = _as_dict(event.get("file"))
             fid = _as_int(file_obj.get("id"))
@@ -1542,11 +1576,46 @@ def _login_error_note(message: dict[str, str]) -> dict[str, object]:
     return {"type": "note", "text": message["zh-Hans"], "text_i18n": message, "tone": "error"}
 
 
+def _chat_folders(update: dict[str, object] | None) -> dict[str, dict[str, str]]:
+    custom: dict[str, dict[str, str]] = {}
+    position = 0
+    if update is not None:
+        if not isinstance(update.get("chat_folders"), list):
+            solen_plugin.fail("other", "Telegram 未返回文件夹列表，请刷新")
+        for item in _as_list(update["chat_folders"]):
+            folder = _as_dict(item)
+            key = _as_int(folder.get("id"))
+            formatted = _as_dict(_as_dict(folder.get("name")).get("text"))
+            title = _single_line(_as_str(formatted.get("text")), fallback="")
+            if key <= 0 or str(key) in custom or not title:
+                solen_plugin.fail("other", "Telegram 文件夹信息不完整，请刷新")
+            custom[str(key)] = _i18n(title, title, title)
+        position = _as_int(update.get("main_chat_list_position"))
+    if len(custom) + 2 > MAX_LIST_ITEMS or not 0 <= position <= len(custom):
+        solen_plugin.fail("other", "Telegram 文件夹数量或顺序异常，请刷新")
+    ordered = list(custom.items())
+    ordered.insert(position, ("main", _i18n("主列表", "主要清單", "Main chats")))
+    ordered.append(("archive", _i18n("已归档", "已封存", "Archived chats")))
+    return dict(ordered)
+
+
+def _chat_list(key: str) -> dict[str, object]:
+    if key == "main":
+        return {"@type": "chatListMain"}
+    if key == "archive":
+        return {"@type": "chatListArchive"}
+    return {"@type": "chatListFolder", "chat_folder_id": int(key)}
+
+
+def _browse_action(key: str, label: dict[str, str], send: list[str]) -> dict[str, object]:
+    return {"id": key, "label": label["zh-Hans"], "label_i18n": label, "send": send}
+
+
 @dataclass
 class _BrowseChatInfo:
     chat_id: int
     title: str
-    detail: str
+    detail: dict[str, str]
     is_channel: bool
     is_saved: bool = False
 
@@ -1555,6 +1624,10 @@ class _BrowseChatInfo:
 class _BrowseFlowState:
     rev: int = 0
     step: str = "chats"
+    folders: dict[str, dict[str, str]] = field(default_factory=lambda: _chat_folders(None))
+    folder: str = "main"
+    chat_page: int = 0
+    more_chats: bool = False
     chats: list[_BrowseChatInfo] = field(default_factory=list)
     chat_id: int = 0
     chat_title: str = ""
@@ -1567,6 +1640,29 @@ class _BrowseFlowState:
     next_from_id: int = 0
     entries: dict[str, ExtractedMedia] = field(default_factory=dict)
     sponsored_notes: list[dict[str, object]] = field(default_factory=list)
+
+    def apply_filters(self, values: Mapping[str, object]) -> None:
+        """在会话页与媒体页之间保留筛选条件，只有会话页能设置每页数量。"""
+        self.media_type = _normalize_media_type(_as_str(values.get("media_type")))
+        self.keyword = _as_str(values.get("keyword")).strip()
+        if "page_size" in values:
+            self.page_size = _normalize_page_size(values.get("page_size"))
+
+    def chat_destination(self, action: str, values: Mapping[str, object]) -> tuple[str, int]:
+        """仅允许打开当前视图列出的分组和相邻页。"""
+        if action == "open_folder":
+            key = _as_str(values.get("folder"))
+            if self.step != "folders" or key not in self.folders:
+                solen_plugin.fail("other", "请重新选择文件夹")
+            return key, 0
+        if action == "next_chats" and self.step == "chats" and self.more_chats:
+            return self.folder, self.chat_page + 1
+        if action == "prev_chats" and self.step == "chats" and self.chat_page > 0:
+            return self.folder, self.chat_page - 1
+        if action in {"folders", "back_chats"}:
+            return self.folder, self.chat_page
+        msg = f"未知的 browse 动作：{action}"
+        raise solen_plugin.PluginError(ERR_OTHER, msg)
 
 
 class TelegramService:
@@ -2479,24 +2575,11 @@ class TelegramService:
         if not chat_id or (not link.is_import and not _is_channel_number(-CHANNEL_BASE - chat_id)):
             solen_plugin.fail("unavailable", "无法确认消息所属的频道或超级群，请在插件中选择会话")
         if not message:
+            client.ensure_saved_chat(chat_id, ctx)
             message = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": link.message_id}, ctx=ctx)
         if message.get("chat_id") != chat_id or message.get("id") != link.message_id:
             solen_plugin.fail("changed", "返回的会话或消息编号不匹配，请重新选择媒体")
         return chat_id, message
-
-    def _fetch_chat_safe(
-        self,
-        client: TdClient,
-        chat_id: int,
-        *,
-        ctx: solen_plugin.Context | None = None,
-    ) -> dict[str, object]:
-        if chat_id == 0:
-            return {}
-        try:
-            return client.call({"@type": "getChat", "chat_id": chat_id}, ctx=ctx)
-        except TdCallError:
-            return {}
 
     def _enforce_protected_policy(
         self,
@@ -2568,8 +2651,7 @@ class TelegramService:
             flow.is_channel = False
             return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
 
-        flow.chats = self._list_browse_chats(client, ctx)
-        return self._render_chat_picker(flow)
+        return self._navigate_chats(client, ctx, flow, req)
 
     def _browse_submit(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
         flow = self._require_browse_flow(flow_id, req)
@@ -2585,12 +2667,7 @@ class TelegramService:
             return self._browse_next_page(client, ctx, flow)
         if action == "import_page":
             return self._browse_import_page(ctx, flow, flow_id, values)
-        if action == "back_chats":
-            if not flow.chats:
-                flow.chats = self._list_browse_chats(client, ctx)
-            return self._render_chat_picker(flow)
-        msg = f"未知的 browse 动作：{action}"
-        raise solen_plugin.PluginError(ERR_OTHER, msg)
+        return self._navigate_chats(client, ctx, flow, req)
 
     def _require_browse_flow(self, flow_id: str, req: Mapping[str, object]) -> _BrowseFlowState:
         with self._state_lock:
@@ -2609,10 +2686,7 @@ class TelegramService:
         flow: _BrowseFlowState,
         values: Mapping[str, object],
     ) -> dict[str, object]:
-        flow.media_type = _normalize_media_type(_as_str(values.get("media_type")))
-        flow.keyword = _as_str(values.get("keyword")).strip()
-        if "page_size" in values:
-            flow.page_size = _normalize_page_size(values.get("page_size"))
+        flow.apply_filters(values)
         return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
 
     def _browse_next_page(
@@ -2682,75 +2756,86 @@ class TelegramService:
         flow.chat_title = chosen.title
         flow.is_saved = chosen.is_saved
         flow.is_channel = chosen.is_channel
-        flow.media_type = _normalize_media_type(_as_str(values.get("media_type")))
-        flow.keyword = _as_str(values.get("keyword")).strip()
-        flow.page_size = _normalize_page_size(values.get("page_size"))
+        flow.apply_filters(values)
         return self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
 
-    def _list_browse_chats(self, client: TdClient, ctx: solen_plugin.Context) -> list[_BrowseChatInfo]:
-        me = self._get_me(client, ctx.account_id, ctx=ctx)
-        my_id = _as_int(me.get("id"))
-        chats: list[_BrowseChatInfo] = []
-        seen: set[int] = set()
-        if my_id > 0:
-            chats.append(
-                _BrowseChatInfo(
-                    chat_id=my_id,
-                    title="已保存的消息",
-                    detail="Saved Messages",
-                    is_channel=False,
-                    is_saved=True,
-                )
-            )
-            seen.add(my_id)
-
-        with contextlib.suppress(TdCallError):
-            client.call({"@type": "loadChats", "limit": MAX_LIST_ITEMS}, ctx=ctx)
+    def _navigate_chats(
+        self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState, req: Mapping[str, object]
+    ) -> dict[str, object]:
+        action = "back_chats" if req.get("event") == "open" else _as_str(req.get("action"))
+        values = _as_dict(req.get("values"))
+        key, page = flow.chat_destination(action, values)
+        if "chat" in values:
+            flow.chat_id = _as_int(values["chat"])
+            flow.apply_filters(values)
+        custom = key not in {"main", "archive"}
         try:
-            res = client.call({"@type": "getChats", "limit": MAX_LIST_ITEMS}, ctx=ctx)
+            if action == "folders" or custom:
+                flow.folders = _chat_folders(client.folder_state(ctx))
+                if action == "folders" or key not in flow.folders:
+                    return self._render_folder_picker(flow, removed=key not in flow.folders)
+            self._load_chat_list(client, ctx, flow, key=key, page=page)
+            if custom:
+                # 加载会话期间，另一台设备可能已经改名或删除了文件夹。
+                flow.folders = _chat_folders(client.folder_state(ctx))
+                if key not in flow.folders:
+                    return self._render_folder_picker(flow, removed=True)
         except TdCallError as err:
             raise map_td_error(err, account_id=ctx.account_id) from err
+        return self._render_chat_picker(flow)
 
-        for raw_cid in _as_list(res.get("chat_ids")):
-            cid = _as_int(raw_cid)
-            if cid == 0 or cid in seen or len(chats) >= MAX_LIST_ITEMS:
-                continue
-            seen.add(cid)
-            chat_obj = self._fetch_chat_safe(client, cid, ctx=ctx)
-            if not chat_obj:
-                continue
-            ctype = _as_dict(chat_obj.get("type"))
-            type_name = _as_str(ctype.get("@type"))
-            is_channel = type_name == "chatTypeSupergroup" and bool(ctype.get("is_channel", False))
-            username = _chat_username(chat_obj)
-            if not username and type_name == "chatTypeSupergroup":
-                sg_id = _as_int(ctype.get("supergroup_id"))
-                if sg_id > 0:
-                    username = self._fetch_supergroup_username(client, sg_id, ctx=ctx)
-            title = _single_line(_as_str(chat_obj.get("title")) or f"Chat {cid}", MAX_LABEL_BYTES)
-            kind_detail = "频道" if is_channel else ("超级群" if type_name == "chatTypeSupergroup" else "对话")
-            detail = f"{kind_detail} · @{username}" if username else kind_detail
-            chats.append(
-                _BrowseChatInfo(
-                    chat_id=cid,
-                    title=title,
-                    detail=_single_line(detail, MAX_LABEL_BYTES),
-                    is_channel=is_channel,
-                )
+    def _load_chat_list(
+        self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState, *, key: str, page: int
+    ) -> None:
+        # getChats 按文件夹获取前 N 个会话，额外取一个判断是否能继续翻页。
+        limit = (page + 1) * DEFAULT_PAGE_SIZE + 1
+        res = client.call({"@type": "getChats", "chat_list": _chat_list(key), "limit": limit}, ctx=ctx)
+        if not isinstance(res.get("chat_ids"), list):
+            solen_plugin.fail("other", "Telegram 未返回会话列表，请刷新")
+        my_id = _as_int(ctx.account_id)
+        ids = [my_id] if key == "main" else []
+        ids.extend(_as_int(cid) for cid in _as_list(res["chat_ids"]))
+        if not my_id or 0 in ids:
+            solen_plugin.fail("other", "Telegram 会话编号无效，请刷新")
+        ids = list(dict.fromkeys(ids))
+        # 两次查询之间会话可能被移出文件夹。
+        page = min(page, max(0, len(ids) - 1) // DEFAULT_PAGE_SIZE)
+        start = page * DEFAULT_PAGE_SIZE
+        stop = start + DEFAULT_PAGE_SIZE
+        flow.chats = [self._browse_chat_info(client, ctx, cid) for cid in ids[start:stop]]
+        flow.folder = key
+        flow.chat_page = page
+        flow.more_chats = len(ids) > stop
+
+    def _browse_chat_info(self, client: TdClient, ctx: solen_plugin.Context, cid: int) -> _BrowseChatInfo:
+        if str(cid) == ctx.account_id:
+            return _BrowseChatInfo(
+                cid,
+                "已保存的消息",
+                _i18n("发给自己的文件", "傳給自己的檔案", "Files you sent to yourself"),
+                is_channel=False,
+                is_saved=True,
             )
-        return chats
-
-    def _fetch_supergroup_username(
-        self,
-        client: TdClient,
-        supergroup_id: int,
-        *,
-        ctx: solen_plugin.Context | None = None,
-    ) -> str | None:
-        with contextlib.suppress(TdCallError):
-            sg = client.call({"@type": "getSupergroup", "supergroup_id": supergroup_id}, ctx=ctx)
-            return _chat_username(sg)
-        return None
+        chat_obj = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
+        if chat_obj.get("id") != cid:
+            solen_plugin.fail("changed", "Telegram 会话已变更，请刷新列表")
+        ctype = _as_dict(chat_obj.get("type"))
+        is_supergroup = ctype.get("@type") == "chatTypeSupergroup"
+        is_channel = is_supergroup and bool(ctype.get("is_channel"))
+        username = _chat_username(chat_obj)
+        sg_id = _as_int(ctype.get("supergroup_id"))
+        if not username and is_supergroup and sg_id > 0:
+            username = _chat_username(client.call({"@type": "getSupergroup", "supergroup_id": sg_id}, ctx=ctx))
+        title = _single_line(_as_str(chat_obj.get("title")) or f"Chat {cid}")
+        if is_channel:
+            detail = _i18n("频道", "頻道", "Channel")
+        elif is_supergroup:
+            detail = _i18n("超级群", "超級群組", "Supergroup")
+        else:
+            detail = _i18n("会话", "對話", "Chat")
+        if username:
+            detail = {lang: _single_line(f"{kind} · @{username}") for lang, kind in detail.items()}
+        return _BrowseChatInfo(cid, title, detail, is_channel=is_channel)
 
     def _fetch_sponsored_notes(
         self,
@@ -2805,6 +2890,7 @@ class TelegramService:
         from_message_id: int,
     ) -> tuple[list[dict[str, object]], int]:
         filter_name = MEDIA_TYPE_FILTERS.get(flow.media_type, "searchMessagesFilterVideo")
+        client.ensure_saved_chat(flow.chat_id, ctx)
         use_history = filter_name == "searchMessagesFilterEmpty" and not flow.keyword
         try:
             if use_history:
@@ -2859,6 +2945,43 @@ class TelegramService:
             entries[f"{flow.chat_id}:{mid}"] = media
         return entries
 
+    def _render_folder_picker(self, flow: _BrowseFlowState, *, removed: bool) -> dict[str, object]:
+        flow.rev += 1
+        flow.step = "folders"
+        blocks: list[dict[str, object]] = []
+        if removed:
+            notice = _i18n(
+                "文件夹已移除，请重新选择。", "資料夾已移除，請重新選擇。", "This folder was removed. Choose another."
+            )
+            blocks.append({"type": "note", "text": notice["zh-Hans"], "text_i18n": notice})
+        blocks.append(
+            {
+                "type": "list",
+                "key": "folder",
+                "label": "选择文件夹",
+                "label_i18n": _i18n("选择文件夹", "選擇資料夾", "Choose a folder"),
+                "items": [
+                    {"id": key, "title": label["zh-Hans"], "title_i18n": label} for key, label in flow.folders.items()
+                ],
+                "value": flow.folder if flow.folder in flow.folders else "main",
+            }
+        )
+        actions = [
+            _browse_action("open_folder", _i18n("打开文件夹", "開啟資料夾", "Open folder"), ["folder"]),
+            _browse_action("folders", _i18n("刷新", "重新整理", "Refresh"), []),
+        ]
+        if flow.folder in flow.folders:
+            actions.append(_browse_action("back_chats", _i18n("返回会话", "返回對話", "Back to chats"), []))
+        return {
+            "view": {
+                "rev": flow.rev,
+                "title": "Telegram 文件夹",
+                "title_i18n": _i18n("Telegram 文件夹", "Telegram 資料夾", "Telegram folders"),
+                "blocks": blocks,
+                "actions": actions,
+            }
+        }
+
     def _render_chat_picker(self, flow: _BrowseFlowState) -> dict[str, object]:
         flow.rev += 1
         flow.step = "chats"
@@ -2866,16 +2989,23 @@ class TelegramService:
             {
                 "id": str(chat.chat_id),
                 "title": chat.title,
+                "detail": chat.detail["zh-Hans"],
+                "detail_i18n": chat.detail,
                 **(
-                    {"title_i18n": _i18n("已保存的消息", "已儲存的訊息", "Saved Messages")}
+                    {
+                        "title_i18n": _i18n("已保存的消息", "已儲存的訊息", "Saved Messages"),
+                    }
                     if chat.is_saved
-                    else {"detail": chat.detail}
+                    else {}
                 ),
             }
-            for chat in flow.chats[:MAX_LIST_ITEMS]
+            for chat in flow.chats
         ]
         blocks: list[dict[str, object]] = []
+        actions: list[dict[str, object]] = []
+        send: list[str] = []
         if list_items:
+            selected = next((item["id"] for item in list_items if item["id"] == str(flow.chat_id)), list_items[0]["id"])
             blocks.append(
                 {
                     "type": "list",
@@ -2883,48 +3013,34 @@ class TelegramService:
                     "label": "选择频道或会话",
                     "label_i18n": _i18n("选择频道或会话", "選擇頻道或對話", "Select chat or channel"),
                     "items": list_items,
-                    "value": str(flow.chat_id) if flow.chat_id else list_items[0]["id"],
+                    "value": selected,
                 }
             )
             blocks.append({"type": "form", "fields": _filter_form_fields(flow, include_page_size=True)})
-            actions: list[dict[str, object]] = [
-                {
-                    "id": "open_chat",
-                    "label": "查找媒体",
-                    "label_i18n": _i18n("查找媒体", "查找媒體", "Find media"),
-                    "send": ["chat", "media_type", "keyword", "page_size"],
-                }
-            ]
+            send = ["chat", "media_type", "keyword", "page_size"]
+            actions.append(_browse_action("open_chat", _i18n("查找媒体", "查找媒體", "Find media"), send))
         else:
-            blocks.append(
-                {
-                    "type": "note",
-                    "tone": "error",
-                    "text": "当前账号下未找到可浏览的频道或会话。",
-                    "text_i18n": _i18n(
-                        "当前账号下未找到可浏览的频道或会话。",
-                        "目前帳號下找不到可瀏覽的頻道或對話。",
-                        "No browsable chats or channels were found for this account.",
-                    ),
-                }
-            )
-            actions = [
-                {
-                    "id": "back_chats",
-                    "label": "刷新列表",
-                    "label_i18n": _i18n("刷新列表", "重新整理清單", "Refresh"),
-                    "send": [],
-                }
-            ]
+            note = _i18n("此文件夹中没有会话。", "此資料夾中沒有對話。", "This folder is empty.")
+            blocks.append({"type": "note", "text": note["zh-Hans"], "text_i18n": note})
+        actions.append(_browse_action("folders", _i18n("文件夹", "資料夾", "Folders"), send))
+        if flow.chat_page:
+            actions.append(_browse_action("prev_chats", _i18n("上一页", "上一頁", "Previous"), send))
+        else:
+            actions.append(_browse_action("back_chats", _i18n("刷新", "重新整理", "Refresh"), send))
+        if flow.more_chats:
+            actions.append(_browse_action("next_chats", _i18n("下一页", "下一頁", "Next"), send))
+        page = flow.chat_page + 1
+        name = flow.folders[flow.folder]
+        title = _i18n(
+            _single_line(f"{name['zh-Hans']} · 第 {page} 页"),
+            _single_line(f"{name['zh-Hant']} · 第 {page} 頁"),
+            _single_line(f"{name['en']} · Page {page}"),
+        )
         return {
             "view": {
                 "rev": flow.rev,
-                "title": "浏览 Telegram 频道与会话",
-                "title_i18n": _i18n(
-                    "浏览 Telegram 频道与会话",
-                    "瀏覽 Telegram 頻道與對話",
-                    "Browse Telegram chats & channels",
-                ),
+                "title": title["zh-Hans"],
+                "title_i18n": title,
                 "blocks": blocks,
                 "actions": actions,
             }
@@ -2952,6 +3068,10 @@ class TelegramService:
         summary_hans = f"第 {flow.page_num} 页 · {count} 条媒体"
         summary_hant = f"第 {flow.page_num} 頁 · {count} 則媒體"
         summary_en = f"Page {flow.page_num} · {count} media {'item' if count == 1 else 'items'}"
+        if flow.is_saved:
+            summary_hans = f"发给自己的文件 · {summary_hans}"
+            summary_hant = f"傳給自己的檔案 · {summary_hant}"
+            summary_en = f"Files you sent to yourself · {summary_en}"
         blocks.append(
             {
                 "type": "note",
@@ -2984,7 +3104,6 @@ class TelegramService:
             blocks.append(
                 {
                     "type": "note",
-                    "tone": "error",
                     "text": "当前筛选条件下未找到可下载的媒体，可调整类型或关键词后重新筛选。",
                     "text_i18n": _i18n(
                         "当前筛选条件下未找到可下载的媒体，可调整类型或关键词后重新筛选。",
@@ -3295,6 +3414,7 @@ class TelegramService:
         if url.startswith(BROWSE_PREFIX):
             _parse_browse_link(url, ctx, media_id, _as_str(req.get("format_id")))
         chat_id, message_id = _parse_media_id(media_id)
+        client.ensure_saved_chat(chat_id, ctx)
         with contextlib.suppress(Exception):
             msg = client.call(
                 {"@type": "getMessage", "chat_id": chat_id, "message_id": message_id},
