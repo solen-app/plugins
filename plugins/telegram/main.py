@@ -1691,6 +1691,7 @@ class _BrowseChatInfo:
 
 
 SAVED_TITLE = _i18n("已保存的消息", "已儲存的訊息", "Saved Messages")
+DEFAULT_TOPIC_LABEL = _i18n("默认话题", "預設話題", "Default topic")
 REFRESH = _i18n("刷新", "重新整理", "Refresh")
 PREVIOUS = _i18n("上一页", "上一頁", "Previous")
 NEXT = _i18n("下一页", "下一頁", "Next")
@@ -1966,8 +1967,8 @@ def _topic_block(pages: list[forum.Page]) -> dict[str, object]:
     for title, topic in zip(titles, pages[-1].topics, strict=True):
         item: dict[str, object] = {"id": str(topic.id), "title": title}
         flags: list[dict[str, str]] = []
-        if topic.is_general:
-            flags.append(_i18n("常规", "一般", "General"))
+        if topic.is_general and all(title.casefold() != text.casefold() for text in DEFAULT_TOPIC_LABEL.values()):
+            flags.append(DEFAULT_TOPIC_LABEL)
         if topic.is_closed:
             flags.append(_i18n("已关闭", "已關閉", "Closed"))
         if topic.is_hidden:

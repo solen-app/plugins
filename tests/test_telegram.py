@@ -1047,7 +1047,7 @@ def test_browse_forum_keeps_avatars_and_scope_across_paging_search_and_history(t
         initial = _browse_view(pipe)
         topics = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
         assert _ids(topics, "topic") == ["1", "8"]
-        assert [item["detail"] for item in _items(_block(topics, "topic")["items"])] == ["常规 · #1", "#8"]
+        assert [item["detail"] for item in _items(_block(topics, "topic")["items"])] == ["默认话题 · #1", "#8"]
         page = _browse_view(pipe, topics, "next_topics")
         assert _ids(page, "topic") == ["15"]
         media = _browse_view(pipe, page, "open_topic", topic="15")
@@ -1062,6 +1062,36 @@ def test_browse_forum_keeps_avatars_and_scope_across_paging_search_and_history(t
         assert (
             _ids(general, "preview") == _ids(lookup, "preview") == _ids(history, "preview") == [f"{FORUM_ID}:{1 << 20}"]
         )
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("name", ["默认话题", "預設話題", "DEFAULT TOPIC"])
+def test_default_topic_title_keeps_only_distinct_status_and_id(tmp_path: Path, name: str) -> None:
+    fake = _forum_transport()
+    topic: dict[str, object] = {"chat_id": FORUM_ID, "forum_topic_id": 1, "is_general": True, "name": name}
+    items: list[dict[str, object]] = [{"info": topic, "order": "10"}]
+    fake.handlers["getForumTopics"] = lambda _t, _r: {
+        "@type": "forumTopics",
+        "topics": items,
+        "next_offset_date": 0,
+        "next_offset_message_id": 0,
+        "next_offset_forum_topic_id": 0,
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        topics = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(FORUM_ID))
+        [first] = _items(_block(topics, "topic")["items"])
+        assert first["title"] == name
+        assert "detail" not in first
+        assert "detail_i18n" not in first
+        topic.update(is_closed=True, is_hidden=True)
+        items.append({"info": {"chat_id": FORUM_ID, "forum_topic_id": 8, "name": name}, "order": "9"})
+        updated = _browse_view(pipe, topics, "refresh_topics")
+        first, second = _items(_block(updated, "topic")["items"])
+        assert first["detail"] == "已关闭 · 已隐藏 · #1"
+        assert _obj(first["detail_i18n"])["en"] == "Closed · Hidden · #1"
+        assert second["detail"] == "#8"
     finally:
         pipe.close()
 
