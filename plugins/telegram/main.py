@@ -22,7 +22,7 @@ import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import solen_plugin
 import telegram_forum as forum
@@ -1074,6 +1074,9 @@ class TdClient:
                     self._file_cond.notify_all()
 
 
+type MediaKind = Literal["video", "audio", "document", "photo", "animation", "voice_note", "video_note"]
+
+
 @dataclass(frozen=True)
 class ExtractedMedia:
     """从单条 TDLib 消息提取出的可下载文件与元数据。"""
@@ -1089,7 +1092,7 @@ class ExtractedMedia:
     duration: float | None
     size: int | None
     exact_size: bool
-    kind_label: str
+    kind: MediaKind
 
 
 def _extract_caption(content: Mapping[str, object]) -> str:
@@ -1181,7 +1184,7 @@ def _extract_video(
         duration=float(dur) if dur > 0 else None,
         size=size,
         exact_size=exact,
-        kind_label="视频",
+        kind="video",
     )
 
 
@@ -1201,16 +1204,16 @@ def _extract_document(
     if mime.startswith("video/"):
         video_track: str | None = None
         audio_track: str | None = None
-        kind_label = "视频"
+        kind: MediaKind = "video"
     elif mime.startswith("audio/"):
         video_track = "none"
         audio_track = MIME_AUDIO_CODEC.get(mime)
-        kind_label = "音频"
+        kind = "audio"
     else:
         # 协议 2 单文件通用资产约定：非音视频文档显式标记 video="none", audio="none"
         video_track = "none"
         audio_track = "none"
-        kind_label = "文件"
+        kind = "document"
     return ExtractedMedia(
         file_id=fid,
         unique_id=_file_unique_id(fobj),
@@ -1223,7 +1226,7 @@ def _extract_document(
         duration=None,
         size=size,
         exact_size=exact,
-        kind_label=kind_label,
+        kind=kind,
     )
 
 
@@ -1261,7 +1264,7 @@ def _extract_audio(
         duration=float(dur) if dur > 0 else None,
         size=size,
         exact_size=exact,
-        kind_label="音频",
+        kind="audio",
     )
 
 
@@ -1293,7 +1296,7 @@ def _extract_animation(
         duration=float(dur) if dur > 0 else None,
         size=size,
         exact_size=exact,
-        kind_label="动画",
+        kind="animation",
     )
 
 
@@ -1322,7 +1325,7 @@ def _extract_voice_note(
         duration=float(dur) if dur > 0 else None,
         size=size,
         exact_size=exact,
-        kind_label="语音",
+        kind="voice_note",
     )
 
 
@@ -1351,7 +1354,7 @@ def _extract_video_note(
         duration=float(dur) if dur > 0 else None,
         size=size,
         exact_size=exact,
-        kind_label="视频消息",
+        kind="video_note",
     )
 
 
@@ -1391,7 +1394,7 @@ def _extract_photo(
         duration=None,
         size=size,
         exact_size=exact,
-        kind_label="图片",
+        kind="photo",
     )
 
 
@@ -1653,6 +1656,7 @@ class _BrowseChatInfo:
     detail: dict[str, str]
     is_channel: bool
     is_saved: bool = False
+    is_supergroup: bool = False
     is_forum: bool = False
     avatar_jpeg: str | None = None
 
@@ -1709,6 +1713,11 @@ class _ChatPage:
     has_next: bool
     selected: int = 0
 
+    @classmethod
+    def from_ids(cls, ids: Sequence[int], offset: int = 0, selected: int = 0) -> _ChatPage:
+        end = offset + DEFAULT_PAGE_SIZE
+        return cls(tuple(ids[offset:end]), len(ids) > end, selected)
+
 
 @dataclass
 class _FolderPosition:
@@ -1719,6 +1728,16 @@ class _FolderPosition:
     def current(self) -> _ChatPage:
         """仅加载第一页成功后才可访问。"""
         return self.pages[self.index]
+
+    def refresh(self, ids: Sequence[int]) -> None:
+        """用同一次 getChats 返回的列表重建截至当前页的分页，列表缩短时停在最后一页。"""
+        selected = self.current.selected
+        self.index = min(self.index, max(0, (len(ids) - 1) // DEFAULT_PAGE_SIZE))
+        self.pages = [
+            _ChatPage.from_ids(ids, index * DEFAULT_PAGE_SIZE, self.pages[index].selected)
+            for index in range(self.index + 1)
+        ]
+        self.current.selected = selected
 
 
 @dataclass
@@ -3013,9 +3032,21 @@ class TelegramService:
     def _browse_open_selected_chat(
         self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState, selected: str
     ) -> dict[str, object]:
-        chosen = next((c for c in flow.chats if str(c.chat_id) == selected), None)
-        if chosen is None:
+        index = next((i for i, c in enumerate(flow.chats) if str(c.chat_id) == selected), None)
+        if index is None:
             solen_plugin.fail("other", "未找到选中的会话，请刷新列表")
+        chosen = flow.chats[index]
+        if chosen.is_supergroup:
+            # 管理员可能在会话列表加载后启用或关闭话题。进入时重新读取成员关系和群组信息。
+            current = self._browse_chat_info(client, ctx, chosen.chat_id, flow.folder)
+            if current is None:
+                solen_plugin.fail("changed", "所选群组不在当前列表，请刷新后重新选择")
+            flow.chats[index] = chosen = current
+        return self._activate_chat(client, ctx, flow, chosen)
+
+    def _activate_chat(
+        self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState, chosen: _BrowseChatInfo
+    ) -> dict[str, object]:
         flow.clear_media()
         flow.chat = chosen
         flow.positions[flow.folder].current.selected = chosen.chat_id
@@ -3101,17 +3132,26 @@ class TelegramService:
     def _resume_chat(self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState) -> dict[str, object]:
         current = flow.positions[flow.folder].current
         if current.selected:
-            if any(c.chat_id == current.selected for c in flow.chats):
-                return self._browse_open_selected_chat(client, ctx, flow, str(current.selected))
+            selected = next((c for c in flow.chats if c.chat_id == current.selected), None)
+            if selected is not None:
+                return self._activate_chat(client, ctx, flow, selected)
+            # 只有本页返回了该编号且 getChat 确认不属于本列表时，才能判断会话被移出。
+            removed = current.selected in current.ids
             current.selected = 0
-            return _render_navigation(
-                flow,
-                notice=_i18n(
+            notice = (
+                _i18n(
                     "所选会话已移出列表，请重新选择。",
                     "所選對話已移出清單，請重新選擇。",
                     "The selected chat was removed. Choose another.",
-                ),
+                )
+                if removed
+                else _i18n(
+                    "所选会话不在当前页，请重新选择。",
+                    "所選對話不在目前頁面，請重新選擇。",
+                    "The selected chat is not on this page. Choose another.",
+                )
             )
+            return _render_navigation(flow, notice=notice)
         return _render_navigation(flow)
 
     def _load_chat_list(
@@ -3120,10 +3160,8 @@ class TelegramService:
         flow.positions = {k: v for k, v in flow.positions.items() if k in flow.folders}
         position = flow.positions.setdefault(key, _FolderPosition())
         if action == "refresh_chats" and position.pages:
-            page = self._next_chat_ids(client, ctx, key, [])
-            page.selected = position.current.selected
-            position.pages = [page]
-            position.index = 0
+            limit = (position.index + 1) * DEFAULT_PAGE_SIZE + 1
+            position.refresh(self._chat_ids(client, ctx, key, limit))
         elif action == "next_chats" and position.pages and position.current.has_next:
             position.index += 1
         elif action == "prev_chats" and position.index:
@@ -3131,7 +3169,10 @@ class TelegramService:
         elif action not in {"refresh_chats", "open_folder"}:
             solen_plugin.fail("other", "该会话页不存在")
         if position.index == len(position.pages):
-            position.pages.append(self._next_chat_ids(client, ctx, key, position.pages))
+            # 会话活跃度会改变排序。翻页按已展示过的编号去重，不能按页码跳过前缀。
+            seen = {cid for page in position.pages for cid in page.ids}
+            ids = self._chat_ids(client, ctx, key, len(seen) + DEFAULT_PAGE_SIZE + 1)
+            position.pages.append(_ChatPage.from_ids([cid for cid in ids if cid not in seen]))
         chats: list[_BrowseChatInfo] = []
         for cid in position.current.ids:
             info = self._browse_chat_info(client, ctx, cid, key)
@@ -3143,12 +3184,7 @@ class TelegramService:
         flow.chat = None
         flow.clear_media()
 
-    def _next_chat_ids(
-        self, client: TdClient, ctx: solen_plugin.Context, key: str, pages: list[_ChatPage]
-    ) -> _ChatPage:
-        # getChats 从活跃度最高的会话开始。消息会改变排序，按已展示过的编号去重，不能按页码跳过前缀。
-        seen = {cid for page in pages for cid in page.ids}
-        limit = len(seen) + DEFAULT_PAGE_SIZE + 1
+    def _chat_ids(self, client: TdClient, ctx: solen_plugin.Context, key: str, limit: int) -> list[int]:
         res = client.call({"@type": "getChats", "chat_list": _chat_list(key), "limit": limit}, ctx=ctx)
         if not isinstance(res.get("chat_ids"), list):
             solen_plugin.fail("other", "Telegram 未返回会话列表，请刷新")
@@ -3156,8 +3192,7 @@ class TelegramService:
         ids.extend(_as_int(cid) for cid in _as_list(res["chat_ids"]))
         if 0 in ids:
             solen_plugin.fail("other", "Telegram 会话编号无效，请刷新")
-        unseen = [cid for cid in dict.fromkeys(ids) if cid not in seen]
-        return _ChatPage(tuple(unseen[:DEFAULT_PAGE_SIZE]), has_next=len(unseen) > DEFAULT_PAGE_SIZE)
+        return list(dict.fromkeys(ids))
 
     def _browse_chat_info(
         self, client: TdClient, ctx: solen_plugin.Context, cid: int, key: str
@@ -3197,6 +3232,7 @@ class TelegramService:
             title,
             detail,
             is_channel=is_channel,
+            is_supergroup=is_supergroup and not is_channel,
             is_forum=is_forum,
             avatar_jpeg=forum.avatar(client, ctx, chat_obj),
         )
@@ -3266,11 +3302,19 @@ class TelegramService:
         messages: Sequence[Mapping[str, object]],
     ) -> dict[str, ExtractedMedia]:
         entries: dict[str, ExtractedMedia] = {}
+        chat = flow.selected
         for msg in messages:
+            # 普通群组的查询与话题开启可能并发。支持话题的机器人私聊不受群组设置约束。
+            if (
+                chat.is_supergroup
+                and flow.topic is None
+                and _as_dict(msg.get("topic_id")).get("@type") == "messageTopicForum"
+            ):
+                solen_plugin.fail("changed", "群组话题设置已更改，请刷新会话列表后重新选择话题")
             media = extract_media_from_message(msg)
             if media is None:
                 continue
-            entries[f"{flow.selected.chat_id}:{msg['id']}"] = media
+            entries[f"{chat.chat_id}:{msg['id']}"] = media
         return entries
 
     def _render_media_results(
@@ -3693,17 +3737,29 @@ def _build_wire_format(extracted: ExtractedMedia, canonical_url: str) -> dict[st
     return fmt
 
 
+_MEDIA_LABELS: dict[MediaKind, dict[str, str]] = {
+    "video": _i18n("视频", "影片", "Video"),
+    "audio": _i18n("音频", "音訊", "Audio"),
+    "document": _i18n("文件", "檔案", "File"),
+    "photo": _i18n("图片", "照片", "Photo"),
+    "animation": _i18n("动画", "動畫", "Animation"),
+    "voice_note": _i18n("语音", "語音訊息", "Voice message"),
+    "video_note": _i18n("视频消息", "影片訊息", "Video message"),
+}
+
+
 def _make_preview_item(entry_id: str, extracted: ExtractedMedia) -> dict[str, object]:
-    meta_parts = [extracted.kind_label]
-    if extracted.size:
-        meta_parts.append(_format_bytes(extracted.size))
-    dur_str = _format_duration(extracted.duration)
-    if dur_str:
-        meta_parts.append(dur_str)
+    size = _format_bytes(extracted.size) if extracted.size else ""
+    duration = _format_duration(extracted.duration)
+    detail = {
+        lang: " · ".join(value for value in (label, size, duration) if value)
+        for lang, label in _MEDIA_LABELS[extracted.kind].items()
+    }
     return {
         "id": entry_id,
         "title": _single_line(extracted.title, MAX_LABEL_BYTES),
-        "detail": _single_line(" · ".join(meta_parts), MAX_LABEL_BYTES),
+        "detail": detail["zh-Hans"],
+        "detail_i18n": detail,
     }
 
 

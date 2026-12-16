@@ -1066,6 +1066,50 @@ def test_browse_forum_keeps_avatars_and_scope_across_paging_search_and_history(t
         pipe.close()
 
 
+def test_chat_opens_new_forum_without_loading_unscoped_history(tmp_path: Path) -> None:
+    fake = _forum_transport()
+    group: dict[str, object] = {"@type": "supergroup", "id": 123, "is_forum": False}
+    fake.handlers["getSupergroup"] = lambda _t, _r: group
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        initial = _browse_view(pipe)
+        group["is_forum"] = True
+        topics = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
+        assert _ids(topics, "topic") == ["1", "8"]
+        assert not any(r["@type"] == "searchChatMessages" for r in fake.sent_requests)
+    finally:
+        pipe.close()
+
+
+def test_unscoped_forum_messages_are_rejected_only_in_supergroups(tmp_path: Path) -> None:
+    fake = _forum_transport()
+    fake.handlers["getSupergroup"] = lambda _t, _r: {"@type": "supergroup", "id": 123, "is_forum": False}
+    fake.handlers["searchChatMessages"] = lambda _t, req: {
+        "@type": "foundChatMessages",
+        "messages": [{**_topic_message(1), "chat_id": req["chat_id"]}],
+        "next_from_message_id": 0,
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        initial = _browse_view(pipe)
+        bot = _browse_view(pipe, initial, "open_chat", chat="321")
+        assert _ids(bot, "preview") == [f"321:{1 << 20}"]
+        pipe.send(
+            {
+                "id": 3,
+                "op": "browse",
+                "flow": "folders",
+                "event": "submit",
+                "rev": bot["rev"],
+                "action": "open_chat",
+                "values": {"chat": str(FORUM_ID)},
+            }
+        )
+        assert _obj(pipe.recv_terminal(3)[0]["error"])["kind"] == "changed"
+    finally:
+        pipe.close()
+
+
 @pytest.mark.parametrize("wrong", ["chat", "topic", "unspecified"])
 def test_unrelated_messages_never_replace_topic_results(tmp_path: Path, wrong: str) -> None:
     fake = _forum_transport()
@@ -1151,6 +1195,10 @@ def test_large_reply_keeps_every_avatar_and_original_import_title(tmp_path: Path
         view = _browse_view(pipe, page, "open_chat", chat=str(FORUM_ID))
         full = _browse_view(pipe, view, "search", keyword="🌍" * 1024, page_size="100")
         assert all(item["avatar_jpeg"] for item in _items(_block(full, "chat")["items"]))
+        preview = _items(_block(full, "preview")["items"])[0]
+        assert preview["detail"] == "视频 · 1.0 KB · 1:35"
+        assert _obj(preview["detail_i18n"])["zh-Hant"] == "影片 · 1.0 KB · 1:35"
+        assert _obj(preview["detail_i18n"])["en"] == "Video · 1.0 KB · 1:35"
         ids = _ids(full, "preview")
         assert ids == [f"{FORUM_ID}:{i << 20}" for i in range(1, 101)]
         pipe.send(
@@ -1227,7 +1275,10 @@ def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> N
         assert _ids(page_one) + _ids(page_two) == [str(cid) for cid in range(110, 132)]
         results = _browse_view(pipe, page_two, "open_chat", chat="131")
         assert _ids(results) == _ids(page_two)
-        returned = _browse_view(pipe, results, "open_folder", folder="main")
+        refreshed = _browse_view(pipe, results, "refresh_chats")
+        assert _ids(refreshed) == _ids(page_two)
+        assert _block(refreshed, "chat")["value"] == "131"
+        returned = _browse_view(pipe, refreshed, "open_folder", folder="main")
         back = _browse_view(pipe, returned, "open_folder", folder="9")
         assert _ids(back) == _ids(page_two)
         assert _block(back, "chat")["value"] == "131"
@@ -1320,10 +1371,18 @@ def test_chat_refresh_keeps_selection_only_while_visible(tmp_path: Path) -> None
         ids.insert(0, ids.pop())
         reordered = _browse_view(pipe, refreshed, "refresh_chats")
         assert _block(reordered, "chat")["value"] == "7"
-        ids.remove(7)
-        missing = _browse_view(pipe, reordered, "refresh_chats")
-        assert "7" not in _ids(missing)
-        assert "value" not in _block(missing, "chat")
+        ids[:0] = range(20, 40)
+        moved = _browse_view(pipe, reordered, "refresh_chats")
+        assert "7" not in _ids(moved)
+        assert "value" not in _block(moved, "chat")
+        assert "所选会话不在当前页" in str(moved["blocks"])
+        second = _browse_view(pipe, moved, "next_chats")
+        assert "7" in _ids(second)
+        chosen = _browse_view(pipe, second, "open_chat", chat="7")
+        del ids[:20]
+        smaller = _browse_view(pipe, chosen, "refresh_chats")
+        assert _block(smaller, "chat")["value"] == "7"
+        assert _ids(smaller) == _ids(reordered)
     finally:
         pipe.close()
 
