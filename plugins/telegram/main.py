@@ -2859,6 +2859,10 @@ class TelegramService:
             info = self._browse_chat_info(client, ctx, cid, key)
             if info is not None:
                 chats.append(info)
+        if reset and key == flow.folder and flow.chat_pages:
+            selected = flow.chat_pages[flow.chat_page].selected
+            if any(chat.chat_id == selected for chat in chats):
+                pages[page].selected = selected
         flow.entries.clear()
         flow.sponsored_notes.clear()
         flow.next_from_id = 0
@@ -3195,18 +3199,21 @@ class TelegramService:
                     "value": preview_items[0]["id"],
                 }
             )
-        else:
-            blocks.append(
-                {
-                    "type": "note",
-                    "text": "当前筛选条件下未找到可下载的媒体，可调整类型或关键词后重新筛选。",
-                    "text_i18n": _i18n(
-                        "当前筛选条件下未找到可下载的媒体，可调整类型或关键词后重新筛选。",
-                        "目前篩選條件下找不到可下載的媒體，可調整類型或關鍵字後重新篩選。",
-                        "No downloadable media matched the current filter. Adjust the filter and search again.",
-                    ),
-                }
+        elif not notice:
+            hint = (
+                _i18n(
+                    "本页没有可下载的媒体，请试试下一页。",
+                    "本頁沒有可下載的媒體，請試試下一頁。",
+                    "No downloadable media on this page. Try the next page.",
+                )
+                if flow.next_from_id > 0
+                else _i18n(
+                    "当前筛选条件下未找到可下载的媒体，可调整类型或关键词后重新筛选。",
+                    "目前篩選條件下找不到可下載的媒體，可調整類型或關鍵字後重新篩選。",
+                    "No downloadable media matched the current filter. Adjust the filter and search again.",
+                )
             )
+            blocks.append({"type": "note", "text": hint["zh-Hans"], "text_i18n": hint})
 
         # 主操作响应关键词框的回车，导入必须显式选择。
         actions: list[dict[str, object]] = [
@@ -3692,8 +3699,8 @@ def _filter_form_fields(flow: _BrowseFlowState, *, include_page_size: bool) -> l
             {
                 "type": "enum",
                 "key": "page_size",
-                "label": "每页媒体数",
-                "label_i18n": _i18n("每页媒体数", "每頁媒體數", "Media per page"),
+                "label": "每页媒体上限",
+                "label_i18n": _i18n("每页媒体上限", "每頁媒體上限", "Max media items per page"),
                 "options": [
                     {"value": "20", "label": "20 条", "label_i18n": _i18n("20 条", "20 條", "20 items")},
                     {"value": "50", "label": "50 条", "label_i18n": _i18n("50 条", "50 條", "50 items")},

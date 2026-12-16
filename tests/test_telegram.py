@@ -1106,6 +1106,51 @@ def test_reordered_chats_keep_each_page_and_selection_until_refresh(tmp_path: Pa
         pipe.close()
 
 
+def test_chat_refresh_keeps_selection_only_while_visible(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    ids = [3, 7, 9]
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": ids}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        refreshed = _browse_view(pipe, _browse_view(pipe), "refresh_chats", chat="7")
+        assert _items(refreshed["blocks"])[0]["value"] == "7"
+        ids.insert(0, ids.pop())
+        reordered = _browse_view(pipe, refreshed, "refresh_chats")
+        assert _items(reordered["blocks"])[0]["value"] == "7"
+        ids.remove(7)
+        missing = _browse_view(pipe, reordered, "refresh_chats")
+        assert "7" not in _ids(missing)
+        assert _items(missing["blocks"])[0]["value"] == "7001"
+    finally:
+        pipe.close()
+
+
+def test_text_only_history_page_prompts_for_next_page_and_reaches_media(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    text: dict[str, object] = {
+        "@type": "message",
+        "chat_id": SAVED_USER_ID,
+        "id": 2 << 20,
+        "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "Hello"}},
+    }
+    media = _video_message(_VideoSpec(SAVED_USER_ID, 1 << 20, 20))
+    pages: dict[object, list[dict[str, object]]] = {0: [text], 2 << 20: [text, media], 1 << 20: []}
+    fake.handlers["getChatHistory"] = lambda _t, r: {"@type": "messages", "messages": pages[r["from_message_id"]]}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        empty = _browse_view(pipe, _browse_view(pipe), "open_chat", media_type="all")
+        assert "本页没有可下载的媒体，请试试下一页。" in str(empty["blocks"])
+        assert "当前筛选条件下未找到" not in str(empty["blocks"])
+        results = _browse_view(pipe, empty, "next_page")
+        assert _ids(results) == [f"{SAVED_USER_ID}:{1 << 20}"]
+        last = _browse_view(pipe, results, "next_page")
+        assert "已到最后一页" in str(last["blocks"])
+        assert all(a["id"] != "next_page" for a in _items(last["actions"]))
+    finally:
+        pipe.close()
+
+
 def test_invalid_keyword_stays_on_current_view_without_searching_or_truncating(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": list(range(1, 22))}
