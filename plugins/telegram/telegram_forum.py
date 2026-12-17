@@ -247,23 +247,37 @@ def _read_avatar(client: _Client, ctx: solen_plugin.Context, photo: Mapping[str,
     return image
 
 
-def _small_photo(client: _Client, ctx: solen_plugin.Context, photo: Mapping[str, object]) -> str | PendingAvatar | None:
+@dataclass(frozen=True)
+class SmallAvatar:
+    """可见时使用的 160×160 JPEG 读取条件，不保存 TDLib 文件路径。"""
+
+    file_id: int
+    size: int
+    complete: bool
+    active: bool
+
+
+def small_source(photo: Mapping[str, object]) -> SmallAvatar | None:
+    """会话首屏只解析缓存元数据，无需发起下载。"""
     file_id = _positive(photo.get("id"))
     local = solen_plugin.as_mapping(photo.get("local"))
     if _number(photo.get("size")) > _MAX_AVATAR_BYTES:
         return None
     if not local:
         solen_plugin.fail("other", "Telegram 未返回头像缓存状态，请刷新")
-    if local.get("is_downloading_completed") is True:
-        return _read_avatar(client, ctx, photo)
-    if _number(local.get("downloaded_size", 0)) >= _MAX_AVATAR_BYTES:
+    complete = local.get("is_downloading_completed") is True
+    active = local.get("is_downloading_active") is True
+    if not complete and _number(local.get("downloaded_size", 0)) >= _MAX_AVATAR_BYTES:
         return None
-    pending = PendingAvatar(file_id)
-    if local.get("is_downloading_active") is True:
-        return pending
-    if local.get("can_be_downloaded") is True:
-        return _pending_photo(client, ctx, pending, start=True)
+    if complete or active or local.get("can_be_downloaded") is True:
+        return SmallAvatar(file_id, _number(photo.get("size")), complete, active)
     return None
+
+
+def _small_photo(client: _Client, ctx: solen_plugin.Context, photo: SmallAvatar) -> str | PendingAvatar | None:
+    if photo.complete:
+        return _read_avatar(client, ctx, {"id": photo.file_id, "size": photo.size})
+    return _pending_photo(client, ctx, PendingAvatar(photo.file_id), start=not photo.active)
 
 
 def _pending_photo(
@@ -305,9 +319,11 @@ def _pending_photo(
 
 
 def avatar(
-    client: _Client, ctx: solen_plugin.Context, chat: Mapping[str, object] | PendingAvatar
+    client: _Client, ctx: solen_plugin.Context, chat: Mapping[str, object] | PendingAvatar | SmallAvatar
 ) -> str | PendingAvatar | None:
-    """优先使用会话自带的 JPEG 缩略图，仅向宿主传递有长度限制的图像数据。"""
+    """会话对象可直接使用内嵌预览，可见行传入小图信息升级头像，后续请求仅检查下载状态。"""
+    if isinstance(chat, SmallAvatar):
+        return _small_photo(client, ctx, chat)
     if isinstance(chat, PendingAvatar):
         return _pending_photo(client, ctx, chat, start=False)
     photo = solen_plugin.as_mapping(chat.get("photo"))
@@ -317,4 +333,5 @@ def avatar(
     if mini and (image := jpeg_data(mini.get("data"))) is not None:
         return image
     small = solen_plugin.as_mapping(photo.get("small"))
-    return _small_photo(client, ctx, small) if small else None
+    source = small_source(small) if small else None
+    return _small_photo(client, ctx, source) if source else None

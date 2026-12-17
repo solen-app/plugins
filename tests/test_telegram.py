@@ -31,7 +31,6 @@ EXPECTED_UI_V2 = 2
 EXPECTED_REV_2 = 2
 EXPECTED_REV_3 = 3
 EXPECTED_REV_4 = 4
-EXPECTED_PAGE_TWO_ENTRIES = 1
 EXPECTED_SOCKS_PORT = 7897
 MIN_CLOSE_WAIT_SECONDS = 0.06
 PROTECTED_CHAT_ID = -1000000000999
@@ -976,6 +975,7 @@ def _extend_request(pipe: _LivePipe, view: dict[str, object], key: str, offset: 
             "rev": view["rev"],
             "key": key,
             "offset": offset,
+            **({"progress": view.get("progress", 0)} if key == "preview" else {}),
         }
     )
     response = pipe.recv_terminal(req_id)[0]
@@ -991,7 +991,10 @@ def _extend(pipe: _LivePipe, view: dict[str, object], key: str = "chat") -> dict
     result = _obj(_extend_request(pipe, view, key, len(items))["ok"])
     assert set(result) == {"items", "more"}
     new = _items(result["items"])
-    assert new or result["more"] is False
+    if key == "preview":
+        view = {**view, "progress": int(str(view.get("progress", 0))) + 1}
+    else:
+        assert new or result["more"] is False
     nav = {**nav, "items": items + new, "more": result["more"]}
     assert len(items + new) == len({item["id"] for item in items + new})
     return {**view, "blocks": [nav if b.get("key") == key else b for b in blocks]}
@@ -1250,18 +1253,53 @@ def test_first_visit_to_folder_invalidates_changed_group_in_other_lists(tmp_path
         pipe.close()
 
 
-def test_avatar_read_error_on_group_recheck_keeps_topics_and_reports_failure(tmp_path: Path) -> None:
+def _avatar_request(pipe: _LivePipe, view: dict[str, object], *ids: str) -> dict[str, object]:
+    req_id = next(pipe.extend_ids)
+    pipe.send(
+        {
+            "op": "browse",
+            "event": "avatars",
+            "id": req_id,
+            "key": "chat",
+            "ids": list(ids),
+            "flow": "folders",
+            "rev": view["rev"],
+        }
+    )
+    result = pipe.recv_terminal(req_id)[0]
+    assert len(json.dumps(result)) + 1 <= 256 * 1024
+    return result
+
+
+def _avatars(pipe: _LivePipe, view: dict[str, object], *ids: str) -> list[dict[str, object]]:
+    reply = _avatar_request(pipe, view, *ids)
+    rows = _items(_obj(reply["ok"])["items"])
+    assert [item["id"] for item in rows] == list(ids)
+    return rows
+
+
+def test_visible_avatar_read_error_preserves_topics_and_pending_preview(tmp_path: Path) -> None:
     fake = _forum_transport()
     original = fake.handlers["getChat"]
+    small = {"id": 99, "size": 512, "local": {"is_downloading_completed": True}}
+    fake.handlers["getChat"] = lambda t, r: {
+        **_obj(original(t, r)),
+        "photo": {"minithumbnail": {"data": AVATAR}, "small": small},
+    }
+    fake.handlers["readFilePart"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "File unavailable"}
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         initial = _browse_view(pipe)
-        small = {"id": 99, "size": 512, "local": {"is_downloading_completed": True}}
-        fake.handlers["getChat"] = lambda t, r: {**_obj(original(t, r)), "photo": {"small": small}}
-        fake.handlers["readFilePart"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "File unavailable"}
         opened = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
-        assert _ids(opened, "topic") == ["1", "8"]
-        assert "TDLib 400" in str(opened["blocks"])
+        assert not any(r["@type"] == "readFilePart" for r in fake.sent_requests)
+        assert "error" in _avatar_request(pipe, initial, str(FORUM_ID))
+        assert _avatars(pipe, opened, str(FORUM_ID)) == [{"id": str(FORUM_ID), "error": "TDLib 400"}]
+        selected = _browse_view(pipe, opened, "open_topic", topic="8")
+        assert _ids(selected, "preview") == [f"{FORUM_ID}:{8 << 20}"]
+        fake.handlers["readFilePart"] = lambda _t, _r: {"@type": "filePart", "data": _jpeg_of_size(512)}
+        refreshed = _browse_view(pipe, selected, "refresh_chats")
+        [upgraded] = _avatars(pipe, refreshed, str(FORUM_ID))
+        assert upgraded["avatar_jpeg"] == _jpeg_of_size(512)
     finally:
         pipe.close()
 
@@ -1331,7 +1369,7 @@ def test_unrelated_messages_never_replace_topic_results(tmp_path: Path, wrong: s
                 **submit,
                 "id": 4,
                 "action": "search",
-                "values": {"media_type": "video", "keyword": "x", "page_size": "20"},
+                "values": {"media_type": "video", "keyword": "x"},
             }
         )
         assert _obj(pipe.recv_terminal(4)[0]["error"])["kind"] == "changed"
@@ -1351,18 +1389,17 @@ def _jpeg_of_size(size: int) -> str:
     )
 
 
-@pytest.mark.parametrize("retry", [None, "complete", "active", "pushed"])
-def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_path: Path, retry: str | None) -> None:
+def _avatar_transport(
+    with_photo: int, without_photo: int, file_id: int, large: str
+) -> tuple[FakeTdTransport, dict[str, object]]:
     fake = _make_resolve_fake()
-    with_photo, without_photo, file_id = 42, 43, 9
-    size = len(base64.b64decode(AVATAR))
-    photo = {
+    size = len(base64.b64decode(large))
+    photo: dict[str, object] = {
         "@type": "file",
         "id": file_id,
         "size": size,
         "local": {"can_be_downloaded": True, "is_downloading_completed": False},
     }
-    ready: dict[str, object] = {**photo, "local": {"is_downloading_completed": True}}
     fake.handlers["getChats"] = lambda _t, r: {
         "@type": "chats",
         "chat_ids": [with_photo, without_photo] if _obj(r["chat_list"])["@type"] == "chatListMain" else [],
@@ -1372,15 +1409,24 @@ def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_
         "id": r["chat_id"],
         "title": "Studio",
         "chat_lists": [{"@type": "chatListMain"}],
-        "photo": {"small": photo} if r["chat_id"] == with_photo else None,
+        "photo": {"small": photo, "minithumbnail": {"data": AVATAR}} if r["chat_id"] == with_photo else None,
     }
     fake.handlers["downloadFile"] = lambda _t, _r: {**photo, "local": {"is_downloading_active": True}}
     fake.handlers["readFilePart"] = lambda _t, r: (
-        {"@type": "filePart", "data": AVATAR}
+        {"@type": "filePart", "data": large}
         if r["file_id"] == file_id
         else {"@type": "error", "code": 400, "message": "Wrong file"}
     )
 
+    return fake, photo
+
+
+@pytest.mark.parametrize("retry", [None, "complete", "active", "pushed"])
+def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_path: Path, retry: str | None) -> None:
+    with_photo, without_photo, file_id = 42, 43, 9
+    large = _jpeg_of_size(6144)
+    fake, photo = _avatar_transport(with_photo, without_photo, file_id, large)
+    ready: dict[str, object] = {**photo, "local": {"is_downloading_completed": True}}
     pipe, _ = _open_pipe(fake, tmp_path)
 
     def roundtrip(view: dict[str, object]) -> dict[str, object]:
@@ -1389,15 +1435,22 @@ def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_
 
     try:
         initial = _browse_view(pipe)
+        row = _items(_block(initial, "chat")["items"])[1]
+        assert row["avatar_jpeg"] == AVATAR
+        assert row["avatar_pending"] is True
+        assert not any(r["@type"] in {"downloadFile", "readFilePart"} for r in fake.sent_requests)
+        key = str(with_photo)
+        waiting = [{"id": key, "pending": True}]
+        assert _avatars(pipe, initial, key) == waiting
         pending = roundtrip(initial)
-        assert all("avatar_jpeg" not in i for i in _items(_block(pending, "chat")["items"]))
+        assert _avatars(pipe, pending, key) == waiting
         active: dict[str, object] = {
             **photo,
             "local": {"is_downloading_active": True, "is_downloading_completed": False},
         }
         fake.push_event({"@type": "updateFile", "file": active})
-        pending = roundtrip(pending)
-        assert "头像加载失败" not in str(pending["blocks"])
+        response = _avatars(pipe, pending, key)
+        assert response == waiting
         if retry:
             halted = {
                 **active,
@@ -1405,7 +1458,7 @@ def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_
             }
             fake.push_event({"@type": "updateFile", "file": halted})
             failed = roundtrip(pending)
-            assert "头像加载失败" in str(failed["blocks"])
+            assert _avatars(pipe, failed, key) == [{"id": key, "error": "network"}]
             assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "downloadFile"] == [file_id]
 
             def restart(t: FakeTdTransport, r: dict[str, object]) -> dict[str, object] | None:
@@ -1418,17 +1471,15 @@ def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_
 
             fake.handlers["downloadFile"] = restart
             pending = _browse_view(pipe, failed, "refresh_chats")
-            assert "头像加载失败" not in str(pending["blocks"])
+            response = _avatars(pipe, pending, key)
             if retry == "active":
                 pending = roundtrip(pending)
-                assert "头像加载失败" not in str(pending["blocks"])
-                assert "avatar_jpeg" not in _items(_block(pending, "chat")["items"])[1]
+                assert _avatars(pipe, pending, key) == waiting
         if retry in {None, "active"}:
             fake.push_event({"@type": "updateFile", "file": ready})
-        resolved = roundtrip(pending)
-        cached = roundtrip(resolved)
-        for view in (resolved, cached):
-            assert [i.get("avatar_jpeg") for i in _items(_block(view, "chat")["items"])] == [None, AVATAR, None]
+        if retry != "complete":
+            response = _avatars(pipe, pending, key)
+        assert response == [{"id": key, "avatar_jpeg": large}]
         attempts = 2 if retry else 1
         assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "downloadFile"] == [file_id] * attempts
         assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "readFilePart"] == [file_id]
@@ -1468,19 +1519,24 @@ def test_avatar_cache_failure_preserves_browsing_and_refresh_respects_wire_budge
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         view = _browse_view(pipe)
-        assert "TDLib 400" in str(view["blocks"])
-        view = _load_all(pipe, view)
         assert _ids(view) == [str(SAVED_USER_ID), *map(str, sizes)]
-        rows = _items(_block(view, "chat")["items"])
-        assert "avatar_jpeg" not in rows[1]
-        assert rows[2]["avatar_jpeg"] == photos[2]
-        assert rows[3]["avatar_jpeg"] == photos[3]
+        for ids in [(), ("1", "2", "3"), ("2", "2"), ("2", "1000"), (str(SAVED_USER_ID),)]:
+            assert "error" in _avatar_request(pipe, view, *ids)
+        assert not any(r["@type"] == "readFilePart" for r in fake.sent_requests)
+        failed, upgraded = _avatars(pipe, view, "1", "2")
+        assert failed == {"id": "1", "error": "TDLib 400"}
+        assert upgraded["avatar_jpeg"] == photos[2]
         fake.handlers["readFilePart"] = photo
+        view = _browse_view(pipe, view, "refresh_chats")
+        rows = _avatars(pipe, view, "1", "2") + _avatars(pipe, view, "3", "4") + _avatars(pipe, view, "5", "6")
+        assert [item["avatar_jpeg"] for item in rows] == list(photos.values())
+        fake.handlers["readFilePart"] = lambda _t, _r: {
+            "@type": "error",
+            "code": 401,
+            "message": "AUTH_KEY_UNREGISTERED",
+        }
         refreshed = _browse_view(pipe, view, "refresh_chats")
-        assert "TDLib 400" not in str(refreshed["blocks"])
-        assert _block(refreshed, "chat")["more"] is True
-        rows = _items(_block(_load_all(pipe, refreshed), "chat")["items"])
-        assert [row["avatar_jpeg"] for row in rows[1:]] == list(photos.values())
+        assert _obj(_avatar_request(pipe, refreshed, "1")["error"])["kind"] == "account_required"
     finally:
         pipe.close()
 
@@ -1514,14 +1570,19 @@ def _full_page_transport() -> FakeTdTransport:
         "@type": "sponsoredMessages",
         "messages": [{"title": "🌍" * 1024}] * 4,
     }
-    fake.handlers["searchChatMessages"] = lambda _t, r: {
-        "@type": "foundChatMessages",
-        "messages": [
-            _video_message(_VideoSpec(FORUM_ID, n << 20, n, file_name=title + ".mp4"))
-            for n in range(1, int(str(r["limit"])) + 1)
-        ],
-        "next_from_message_id": 0,
-    }
+
+    def media(_t: FakeTdTransport, r: dict[str, object]) -> dict[str, object]:
+        start = int(str(r["from_message_id"]))
+        total = 100
+        end = min(start + int(str(r["limit"])), total)
+        rows: list[dict[str, object]] = []
+        for n in range(start + 1, end + 1):
+            row = _video_message(_VideoSpec(FORUM_ID, n << 20, n, file_name=title + ".mp4"))
+            row["content"] = {**_obj(row["content"]), "caption": {"text": "🌊" * 1024}}
+            rows.append(row)
+        return {"@type": "foundChatMessages", "messages": rows, "next_from_message_id": 0 if end == total else end}
+
+    fake.handlers["searchChatMessages"] = media
     return fake
 
 
@@ -1531,7 +1592,9 @@ def test_large_reply_keeps_every_avatar_and_original_import_title(tmp_path: Path
         page = _load_all(pipe, _browse_view(pipe, _browse_view(pipe), "open_folder", folder="9"))
         assert _ids(page) == [str(FORUM_ID - i) for i in range(20)]
         view = _browse_view(pipe, page, "open_chat", chat=str(FORUM_ID))
-        full = _browse_view(pipe, view, "search", keyword="🌍" * 1024, page_size="100")
+        initial = _browse_view(pipe, view, "search", keyword="🌍" * 1024)
+        full = _load_all(pipe, initial, "preview")
+        assert all(row["caption"] == "🌊" * 1024 for row in _items(_block(full, "preview")["items"]))
         assert all(item["avatar_jpeg"] for item in _items(_block(full, "chat")["items"]))
         preview = _items(_block(full, "preview")["items"])[0]
         assert preview["detail"] == "视频 · 1.0 KB · 1:35"
@@ -1926,7 +1989,54 @@ def test_short_chat_prefix_can_retry_without_skipping_or_ending_the_list(tmp_pat
         pipe.close()
 
 
-def test_text_only_history_page_prompts_for_next_page_and_reaches_media(tmp_path: Path) -> None:
+def test_caption_uses_only_unambiguous_album_and_omits_title(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+
+    def clip(number: int, album: str, text: str, file_name: str = "Clip.mp4") -> dict[str, object]:
+        row = _video_message(_VideoSpec(SAVED_USER_ID, number << 20, number, file_name=file_name))
+        row["content"] = {**_obj(row["content"]), "caption": {"text": text}}
+        row["media_album_id"] = album
+        return row
+
+    long_text = "山川" * 300
+    rows = [
+        clip(9, "-100", "Clip\r\n云层\x00和风\n下一行"),
+        clip(8, "-100", ""),
+        clip(7, "0", "旁边的文字"),
+        clip(6, "0", ""),
+        clip(5, "101", "海"),
+        clip(4, "101", "岛"),
+        clip(3, "101", ""),
+        clip(2, "0", "Clip"),
+        clip(1, "0", long_text, file_name=""),
+    ]
+    fake.handlers["searchChatMessages"] = lambda _t, _r: {
+        "@type": "foundChatMessages",
+        "messages": rows,
+        "next_from_message_id": 0,
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        view = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(SAVED_USER_ID))
+        items = _items(_block(view, "preview")["items"])
+        assert [item.get("caption") for item in items[:-1]] == [
+            "云层 和风\n下一行",
+            "云层 和风\n下一行",
+            "旁边的文字",
+            None,
+            "海",
+            "岛",
+            None,
+            None,
+        ]
+        last = items[-1]
+        assert str(last["title"]).removesuffix("...") + str(last["caption"]).removeprefix("…") == long_text
+    finally:
+        pipe.close()
+
+
+def test_text_only_batches_advance_cursor_without_losing_media(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
     text: dict[str, object] = {
@@ -1936,19 +2046,29 @@ def test_text_only_history_page_prompts_for_next_page_and_reaches_media(tmp_path
         "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "Hello"}},
     }
     media = _video_message(_VideoSpec(SAVED_USER_ID, 1 << 20, 20))
-    pages: dict[object, list[dict[str, object]]] = {0: [text], 2 << 20: [text, media], 1 << 20: []}
+    earlier = {**text, "id": 3 << 20}
+    first = {**text, "id": 4 << 20}
+    pages: dict[object, list[dict[str, object]]] = {
+        0: [first],
+        4 << 20: [first, earlier],
+        3 << 20: [earlier, text],
+        2 << 20: [text, media],
+        1 << 20: [],
+    }
     fake.handlers["getChatHistory"] = lambda _t, r: {"@type": "messages", "messages": pages[r["from_message_id"]]}
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         selected = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(SAVED_USER_ID))
         empty = _browse_view(pipe, selected, "search", media_type="all")
-        assert "本页没有可下载的媒体，请试试下一页。" in str(empty["blocks"])
-        assert "当前筛选条件下未找到" not in str(empty["blocks"])
-        results = _browse_view(pipe, empty, "next_page")
+        assert not _ids(empty, "preview")
+        first_empty = _extend(pipe, empty, "preview")
+        assert _extend(pipe, empty, "preview") == first_empty
+        second_empty = _extend(pipe, first_empty, "preview")
+        assert not _ids(second_empty, "preview")
+        assert "error" in _extend_request(pipe, empty, "preview", 0)
+        results = _load_all(pipe, second_empty, "preview")
         assert _ids(results, "preview") == [f"{SAVED_USER_ID}:{1 << 20}"]
-        last = _browse_view(pipe, results, "next_page")
-        assert "已到最后一页" in str(last["blocks"])
-        assert all(a["id"] != "next_page" for a in _items(last["actions"]))
+        assert not _block(results, "preview")["more"]
     finally:
         pipe.close()
 
@@ -1962,13 +2082,13 @@ def test_invalid_keyword_stays_on_current_view_without_searching_or_truncating(t
         too_long = "中" * 1366
         selected = _browse_view(pipe, chats, "open_chat", chat=str(SAVED_USER_ID))
         valid = "中" * 1365 + "a"
-        results = _browse_view(pipe, selected, "search", keyword=valid, page_size="50")
+        results = _browse_view(pipe, selected, "search", keyword=valid)
         retry = _browse_view(pipe, results, "search", keyword=too_long)
         assert "4096" in str(retry["blocks"])
         assert valid in str(retry["blocks"])
         _browse_view(pipe, retry, "search", keyword="ok")
         searches = [(r["query"], r["limit"]) for r in fake.sent_requests if r["@type"] == "searchChatMessages"]
-        assert searches == [("", 20), (valid, 50), ("ok", 50)]
+        assert searches == [("", 20), (valid, 20), ("ok", 20)]
     finally:
         pipe.close()
 
@@ -2031,7 +2151,8 @@ def test_saved_history_in_new_database_and_wrong_account_chat(tmp_path: Path) ->
         selected = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(SAVED_USER_ID))
         history = _browse_view(pipe, selected, "search", media_type="all")
         assert "发给自己的文件" in str(history["blocks"])
-        assert not any(b["type"] == "multi_list" for b in _items(history["blocks"]))
+        assert not _ids(history, "preview")
+        assert _block(history, "preview")["more"] is False
         fake.handlers["createPrivateChat"] = lambda _t, _r: {
             "@type": "chat",
             "id": SAVED_USER_ID,
@@ -2136,29 +2257,42 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
         sponsor_note = next(n for n in notes if "Try Sponsor App" in str(n["text"]))
         assert not any(unicodedata.category(ch) == "Cc" for ch in str(sponsor_note["text"]))
         assert any(_obj(note.get("text_i18n")).get("en") == "Sponsored messages" for note in notes)
-        assert any(a["id"] == "next_page" for a in _items(v2["actions"]))
-
+        assert _block(v2, "preview")["more"] is True
+        fields = _items(next(b for b in _items(v2["blocks"]) if b["type"] == "form")["fields"])
+        assert [field["key"] for field in fields] == ["media_type", "keyword"]
+        assert fields[0]["on_change"] == "search"
         pipe.send(
-            {"id": 3, "op": "browse", "flow": "b_ch", "event": "submit", "rev": 2, "action": "next_page", "values": {}}
+            {
+                "id": 3,
+                "op": "browse",
+                "flow": "b_ch",
+                "event": "extend",
+                "rev": 2,
+                "key": "preview",
+                "offset": 2,
+                "progress": 0,
+            }
         )
-        assert _obj(_obj(pipe.recv_terminal(3)[0]["ok"])["view"])["rev"] == EXPECTED_REV_3
-
+        result = _obj(pipe.recv_terminal(3)[0]["ok"])
+        assert not result["more"]
+        current = _items(result["items"])
+        chosen = [_ids(v2, "preview")[0], str(current[0]["id"])]
         pipe.send(
             {
                 "id": 4,
                 "op": "browse",
                 "flow": "b_ch",
                 "event": "submit",
-                "rev": 3,
+                "rev": 2,
                 "action": "import_page",
-                "values": {"preview": [f"-1000000000888:{50 << 20}"]},
+                "values": {"preview": chosen},
             }
         )
         entries = _items(_obj(pipe.recv_terminal(4)[0]["ok"])["entries"])
-        assert len(entries) == EXPECTED_PAGE_TWO_ENTRIES
+        assert [entry["id"] for entry in entries] == chosen
         assert str(entries[0]["url"]).startswith("https://telegram.solen.invalid/")
-        assert entries[0]["size"] == PAGE_TWO_SIZE
-        assert entries[0]["duration"] == PAGE_TWO_DURATION
+        assert entries[-1]["size"] == PAGE_TWO_SIZE
+        assert entries[-1]["duration"] == PAGE_TWO_DURATION
 
         pipe.send({"id": 5, "op": "browse", "flow": "b_sv", "event": "open", "entry": "saved", "account_id": "7001"})
         assert _obj(_obj(pipe.recv_terminal(5)[0]["ok"])["view"])["rev"] == 1
@@ -2182,7 +2316,7 @@ def test_browse_channels_sponsored_messages_pagination_and_saved_messages(tmp_pa
 
 
 @pytest.mark.parametrize("scope", ["selected", "subset", "page"])
-def test_browse_imports_selected_or_whole_page_without_guessing_more_results(tmp_path: Path, scope: str) -> None:
+def test_browse_imports_selected_or_all_loaded_media_without_guessing_more_results(tmp_path: Path, scope: str) -> None:
     fake = _make_resolve_fake()
     messages = [_video_message(_VideoSpec(SAVED_USER_ID, n << 20, n)) for n in range(20, 0, -1)]
     fake.handlers["searchChatMessages"] = lambda _t, _r: {
@@ -2195,7 +2329,7 @@ def test_browse_imports_selected_or_whole_page_without_guessing_more_results(tmp
         pipe.send({"id": 1, "op": "browse", "flow": "pick", "event": "open", "entry": "saved"})
         view = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["view"])
         actions = _items(view["actions"])
-        assert not any(action["id"] == "next_page" for action in actions)
+        assert not _block(view, "preview")["more"]
         assert actions[0]["id"] == "search"
         assert "keyword" in as_list(actions[0]["send"])
         pick = next(a for a in actions if a["id"] == "import_page")
