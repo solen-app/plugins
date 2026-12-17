@@ -1,7 +1,7 @@
 {
   "protocol": 2,
   "id": "telegram",
-  "min_solen_version": "0.7.1",
+  "min_solen_version": "0.7.2",
   "name": "Telegram（非官方）",
   "name_i18n": {
     "zh-Hans": "Telegram（非官方）",

@@ -377,7 +377,7 @@ def _open_pipe(
 def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
     manifest = _obj(json.loads(Path(tg_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
     assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
-    assert manifest["min_solen_version"] == "0.7.1"
+    assert manifest["min_solen_version"] == "0.7.2"
     assert manifest["session"] == {"mode": "multiplex", "scope": "account"}
     assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
     assert "非官方" in str(manifest["name"])
