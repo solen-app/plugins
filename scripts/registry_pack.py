@@ -41,7 +41,7 @@ DEFAULT_MAX_ASK = 30
 MIN_CAPABILITY_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 0)
 SOLEN_VERSION_PARTS = 3
 PROTOCOL_V2 = 2
-UI_PROTOCOL_V1 = 1
+SUPPORTED_UI_VERSIONS = (1, 2)
 MAX_UI_ENTRIES = 16
 MAX_UI_ENTRY_LABEL_BYTES = 64
 UI_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -313,8 +313,8 @@ def _validate_v2_capability_matrix(
     if is_account_scope and not has_login:
         msg = "session.scope 为 account 时 ops 必须包含 login"
         raise RegistryError(msg)
-    if (has_login or has_browse) and ui_version != UI_PROTOCOL_V1:
-        msg = "声明 login 或 browse 操作时必须同时声明 ui.version = 1"
+    if (has_login or has_browse or ui_version is not None) and ui_version not in SUPPORTED_UI_VERSIONS:
+        msg = "交互式插件必须声明 ui.version 为 1 或 2"
         raise RegistryError(msg)
     if has_browse and browse_entry_count == 0:
         msg = "ops 声明 browse 时，ui.entries 必须至少包含一个 op 为 browse 的入口"

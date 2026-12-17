@@ -1,19 +1,19 @@
 {
   "protocol": 2,
   "id": "telegram",
-  "min_solen_version": "0.7.1",
+  "min_solen_version": "0.7.2",
   "name": "Telegram（非官方）",
   "name_i18n": {
     "zh-Hans": "Telegram（非官方）",
     "zh-Hant": "Telegram（非官方）",
     "en": "Telegram (Unofficial)"
   },
-  "version": "0.1.0",
-  "description": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",
+  "version": "0.1.2",
+  "description": "按文件夹浏览频道与会话，在群组话题中查找媒体。支持多选预览、消息链接和断点续传。",
   "description_i18n": {
-    "zh-Hans": "基于 Telegram API（TDLib）的非官方视频与媒体下载插件，支持扫码或验证码登录、频道浏览与断点续传",
-    "zh-Hant": "基於 Telegram API（TDLib）的非官方影片與媒體下載外掛，支援掃碼或驗證碼登入、頻道瀏覽與斷點續傳",
-    "en": "Unofficial Telegram API (TDLib) media downloader plugin with QR or code login, channel browsing, and resumable transfers"
+    "zh-Hans": "按文件夹浏览频道与会话，在群组话题中查找媒体。支持多选预览、消息链接和断点续传。",
+    "zh-Hant": "按資料夾瀏覽頻道與對話，在群組話題中尋找媒體。支援多選預覽、訊息連結及續傳。",
+    "en": "Browse chats by folder, find media in group topics and review multiple files at once. Paste message links or resume interrupted downloads."
   },
   "author": "solen",
   "entry": "main.py",
@@ -28,7 +28,7 @@
     "scope": "account"
   },
   "ui": {
-    "version": 1,
+    "version": 2,
     "entries": [
       {
         "key": "channels",
@@ -57,22 +57,22 @@
   "settings": [
     {
       "key": "api_id",
-      "title": "自定义 Telegram API ID（可选，留空使用内置凭据）",
+      "title": "自定义 API ID（可选）",
       "title_i18n": {
-        "zh-Hans": "自定义 Telegram API ID（可选，留空使用内置凭据）",
-        "zh-Hant": "自訂 Telegram API ID（選填，留空使用內建憑證）",
-        "en": "Custom Telegram API ID (optional; leave empty for built-in)"
+        "zh-Hans": "自定义 API ID（可选）",
+        "zh-Hant": "自訂 API ID（選填）",
+        "en": "Custom API ID (optional)"
       },
       "type": "string",
       "default": ""
     },
     {
       "key": "api_hash",
-      "title": "自定义 Telegram API Hash（可选，留空使用内置凭据）",
+      "title": "API Hash（与 API ID 一并填写）",
       "title_i18n": {
-        "zh-Hans": "自定义 Telegram API Hash（可选，留空使用内置凭据）",
-        "zh-Hant": "自訂 Telegram API Hash（選填，留空使用內建憑證）",
-        "en": "Custom Telegram API Hash (optional; leave empty for built-in)"
+        "zh-Hans": "API Hash（与 API ID 一并填写）",
+        "zh-Hant": "API Hash（與 API ID 一併填寫）",
+        "en": "API Hash (required with API ID)"
       },
       "type": "secret"
     },
@@ -89,6 +89,10 @@
     }
   ],
   "claims": [
+    {
+      "hosts": ["telegram.solen.invalid"],
+      "pattern": "^https://telegram\\.solen\\.invalid/[a-f0-9]{64}$"
+    },
     {
       "hosts": ["t.me", "telegram.me", "telegram.dog"],
       "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$"
