@@ -1351,8 +1351,8 @@ def _jpeg_of_size(size: int) -> str:
     )
 
 
-@pytest.mark.parametrize("stopped", [True, False])
-def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_path: Path, *, stopped: bool) -> None:
+@pytest.mark.parametrize("retry", [None, "complete", "active", "pushed"])
+def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_path: Path, retry: str | None) -> None:
     fake = _make_resolve_fake()
     with_photo, without_photo, file_id = 42, 43, 9
     size = len(base64.b64decode(AVATAR))
@@ -1391,11 +1391,14 @@ def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_
         initial = _browse_view(pipe)
         pending = roundtrip(initial)
         assert all("avatar_jpeg" not in i for i in _items(_block(pending, "chat")["items"]))
-        active = {**photo, "local": {"is_downloading_active": True, "is_downloading_completed": False}}
+        active: dict[str, object] = {
+            **photo,
+            "local": {"is_downloading_active": True, "is_downloading_completed": False},
+        }
         fake.push_event({"@type": "updateFile", "file": active})
         pending = roundtrip(pending)
         assert "头像加载失败" not in str(pending["blocks"])
-        if stopped:
+        if retry:
             halted = {
                 **active,
                 "local": {"is_downloading_active": False, "is_downloading_completed": False, "can_be_downloaded": True},
@@ -1404,19 +1407,35 @@ def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_
             failed = roundtrip(pending)
             assert "头像加载失败" in str(failed["blocks"])
             assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "downloadFile"] == [file_id]
-            fake.handlers["downloadFile"] = lambda _t, _r: ready
-            refreshed = _browse_view(pipe, failed, "refresh_chats")
-            assert _items(_block(refreshed, "chat")["items"])[1]["avatar_jpeg"] == AVATAR
-            assert "头像加载失败" not in str(refreshed["blocks"])
-            return
-        fake.push_event({"@type": "updateFile", "file": ready})
+
+            def restart(t: FakeTdTransport, r: dict[str, object]) -> dict[str, object] | None:
+                if retry == "pushed":
+                    # 完成事件紧随响应抵达，两者之间没有新的 getChat。
+                    t.push_event({**active, "@extra": r["@extra"]})
+                    t.push_event({"@type": "updateFile", "file": ready})
+                    return None
+                return ready if retry == "complete" else active
+
+            fake.handlers["downloadFile"] = restart
+            pending = _browse_view(pipe, failed, "refresh_chats")
+            assert "头像加载失败" not in str(pending["blocks"])
+            if retry == "active":
+                pending = roundtrip(pending)
+                assert "头像加载失败" not in str(pending["blocks"])
+                assert "avatar_jpeg" not in _items(_block(pending, "chat")["items"])[1]
+        if retry in {None, "active"}:
+            fake.push_event({"@type": "updateFile", "file": ready})
         resolved = roundtrip(pending)
         cached = roundtrip(resolved)
         for view in (resolved, cached):
             assert [i.get("avatar_jpeg") for i in _items(_block(view, "chat")["items"])] == [None, AVATAR, None]
-        assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "downloadFile"] == [file_id]
+        attempts = 2 if retry else 1
+        assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "downloadFile"] == [file_id] * attempts
         assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "readFilePart"] == [file_id]
-        assert [r["chat_id"] for r in fake.sent_requests if r["@type"] == "getChat"] == [with_photo, without_photo]
+        assert [r["chat_id"] for r in fake.sent_requests if r["@type"] == "getChat"] == [
+            with_photo,
+            without_photo,
+        ] * attempts
     finally:
         pipe.close()
 

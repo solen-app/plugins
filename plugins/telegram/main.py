@@ -972,8 +972,8 @@ class TdClient:
                     return dict(current) if current is not None else None
                 self._file_cond.wait(timeout=min(remaining, TD_DOWNLOAD_POLL_INTERVAL))
 
-    def seed_file_snapshot(self, file_obj: Mapping[str, object]) -> None:
-        """写入从 `getMessage` 或 `downloadFile` 返回的最新文件对象快照。"""
+    def _record_file_snapshot(self, file_obj: Mapping[str, object]) -> None:
+        """仅接收线程写入快照，按接收顺序处理文件响应与 updateFile 事件。"""
         fid = _as_int(file_obj.get("id"))
         if fid <= 0:
             return
@@ -1059,6 +1059,11 @@ class TdClient:
             self._dispatch_event(event)
 
     def _dispatch_event(self, event: dict[str, object]) -> None:
+        ev_type = _as_str(event.get("@type"))
+        if ev_type in {"file", "updateFile"}:
+            # 先更新快照再唤醒请求线程，避免调用方回写旧响应覆盖后续的完成事件。
+            self._record_file_snapshot(event if ev_type == "file" else _as_dict(event.get("file")))
+
         extra = _as_str(event.get("@extra"))
         if extra:
             with self._seq_lock:
@@ -1067,7 +1072,6 @@ class TdClient:
                 waiter.response = event
                 waiter.event.set()
 
-        ev_type = _as_str(event.get("@type"))
         if ev_type == "updateAuthorizationState":
             state = _as_dict(event.get("authorization_state"))
             if state:
@@ -1077,13 +1081,6 @@ class TdClient:
         elif ev_type == "updateChatFolders":
             with self._folders_lock:
                 self._folders_update = event
-        elif ev_type == "updateFile":
-            file_obj = _as_dict(event.get("file"))
-            fid = _as_int(file_obj.get("id"))
-            if fid > 0:
-                with self._file_cond:
-                    self._files[fid] = file_obj
-                    self._file_cond.notify_all()
 
 
 type MediaKind = Literal["video", "audio", "document", "photo", "animation", "voice_note", "video_note"]
@@ -3765,7 +3762,6 @@ class TelegramService:
         except TdCallError as err:
             ctx.check_cancelled()
             raise map_td_error(err, default_kind="network", account_id=ctx.account_id) from err
-        client.seed_file_snapshot(updated)
         transfer.current = updated
         new_local = _as_dict(updated.get("local"))
         done = _downloaded_bytes(new_local)
@@ -3800,7 +3796,6 @@ class TelegramService:
         except TdCallError as err:
             ctx.check_cancelled()
             raise map_td_error(err, default_kind="network", account_id=ctx.account_id) from err
-        client.seed_file_snapshot(started)
         snapshot = started
         while True:
             ctx.check_cancelled()
@@ -3853,11 +3848,9 @@ class TelegramService:
 
     def _query_file_state(self, client: TdClient, file_id: int, ctx: solen_plugin.Context) -> dict[str, object]:
         try:
-            fobj = client.call({"@type": "getFile", "file_id": file_id}, ctx=ctx)
+            return client.call({"@type": "getFile", "file_id": file_id}, ctx=ctx)
         except TdCallError as err:
             raise map_td_error(err, default_kind="network", account_id=ctx.account_id) from err
-        client.seed_file_snapshot(fobj)
-        return fobj
 
     def _materialize_and_release_cache(
         self,
