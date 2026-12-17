@@ -83,6 +83,7 @@ MAX_EXT_LEN = 16
 TD_ERR_BAD_REQUEST = 400
 TD_ERR_UNAUTHORIZED = 401
 TD_ERR_TOO_MANY_REQUESTS = 429
+TD_TRANSIENT_SERVER_ERRORS = frozenset({500, 502, 503, 504})
 ERR_UNSUPPORTED = "unsupported"
 ERR_OTHER = "other"
 BYTES_PER_KIB = 1024
@@ -1857,7 +1858,7 @@ class _MediaList:
 
 def _caption_text(message: Mapping[str, object]) -> str:
     content = _as_dict(message.get("content"))
-    return _multiline_note(_as_str(_as_dict(content.get("caption")).get("text")))
+    return _as_str(_as_dict(content.get("caption")).get("text")).strip()
 
 
 def _album_id(message: Mapping[str, object]) -> int:
@@ -1869,6 +1870,7 @@ def _album_id(message: Mapping[str, object]) -> int:
 
 
 def _preview_caption(title: str, text: str) -> str:
+    text = _multiline_note(text)
     first, sep, rest = text.partition("\n")
     first_line = _single_line(first, MAX_NOTE_BYTES, fallback="")
     if first_line == title:
@@ -2008,7 +2010,7 @@ class _BrowseFlowState:
             chat["reuse"] = True
         return [chat]
 
-    def check_navigation_size(self) -> None:
+    def _navigation_usage(self) -> tuple[int, int]:
         count = len(self.listing.chats)
         # 每栏紧凑 JSON 数组占用条目本身、分隔逗号和一对方括号。
         size = self.listing.size + max(count, 1) + 1
@@ -2016,8 +2018,35 @@ class _BrowseFlowState:
             topic_count = len(self.topics.visible)
             count += topic_count
             size += self.topics.size + max(topic_count, 1) + 1
+        return count, size
+
+    def check_navigation_size(self) -> None:
+        count, size = self._navigation_usage()
         if count > MAX_NAVIGATION_ITEMS or size > MAX_NAVIGATION_BYTES:
-            solen_plugin.fail("other", "会话与话题列表过大，请切换到较小的文件夹")
+            solen_plugin.fail("changed", "会话与话题列表过大，请切换到较小的文件夹")
+
+    def finish_avatar(self, chat: _BrowseChatInfo, image: str | None) -> bool:
+        """按剩余容量替换小图。失败仅清除该行的等待状态，宿主保留缩略图。"""
+        updated = copy.copy(chat)
+        updated.small = None
+        updated.avatar_error = None
+        old_size = _items_size([chat.item()])
+        if image:
+            updated.avatar = image
+        delta = _items_size([updated.item()]) - old_size
+        if delta > 0:
+            count, size = self._navigation_usage()
+            # 未展示行按每条话题的标题、三语状态等预留 1 KiB。会话尚未加载完时再为缩略图预留 1 KiB。
+            # 至少留出一批追加响应的空间。实际追加时仍按紧凑 JSON 精确计量。
+            per_row = 2 * BYTES_PER_KIB if self.listing.more else BYTES_PER_KIB
+            reserve = max(MAX_BROWSE_REPLY_BYTES, (MAX_NAVIGATION_ITEMS - count) * per_row)
+            if size + delta + reserve > MAX_NAVIGATION_BYTES:
+                updated.avatar = chat.avatar
+                delta = _items_size([updated.item()]) - old_size
+                image = None
+        self.listing.size += delta
+        self.listing.chats[chat.chat_id] = updated
+        return image is not None
 
 
 def _navigation(
@@ -3075,7 +3104,7 @@ class TelegramService:
     # --- browse ---
 
     def handle_browse(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
-        """分步浏览频道与已保存消息：筛选、分页、展示频道官方赞助消息并导出 `entries`。"""
+        """浏览频道和已保存的消息，连续加载筛选结果，展示频道官方赞助消息并导出 `entries`。"""
         flow_id = _as_str(req.get("flow")).strip()
         event = _as_str(req.get("event")).strip()
         if not flow_id:
@@ -3084,12 +3113,17 @@ class TelegramService:
             with self._state_lock:
                 self._browse_flows.pop(flow_id, None)
             return {"cancelled": True}
-        if event == "open":
-            return self._browse_open(ctx, req, flow_id)
-        if event == "poll":
-            return self._browse_poll(ctx, req, flow_id)
-        if event in {"submit", "extend", "avatars"}:
-            return self._browse_submit(ctx, req, flow_id)
+        try:
+            if event == "open":
+                return self._browse_open(ctx, req, flow_id)
+            if event == "poll":
+                return self._browse_poll(ctx, req, flow_id)
+            if event in {"submit", "extend", "avatars"}:
+                return self._browse_submit(ctx, req, flow_id)
+        except TdCallError as err:
+            # 追加列表是只读操作，临时服务故障时仍可从原游标重试。
+            retry = event == "extend" and err.code in TD_TRANSIENT_SERVER_ERRORS
+            raise map_td_error(err, default_kind="network" if retry else "other", account_id=ctx.account_id) from err
         msg = f"未知的 browse 事件：{event}"
         raise solen_plugin.PluginError(ERR_OTHER, msg)
 
@@ -3157,20 +3191,17 @@ class TelegramService:
         flow = copy.copy(previous)
         flow.topics = copy.copy(previous.topics)
         flow.media = copy.copy(previous.media)
-        try:
-            if req.get("event") == "extend":
-                result = self._extend_navigation(client, ctx, flow, req)
-            elif req.get("event") == "avatars":
-                result = self._browse_avatars(client, ctx, flow, req)
-            else:
-                flow.last_extension = None
-                flow.reuse_chats = True
-                action = _as_str(req.get("action"))
-                values = _as_dict(req.get("values"))
-                result = self._browse_action(client, ctx, flow, action, values)
-                flow.add_folder_navigation(client, result)
-        except TdCallError as err:
-            raise map_td_error(err, account_id=ctx.account_id) from err
+        if req.get("event") == "extend":
+            result = self._extend_navigation(client, ctx, flow, req)
+        elif req.get("event") == "avatars":
+            result = self._browse_avatars(client, ctx, flow, req)
+        else:
+            flow.last_extension = None
+            flow.reuse_chats = True
+            action = _as_str(req.get("action"))
+            values = _as_dict(req.get("values"))
+            result = self._browse_action(client, ctx, flow, action, values)
+            flow.add_folder_navigation(client, result)
         _fit_browse_reply(ctx.req_id, result, flow)
         with self._state_lock:
             ctx.check_cancelled()
@@ -3225,15 +3256,10 @@ class TelegramService:
             flow.avatar_started = flow.avatar_started | {small.file_id}
             result["pending"] = True
             return result
-        updated = copy.copy(chat)
-        updated.small = None
-        if image:
-            updated.avatar = image
+        if flow.finish_avatar(chat, image):
             result["avatar_jpeg"] = image
         elif "error" not in result:
-            result["error"] = "JPEG > 64 KiB"
-        flow.listing.size += _items_size([updated.item()]) - _items_size([chat.item()])
-        flow.listing.chats[chat.chat_id] = updated
+            result["error"] = "32 MiB" if image else "JPEG > 64 KiB"
         return result
 
     def _extend_navigation(
@@ -3459,7 +3485,7 @@ class TelegramService:
                 flow.folders = _chat_folders(client.cached_folders)
                 if key not in flow.folders:
                     return _removed_folder(flow)
-            raise map_td_error(err, account_id=ctx.account_id) from err
+            raise
 
         return _render_navigation(flow)
 
@@ -3579,6 +3605,7 @@ class TelegramService:
     def _load_media(self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState) -> dict[str, object]:
         flow.require_media()
         chat = flow.selected
+        client.ensure_saved_chat(chat.chat_id, ctx)
         flow.sponsored_notes = self._fetch_sponsored_notes(client, chat.chat_id, ctx=ctx) if chat.is_channel else []
         flow.media = _MediaList()
         self._fill_media(client, ctx, flow)
@@ -3602,7 +3629,6 @@ class TelegramService:
         from_message_id: int,
     ) -> tuple[list[dict[str, object]], int]:
         cid = flow.selected.chat_id
-        client.ensure_saved_chat(cid, ctx)
         search = forum.Search(
             cid,
             flow.topic.id if flow.topic else None,
@@ -3610,24 +3636,21 @@ class TelegramService:
             flow.keyword,
             MEDIA_TYPE_FILTERS[flow.media_type],
         )
-        try:
-            messages, next_id = forum.messages(client, ctx, search, from_message_id)
-            # 群组关闭话题后，历史消息仍可能带话题标记。只在全群查询遇到标记时核对一次当前设置。
-            group_id = flow.selected.supergroup_id
-            if (
-                group_id is not None
-                and flow.topic is None
-                and any(
-                    _as_dict(msg.get("topic_id")).get("@type") == "messageTopicForum"
-                    or _as_dict(msg.get("content")).get("@type") == "messageForumTopicCreated"
-                    for msg in messages
-                )
-            ):
-                group = _supergroup_info(client, ctx, group_id, is_channel=False)
-                if group["is_forum"]:
-                    solen_plugin.fail("changed", "群组话题设置已更改，请刷新会话列表后重新选择话题")
-        except TdCallError as err:
-            raise map_td_error(err, account_id=ctx.account_id) from err
+        messages, next_id = forum.messages(client, ctx, search, from_message_id)
+        # 群组关闭话题后，历史消息仍可能带话题标记。只在全群查询遇到标记时核对一次当前设置。
+        group_id = flow.selected.supergroup_id
+        if (
+            group_id is not None
+            and flow.topic is None
+            and any(
+                _as_dict(msg.get("topic_id")).get("@type") == "messageTopicForum"
+                or _as_dict(msg.get("content")).get("@type") == "messageForumTopicCreated"
+                for msg in messages
+            )
+        ):
+            group = _supergroup_info(client, ctx, group_id, is_channel=False)
+            if group["is_forum"]:
+                solen_plugin.fail("changed", "群组话题设置已更改，请刷新会话列表后重新选择话题")
         return messages, next_id
 
     def _build_browse_entries(
@@ -3635,7 +3658,7 @@ class TelegramService:
         flow: _BrowseFlowState,
         messages: Sequence[Mapping[str, object]],
     ) -> tuple[_Preview, ...]:
-        # 此处消息已逐条核对会话和话题。只共享同一相册中唯一可确定的附文。
+        # 消息已逐条核对会话和话题。按完整附文去重，避免截断后把不同附文误认成同一段。
         albums: dict[int, set[str]] = {}
         for message in messages:
             album = _album_id(message)
@@ -4018,7 +4041,7 @@ _MEDIA_LABELS: dict[MediaKind, dict[str, str]] = {
     "video": _i18n("视频", "影片", "Video"),
     "audio": _i18n("音频", "音訊", "Audio"),
     "document": _i18n("文件", "檔案", "File"),
-    "photo": _i18n("图片", "照片", "Photo"),
+    "photo": _i18n("照片", "照片", "Photo"),
     "animation": _i18n("动画", "動畫", "Animation"),
     "voice_note": _i18n("语音", "語音訊息", "Voice message"),
     "video_note": _i18n("视频消息", "影片訊息", "Video message"),

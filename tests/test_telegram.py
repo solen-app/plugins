@@ -1541,6 +1541,46 @@ def test_avatar_cache_failure_preserves_browsing_and_refresh_respects_wire_budge
         pipe.close()
 
 
+def test_avatar_upgrades_leave_room_for_more_chats_and_topics(tmp_path: Path) -> None:
+    fake = _forum_transport()
+    large = _jpeg_of_size(65536)
+    # 384 个最大尺寸头像仅 Base64 数据就超过宿主 32 MiB 上限。
+    avatar_count = 384
+    ids = [FORUM_ID, *range(1, avatar_count + 21)]
+    fake.handlers["getChats"] = lambda _t, r: {"@type": "chats", "chat_ids": ids[: int(str(r["limit"]))]}
+    original = fake.handlers["getChat"]
+
+    def chat(t: FakeTdTransport, r: dict[str, object]) -> dict[str, object]:
+        info = _obj(original(t, r))
+        small = {"id": r["chat_id"], "size": 65536, "local": {"is_downloading_completed": True}}
+        if r["chat_id"] != FORUM_ID:
+            info["photo"] = {"minithumbnail": {"data": AVATAR}, "small": small}
+        return info
+
+    fake.handlers["getChat"] = chat
+    fake.handlers["readFilePart"] = lambda _t, _r: {"@type": "filePart", "data": large}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        view = _browse_view(pipe)
+        upgrades = 0
+        for first in range(1, avatar_count + 1, 2):
+            while str(first + 1) not in _ids(view):
+                view = _extend(pipe, view)
+            for patch in _avatars(pipe, view, str(first), str(first + 1)):
+                if patch.get("avatar_jpeg") == large:
+                    upgrades += 1
+                else:
+                    assert patch == {"id": patch["id"], "error": "32 MiB"}
+        assert 0 < upgrades < avatar_count
+        assert _block(view, "chat")["more"]
+        complete = _load_all(pipe, view)
+        assert _ids(complete) == [str(SAVED_USER_ID), *map(str, ids)]
+        topics = _load_all(pipe, _browse_view(pipe, complete, "open_chat", chat=str(FORUM_ID)), "topic")
+        assert _ids(topics, "topic") == ["1", "8", "15"]
+    finally:
+        pipe.close()
+
+
 def _full_page_transport() -> FakeTdTransport:
     # 表情符号在 SDK 转义后占 12 个字节。
     jpeg = _jpeg_of_size(4096)
@@ -1944,6 +1984,9 @@ def test_extend_beyond_one_hundred_chats_checks_offset_and_keeps_media(tmp_path:
     ("code", "message", "kind"),
     [
         (500, "NETWORK_UNAVAILABLE", "network"),
+        (502, "Bad Gateway", "network"),
+        (503, "Service Unavailable", "network"),
+        (504, "Gateway Timeout", "network"),
         (429, "FLOOD_WAIT_2", "rate_limited"),
         (400, "PROXY_CONNECTION_FAILED", "proxy"),
     ],
@@ -1989,6 +2032,52 @@ def test_short_chat_prefix_can_retry_without_skipping_or_ending_the_list(tmp_pat
         pipe.close()
 
 
+def test_media_extension_retries_server_error_and_keeps_earlier_selection(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    earlier = _video_message(_VideoSpec(SAVED_USER_ID, 1 << 20, 1))
+    latest = _video_message(_VideoSpec(SAVED_USER_ID, 2 << 20, 2))
+    fake.handlers["searchChatMessages"] = lambda _t, _r: {
+        "@type": "foundChatMessages",
+        "messages": [latest],
+        "next_from_message_id": earlier["id"],
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        view = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(SAVED_USER_ID))
+        selected = _ids(view, "preview")
+        fake.handlers["searchChatMessages"] = lambda _t, _r: {
+            "@type": "error",
+            "code": 500,
+            "message": "Internal Server Error",
+        }
+        error = _obj(_extend_request(pipe, view, "preview", len(selected))["error"])
+        assert error["kind"] == "network"
+        assert "Internal Server Error" in str(error["message"])
+        fake.handlers["searchChatMessages"] = lambda _t, r: {
+            "@type": "foundChatMessages",
+            "messages": [earlier] if r["from_message_id"] == earlier["id"] else [],
+            "next_from_message_id": 0,
+        }
+        complete = _extend(pipe, view, "preview")
+        assert _ids(complete, "preview") == [*selected, f"{SAVED_USER_ID}:{earlier['id']}"]
+        pipe.send(
+            {
+                "id": 3,
+                "op": "browse",
+                "flow": "folders",
+                "event": "submit",
+                "rev": view["rev"],
+                "action": "import_page",
+                "values": {"preview": selected},
+            }
+        )
+        entries = _items(_obj(pipe.recv_terminal(3)[0]["ok"])["entries"])
+        assert [entry["id"] for entry in entries] == selected
+    finally:
+        pipe.close()
+
+
 def test_caption_uses_only_unambiguous_album_and_omits_title(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
@@ -2000,7 +2089,11 @@ def test_caption_uses_only_unambiguous_album_and_omits_title(tmp_path: Path) -> 
         return row
 
     long_text = "山川" * 300
+    same_prefix = "山" * 1365
     rows = [
+        clip(12, "102", same_prefix + "甲"),
+        clip(11, "102", same_prefix + "乙"),
+        clip(10, "102", ""),
         clip(9, "-100", "Clip\r\n云层\x00和风\n下一行"),
         clip(8, "-100", ""),
         clip(7, "0", "旁边的文字"),
@@ -2020,7 +2113,9 @@ def test_caption_uses_only_unambiguous_album_and_omits_title(tmp_path: Path) -> 
     try:
         view = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(SAVED_USER_ID))
         items = _items(_block(view, "preview")["items"])
-        assert [item.get("caption") for item in items[:-1]] == [
+        assert items[0]["caption"] == items[1]["caption"]
+        assert "caption" not in items[2]
+        assert [item.get("caption") for item in items[3:-1]] == [
             "云层 和风\n下一行",
             "云层 和风\n下一行",
             "旁边的文字",
