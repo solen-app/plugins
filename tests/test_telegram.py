@@ -1189,13 +1189,23 @@ def test_chat_opens_new_forum_without_loading_unscoped_history(tmp_path: Path) -
     fake = _forum_transport()
     group: dict[str, object] = {"@type": "supergroup", "id": 123, "is_forum": False}
     fake.handlers["getSupergroup"] = lambda _t, _r: group
+    original = fake.handlers["getChat"]
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
         initial = _browse_view(pipe)
         group["is_forum"] = True
+        fake.handlers["getChat"] = lambda t, r: {**_obj(original(t, r)), "title": "New name"}
         topics = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
         assert _ids(topics, "topic") == ["1", "8"]
         assert not any(r["@type"] == "searchChatMessages" for r in fake.sent_requests)
+        assert topics["title"] == "New name"
+        assert "群组信息已变更" in str(topics["blocks"])
+        archive = _browse_view(pipe, topics, "open_folder", folder="archive")
+        back = _browse_view(pipe, archive, "open_folder", folder="main")
+        changed = _items(_block(back, "chat")["items"])[1]
+        assert changed["title"] == "New name"
+        assert "话题群" in str(changed["detail"])
+        assert "群组信息已变更" not in str(back["blocks"])
     finally:
         pipe.close()
 
@@ -1283,6 +1293,57 @@ def _jpeg_of_size(size: int) -> str:
     return base64.b64encode(raw[:2] + b"\xff\xfe" + (padding + 2).to_bytes(2, "big") + bytes(padding) + raw[2:]).decode(
         "ascii"
     )
+
+
+def test_return_to_folder_reads_finished_avatar_without_restarting_prefetch(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    with_photo, without_photo, file_id = 42, 43, 9
+    size = len(base64.b64decode(AVATAR))
+    photo = {
+        "@type": "file",
+        "id": file_id,
+        "size": size,
+        "local": {"can_be_downloaded": True, "is_downloading_completed": False},
+    }
+    ready = {**photo, "local": {"is_downloading_completed": True}}
+    fake.handlers["getChats"] = lambda _t, r: {
+        "@type": "chats",
+        "chat_ids": [with_photo, without_photo] if _obj(r["chat_list"])["@type"] == "chatListMain" else [],
+    }
+    fake.handlers["getChat"] = lambda _t, r: {
+        "@type": "chat",
+        "id": r["chat_id"],
+        "title": "Studio",
+        "chat_lists": [{"@type": "chatListMain"}],
+        "photo": {"small": photo} if r["chat_id"] == with_photo else None,
+    }
+    fake.handlers["downloadFile"] = lambda _t, _r: {**photo, "local": {"is_downloading_active": True}}
+    fake.handlers["readFilePart"] = lambda _t, r: (
+        {"@type": "filePart", "data": AVATAR}
+        if r["file_id"] == file_id
+        else {"@type": "error", "code": 400, "message": "Wrong file"}
+    )
+
+    pipe, _ = _open_pipe(fake, tmp_path)
+
+    def roundtrip(view: dict[str, object]) -> dict[str, object]:
+        archive = _browse_view(pipe, view, "open_folder", folder="archive")
+        return _browse_view(pipe, archive, "open_folder", folder="main")
+
+    try:
+        initial = _browse_view(pipe)
+        pending = roundtrip(initial)
+        assert all("avatar_jpeg" not in i for i in _items(_block(pending, "chat")["items"]))
+        fake.push_event({"@type": "updateFile", "file": ready})
+        resolved = roundtrip(pending)
+        cached = roundtrip(resolved)
+        for view in (resolved, cached):
+            assert [i.get("avatar_jpeg") for i in _items(_block(view, "chat")["items"])] == [None, AVATAR, None]
+        assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "downloadFile"] == [file_id]
+        assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "readFilePart"] == [file_id]
+        assert [r["chat_id"] for r in fake.sent_requests if r["@type"] == "getChat"] == [with_photo, without_photo]
+    finally:
+        pipe.close()
 
 
 def test_avatar_cache_failure_preserves_browsing_and_refresh_respects_wire_budget(tmp_path: Path) -> None:
@@ -1722,6 +1783,37 @@ def test_extend_beyond_one_hundred_chats_checks_offset_and_keeps_media(tmp_path:
         pipe.close()
 
 
+@pytest.mark.parametrize(
+    ("code", "message", "kind"),
+    [
+        (500, "NETWORK_UNAVAILABLE", "network"),
+        (429, "FLOOD_WAIT_2", "rate_limited"),
+        (400, "PROXY_CONNECTION_FAILED", "proxy"),
+    ],
+)
+def test_mid_batch_error_does_not_advance_visible_chat_offset(
+    tmp_path: Path, code: int, message: str, kind: str
+) -> None:
+    fake = _make_resolve_fake()
+    ids = list(range(1, 24))
+    fake.handlers["getChats"] = lambda _t, r: {"@type": "chats", "chat_ids": ids[: int(str(r["limit"]))]}
+    original = fake.handlers["getChat"]
+    fake.handlers["getChat"] = lambda t, r: (
+        {"@type": "error", "code": code, "message": message} if r["chat_id"] == ids[-2] else original(t, r)
+    )
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        first = _browse_view(pipe)
+        error = _extend_request(pipe, first, "chat", len(_ids(first)))
+        assert _obj(error["error"])["kind"] == kind
+        fake.handlers["getChat"] = original
+        recovered = _extend(pipe, first)
+        assert _ids(recovered) == [str(SAVED_USER_ID), *map(str, ids)]
+        assert not _block(recovered, "chat")["more"]
+    finally:
+        pipe.close()
+
+
 def test_short_chat_prefix_can_retry_without_skipping_or_ending_the_list(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     ids = [1, 2, 3]
@@ -1730,7 +1822,8 @@ def test_short_chat_prefix_can_retry_without_skipping_or_ending_the_list(tmp_pat
     try:
         first = _browse_view(pipe)
         assert _ids(first) == ["7001", "1", "2", "3"]
-        assert "error" in _extend_request(pipe, first, "chat", len(_ids(first)))
+        response = _extend_request(pipe, first, "chat", len(_ids(first)))
+        assert _obj(response["error"])["kind"] == "changed"
         ids[:] = [5, 2, 3, 1, 4]
         complete = _extend(pipe, first)
         assert _ids(complete) == [*_ids(first), "5", "4"]

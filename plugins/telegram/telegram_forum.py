@@ -19,6 +19,8 @@ _TOPIC_PAGE_SIZE = 20
 
 
 class _Client(Protocol):
+    def get_file_snapshot(self, file_id: int) -> dict[str, object] | None: ...
+
     def call(
         self, request: Mapping[str, object], *, ctx: solen_plugin.Context, timeout: float = ...
     ) -> dict[str, object]: ...
@@ -219,50 +221,88 @@ def jpeg_data(value: object, *, expected_size: int | None = None) -> str | None:
     return base64.b64encode(raw).decode("ascii")
 
 
-def _small_photo(client: _Client, ctx: solen_plugin.Context, photo: Mapping[str, object]) -> str | None:
+@dataclass(frozen=True)
+class PendingAvatar:
+    """小图正在预取。再次展示时只检查本账号的 updateFile 快照。"""
+
+    file_id: int
+
+
+def _read_avatar(client: _Client, ctx: solen_plugin.Context, photo: Mapping[str, object]) -> str | None:
     file_id = _positive(photo.get("id"))
     size = _number(photo.get("size"))
-    local = solen_plugin.as_mapping(photo.get("local"))
     if size > _MAX_AVATAR_BYTES:
+        return None
+    # readFilePart 的 count=0 表示读取整个文件。只请求已知大小的完整缓存。
+    if not size:
+        solen_plugin.fail("changed", "无法确定 Telegram 头像大小，请刷新")
+    result = client.call(
+        {"@type": "readFilePart", "file_id": file_id, "offset": 0, "count": size},
+        ctx=ctx,
+        timeout=_LOCAL_TIMEOUT,
+    )
+    image = jpeg_data(result.get("data"), expected_size=size)
+    if image is None:
+        solen_plugin.fail("changed", "Telegram 头像缓存无效，请刷新")
+    return image
+
+
+def _small_photo(client: _Client, ctx: solen_plugin.Context, photo: Mapping[str, object]) -> str | PendingAvatar | None:
+    file_id = _positive(photo.get("id"))
+    local = solen_plugin.as_mapping(photo.get("local"))
+    if _number(photo.get("size")) > _MAX_AVATAR_BYTES:
         return None
     if not local:
         solen_plugin.fail("other", "Telegram 未返回头像缓存状态，请刷新")
     if local.get("is_downloading_completed") is True:
-        # readFilePart 的 count=0 表示读取整个文件。只请求已知大小的完整缓存。
-        if not size:
-            solen_plugin.fail("changed", "无法确定 Telegram 头像大小，请刷新")
-        result = client.call(
-            {"@type": "readFilePart", "file_id": file_id, "offset": 0, "count": size},
-            ctx=ctx,
-            timeout=_LOCAL_TIMEOUT,
-        )
-        image = jpeg_data(result.get("data"), expected_size=size)
-        if image is None:
-            solen_plugin.fail("changed", "Telegram 头像缓存无效，请刷新")
-        return image
+        return _read_avatar(client, ctx, photo)
     if _number(local.get("downloaded_size", 0)) >= _MAX_AVATAR_BYTES:
         return None
-    if local.get("can_be_downloaded") is True and local.get("is_downloading_active") is not True:
-        # 缺少内联头像时低优先级预取 160×160 小图，不等待网络，下次刷新读取。
-        started = client.call(
-            {
-                "@type": "downloadFile",
-                "file_id": file_id,
-                "priority": 1,
-                "offset": 0,
-                "limit": _MAX_AVATAR_BYTES,
-                "synchronous": False,
-            },
-            ctx=ctx,
-            timeout=_LOCAL_TIMEOUT,
-        )
-        if started.get("id") != file_id:
-            solen_plugin.fail("changed", "Telegram 头像文件已变更，请刷新")
+    pending = PendingAvatar(file_id)
+    if local.get("is_downloading_active") is True:
+        return pending
+    if local.get("can_be_downloaded") is True:
+        return _pending_photo(client, ctx, pending, start=True)
     return None
 
 
-def avatar(client: _Client, ctx: solen_plugin.Context, chat: Mapping[str, object]) -> str | None:
+def _pending_photo(
+    client: _Client, ctx: solen_plugin.Context, pending: PendingAvatar, *, start: bool
+) -> str | PendingAvatar | None:
+    file_id = pending.file_id
+    snapshot = client.get_file_snapshot(file_id)
+    state = solen_plugin.as_mapping(snapshot.get("local")) if snapshot else None
+    if snapshot and state and state.get("is_downloading_completed") is True:
+        return _read_avatar(client, ctx, snapshot)
+    if not start or (state and state.get("is_downloading_active") is True):
+        return pending
+    # 低优先级预取 160×160 小图，缓存命中时 downloadFile 也可直接返回完整文件。
+    started = client.call(
+        {
+            "@type": "downloadFile",
+            "file_id": file_id,
+            "priority": 1,
+            "offset": 0,
+            "limit": _MAX_AVATAR_BYTES,
+            "synchronous": False,
+        },
+        ctx=ctx,
+        timeout=_LOCAL_TIMEOUT,
+    )
+    if started.get("id") != file_id:
+        solen_plugin.fail("changed", "Telegram 头像文件已变更，请刷新")
+    state = solen_plugin.as_mapping(started.get("local"))
+    if state and state.get("is_downloading_completed") is True:
+        return _read_avatar(client, ctx, started)
+    return pending
+
+
+def avatar(
+    client: _Client, ctx: solen_plugin.Context, chat: Mapping[str, object] | PendingAvatar
+) -> str | PendingAvatar | None:
     """优先使用会话自带的 JPEG 缩略图，仅向宿主传递有长度限制的图像数据。"""
+    if isinstance(chat, PendingAvatar):
+        return _pending_photo(client, ctx, chat, start=False)
     photo = solen_plugin.as_mapping(chat.get("photo"))
     if not photo:
         return None

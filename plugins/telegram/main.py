@@ -1670,13 +1670,15 @@ class _BrowseChatInfo:
     is_saved: bool = False
     supergroup_id: int | None = None
     is_forum: bool = False
-    avatar_jpeg: str | None = None
+    avatar: str | forum.PendingAvatar | None = None
     avatar_error: str | None = None
 
-    def load_avatar(self, client: TdClient, ctx: solen_plugin.Context, chat: Mapping[str, object]) -> None:
+    def load_avatar(
+        self, client: TdClient, ctx: solen_plugin.Context, chat: Mapping[str, object] | forum.PendingAvatar
+    ) -> None:
         """头像读取独立于会话内容。登录、限流及用户取消等整次请求错误继续上抛。"""
         try:
-            self.avatar_jpeg = forum.avatar(client, ctx, chat)
+            self.avatar = forum.avatar(client, ctx, chat)
         except TdCallError as err:
             failure = map_td_error(err, account_id=ctx.account_id)
             if failure.kind not in {"network", "other", "unavailable"}:
@@ -1697,8 +1699,8 @@ class _BrowseChatInfo:
         }
         if self.is_saved:
             item["title_i18n"] = SAVED_TITLE
-        if self.avatar_jpeg:
-            item["avatar_jpeg"] = self.avatar_jpeg
+        if isinstance(self.avatar, str):
+            item["avatar_jpeg"] = self.avatar
         elif self.avatar_error:
             # 追加批次只包含条目，错误需要随该条目显示。
             retry = _i18n("头像未加载，请刷新", "頭像未載入，請重新整理", "Refresh to retry avatar")
@@ -1864,7 +1866,30 @@ class _BrowseFlowState:
         self.keyword = _as_str(values.get("keyword")).strip()
         self.page_size = int(page_size)
 
-    def append_avatar_notice(self, blocks: list[dict[str, object]]) -> None:
+    def remember_chat(self, info: _BrowseChatInfo) -> None:
+        key = self.folder, info.chat_id
+        old = self.chat_cache.pop(key, None)
+        if old:
+            self.cache_size -= _items_size([old.item()])
+        if info.avatar_error:
+            return
+        size = _items_size([info.item()])
+        if self.cache_size + size > MAX_NAVIGATION_BYTES:
+            self.chat_cache = {}
+            self.cache_size = 0
+        self.chat_cache[key] = info
+        self.cache_size += size
+
+    def append_chat_notices(self, blocks: list[dict[str, object]]) -> None:
+        # reuse 的列表仍由宿主持有，不能在同一个响应中替换其中一行。
+        shown = self.listing.chats.get(self.chat.chat_id) if self.chat else None
+        if shown and self.chat and (shown.title, shown.detail) != (self.chat.title, self.chat.detail):
+            label = _i18n(
+                "群组信息已变更，刷新文件夹可更新会话列表。",
+                "群組資訊已變更，重新整理資料夾可更新對話清單。",
+                "Group details changed. Refresh folders to update the chat list.",
+            )
+            blocks.append({"type": "note", "text": label["zh-Hans"], "text_i18n": label})
         errors = sorted({c.avatar_error for c in self.listing.chats.values() if c.avatar_error})
         if not errors:
             return
@@ -2001,7 +2026,7 @@ def _render_navigation(flow: _BrowseFlowState, *, notice: dict[str, str] | None 
             notice = _i18n("选择会话查看媒体。", "選擇對話查看媒體。", "Choose a chat to view media.")
         elif not flow.listing.more:
             notice = _i18n("此文件夹中没有会话。", "此資料夾中沒有對話。", "This folder is empty.")
-    flow.append_avatar_notice(blocks)
+    flow.append_chat_notices(blocks)
     if notice is not None:
         blocks.append({"type": "note", "text": notice["zh-Hans"], "text_i18n": notice})
     flow.rev += 1
@@ -3223,6 +3248,12 @@ class TelegramService:
             current = self._browse_chat_info(client, ctx, chosen.chat_id, flow.folder)
             if current is None:
                 solen_plugin.fail("changed", "所选群组不在当前列表，请刷新后重新选择")
+            if current != flow.chat_cache.get((flow.folder, chosen.chat_id)):
+                # 同一群组可能同时出现于多个文件夹，已知过期的副本不能跨组复用。
+                flow.chat_cache = flow.chat_cache.copy()
+                for key in [k for k in flow.chat_cache if k[1] == chosen.chat_id]:
+                    flow.cache_size -= _items_size([flow.chat_cache.pop(key).item()])
+                flow.remember_chat(current)
             chosen = current
         return self._activate_chat(client, ctx, flow, chosen)
 
@@ -3349,18 +3380,18 @@ class TelegramService:
     def _cached_chat(
         self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState, cid: int
     ) -> _BrowseChatInfo | None:
-        key = flow.folder, cid
-        cached = flow.chat_cache.get(key)
-        if cached:
+        cached = flow.chat_cache.get((flow.folder, cid))
+        if cached is None:
+            info = self._browse_chat_info(client, ctx, cid, flow.folder)
+        elif isinstance(cached.avatar, forum.PendingAvatar):
+            info = copy.copy(cached)
+            info.load_avatar(client, ctx, cached.avatar)
+            if info == cached:
+                return cached
+        else:
             return cached
-        info = self._browse_chat_info(client, ctx, cid, flow.folder)
-        if info is not None and not info.avatar_error:
-            size = _items_size([info.item()])
-            if flow.cache_size + size > MAX_NAVIGATION_BYTES:
-                flow.chat_cache = {}
-                flow.cache_size = 0
-            flow.chat_cache[key] = info
-            flow.cache_size += size
+        if info is not None:
+            flow.remember_chat(info)
         return info
 
     def _chat_ids(self, client: TdClient, ctx: solen_plugin.Context, key: str, limit: int) -> tuple[list[int], bool]:
@@ -3511,7 +3542,7 @@ class TelegramService:
     ) -> dict[str, object]:
         flow.rev += 1
         blocks = flow.chat_navigation()
-        flow.append_avatar_notice(blocks)
+        flow.append_chat_notices(blocks)
         # 赞助消息正文由 Telegram 提供。仅标题需要翻译，避免重复传输正文。
         if flow.sponsored_notes:
             heading = _i18n("官方赞助消息", "官方贊助訊息", "Sponsored messages")
