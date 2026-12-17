@@ -889,11 +889,17 @@ class TdClient:
             extra, waiter = self._send_call(request, ctx=ctx)
         return self._await_call(request.get("@type"), extra, waiter, timeout=timeout, ctx=ctx)
 
-    def folder_state(self, ctx: solen_plugin.Context) -> dict[str, object] | None:
-        """文件夹按账号完整替换。首次打开时可能尚未收到推送，读取一次状态快照。"""
+    @property
+    def cached_folders(self) -> dict[str, object] | None:
+        """接收线程只替换整个账号快照，调用方只读。None 表示尚未收到文件夹信息。"""
         with self._folders_lock:
-            if self._folders_update is not None:
-                return self._folders_update
+            return self._folders_update
+
+    def folder_state(self, ctx: solen_plugin.Context) -> dict[str, object] | None:
+        """仅在主动打开或刷新列表时读取缺少的初始快照。"""
+        cached = self.cached_folders
+        if cached is not None:
+            return cached
         state = self.call({"@type": "getCurrentState"}, ctx=ctx)
         if not isinstance(state.get("updates"), list):
             solen_plugin.fail("other", "Telegram 未返回当前会话状态，请刷新文件夹")
@@ -1603,7 +1609,7 @@ def _chat_folders(update: dict[str, object] | None) -> dict[str, dict[str, str]]
     if len(custom) + 2 > MAX_LIST_ITEMS or not 0 <= position <= len(custom):
         solen_plugin.fail("other", "Telegram 文件夹数量或顺序异常，请刷新")
     ordered = list(custom.items())
-    ordered.insert(position, ("main", _i18n("主列表", "主要清單", "Main chats")))
+    ordered.insert(position, ("main", _i18n("所有聊天", "所有聊天", "All chats")))
     ordered.append(("archive", _i18n("已归档", "已封存", "Archived")))
     return dict(ordered)
 
@@ -1694,8 +1700,11 @@ SAVED_TITLE = _i18n("已保存的消息", "已儲存的訊息", "Saved Messages"
 DEFAULT_TOPIC_LABEL = _i18n("默认话题", "預設話題", "Default topic")
 DEFAULT_TOPIC_SHORT = _i18n("默认", "預設", "Default")
 REFRESH = _i18n("刷新", "重新整理", "Refresh")
-PREVIOUS = _i18n("上一页", "上一頁", "Previous")
-NEXT = _i18n("下一页", "下一頁", "Next")
+PREVIOUS_CHATS = _i18n("上一组会话", "上一組對話", "Prev chats")
+NEXT_CHATS = _i18n("下一组会话", "下一組對話", "Next chats")
+PREVIOUS_TOPICS = _i18n("上页话题", "上頁話題", "Prev topics")
+NEXT_TOPICS = _i18n("下页话题", "下頁話題", "Next topics")
+NEXT_MEDIA = _i18n("下页媒体", "下頁媒體", "Next media")
 
 
 def _supergroup_info(
@@ -1832,10 +1841,17 @@ class _BrowseFlowState:
         )
         blocks.append({"type": "note", "tone": "error", "text": label["zh-Hans"], "text_i18n": label})
 
-    def navigation(self) -> list[dict[str, object]]:
-        """直接打开「已保存的消息」不需要读取账号的其他会话。"""
-        if not self.folders:
-            return []
+    @property
+    def pending_folders(self) -> bool:
+        """首次同步可能先推送空列表。独立的收藏入口没有文件夹导航。"""
+        return self.folders.keys() == {"main", "archive"}
+
+    def add_folder_navigation(self, client: TdClient, result: dict[str, object]) -> None:
+        """内容加载期间仍可能收到分组。生成首栏时仅合并等待中的初始分组，不切换会话。"""
+        if not self.folders or "view" not in result:
+            return
+        if self.pending_folders:
+            self.folders = _chat_folders(client.cached_folders)
         folder = _navigation(
             "folder",
             _i18n("文件夹", "資料夾", "Folders"),
@@ -1843,22 +1859,26 @@ class _BrowseFlowState:
             value=self.folder,
             tools=[_browse_action("refresh_chats", REFRESH, [])],
         )
+        if self.pending_folders:
+            folder["pending"] = True
+        blocks = _as_list(_as_dict(result["view"])["blocks"])
+        blocks.insert(0, folder)
+
+    def chat_navigation(self) -> list[dict[str, object]]:
         if not self.folder:
-            return [folder]
+            return []
         position = self.positions[self.folder]
         tools: list[dict[str, object]] = []
         if position.index:
-            tools.append(_browse_action("prev_chats", PREVIOUS, []))
+            tools.append(_browse_action("prev_chats", PREVIOUS_CHATS, []))
         if position.current.has_next:
-            tools.append(_browse_action("next_chats", NEXT, []))
+            tools.append(_browse_action("next_chats", NEXT_CHATS, []))
         label = self.folders[self.folder]
-        if position.index or position.current.has_next:
-            page = position.index + 1
-            label = _i18n(
-                _single_line(f"{label['zh-Hans']} · 第 {page} 页"),
-                _single_line(f"{label['zh-Hant']} · 第 {page} 頁"),
-                _single_line(f"{label['en']} · Page {page}"),
-            )
+        if self.chats and (position.index or position.current.has_next):
+            offset = sum(len(page.ids) for page in position.pages[: position.index])
+            suffix = f" · {offset + 1}–{offset + len(self.chats)}"
+            budget = MAX_LABEL_BYTES - len(suffix.encode("utf-8"))
+            label = {lang: _single_line(name, budget) + suffix for lang, name in label.items()}
         chat = _navigation(
             "chat",
             label,
@@ -1866,7 +1886,7 @@ class _BrowseFlowState:
             value=str(self.chat.chat_id) if self.chat else "",
             tools=tools,
         )
-        return [folder, chat]
+        return [chat]
 
 
 def _navigation(
@@ -1934,7 +1954,7 @@ def _fit_browse_reply(req_id: int, result: dict[str, object]) -> None:
 
 
 def _render_navigation(flow: _BrowseFlowState, *, notice: dict[str, str] | None = None) -> dict[str, object]:
-    blocks = flow.navigation()
+    blocks = flow.chat_navigation()
     title = _i18n("频道与会话", "頻道與對話", "Chats and channels")
     if flow.topic_pages:
         blocks.append(_topic_block(flow.topic_pages))
@@ -1960,9 +1980,9 @@ def _render_navigation(flow: _BrowseFlowState, *, notice: dict[str, str] | None 
 def _topic_block(pages: list[forum.Page]) -> dict[str, object]:
     tools = [_browse_action("refresh_topics", REFRESH, [])]
     if len(pages) > 1:
-        tools.append(_browse_action("prev_topics", PREVIOUS, []))
+        tools.append(_browse_action("prev_topics", PREVIOUS_TOPICS, []))
     if pages[-1].next_cursor is not None:
-        tools.append(_browse_action("next_topics", NEXT, []))
+        tools.append(_browse_action("next_topics", NEXT_TOPICS, []))
     items: list[dict[str, object]] = []
     titles = [_single_line(topic.name) for topic in pages[-1].topics]
     for title, topic in zip(titles, pages[-1].topics, strict=True):
@@ -2080,7 +2100,9 @@ class TelegramService:
             solen_plugin.fail(
                 "account_required", "请求账号与当前会话不一致", reason="forbidden", account_id=ctx.account_id
             )
-        if req.get("op") in ("login", "browse") and req.get("event") == "cancel":
+        op, event = req.get("op"), req.get("event")
+        if (op in ("login", "browse") and event == "cancel") or (op == "browse" and event == "poll"):
+            # 只操作本地状态，不等待或变更下载中的账号代理。
             yield
             return
         with self._route_lock:
@@ -2966,6 +2988,8 @@ class TelegramService:
             return {"cancelled": True}
         if event == "open":
             return self._browse_open(ctx, req, flow_id)
+        if event == "poll":
+            return self._browse_poll(ctx, req, flow_id)
         if event == "submit":
             return self._browse_submit(ctx, req, flow_id)
         msg = f"未知的 browse 事件：{event}"
@@ -2982,6 +3006,7 @@ class TelegramService:
             result = self._load_browse_page(client, ctx, flow, from_message_id=0, reset_page=True)
         else:
             result = self._navigate_chats(client, ctx, flow, "refresh_chats", {})
+        flow.add_folder_navigation(client, result)
         _fit_browse_reply(ctx.req_id, result)
         with self._state_lock:
             ctx.check_cancelled()
@@ -2990,13 +3015,44 @@ class TelegramService:
             self._browse_flows[flow_id] = flow
         return result
 
+    def _browse_flow_locked(self, flow_id: str, rev: object) -> _BrowseFlowState:
+        flow = self._browse_flows.get(flow_id)
+        if flow is None:
+            solen_plugin.fail("other", "浏览会话不存在或已结束")
+        if not isinstance(rev, int) or isinstance(rev, bool) or rev != flow.rev:
+            solen_plugin.fail("other", "浏览内容已更新，请重新选择")
+        return flow
+
+    def _browse_poll(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
+        """仅检查绑定账号已收到的更新，重复读取不消费快照或推进视图版本。"""
+        with self._state_lock:
+            ctx.check_cancelled()
+            flow = self._browse_flow_locked(flow_id, req.get("rev"))
+            if not flow.pending_folders:
+                solen_plugin.fail("other", "当前视图未在等待文件夹")
+            client = self._client
+            if (
+                client is None
+                or client.auth_state_type != "authorizationStateReady"
+                or not ctx.account_id
+                or not self._me_cache
+                or str(self._me_cache.get("id")) != ctx.account_id
+            ):
+                solen_plugin.fail(
+                    "account_required",
+                    "当前 Telegram 账号登录状态已失效，请重新登录",
+                    reason="expired",
+                    account_id=ctx.account_id,
+                )
+            cached = client.cached_folders
+        folders = _chat_folders(cached)
+        if folders.keys() == flow.folders.keys():
+            return {"pending": True}
+        return {"items": _folder_items(folders)}
+
     def _browse_submit(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
         with self._state_lock:
-            previous = self._browse_flows.get(flow_id)
-            if previous is None:
-                solen_plugin.fail("other", "浏览会话不存在或已结束")
-            if req.get("rev") != previous.rev:
-                solen_plugin.fail("other", "浏览内容已更新，请重新选择")
+            previous = self._browse_flow_locked(flow_id, req.get("rev"))
         # 成功后才替换整个视图，避免加载失败时旧媒体仍可按新话题的状态提交。
         client = self._require_ready_client(ctx)
         flow = copy.deepcopy(previous)
@@ -3006,6 +3062,7 @@ class TelegramService:
             result = self._browse_action(client, ctx, flow, action, values)
         except TdCallError as err:
             raise map_td_error(err, account_id=ctx.account_id) from err
+        flow.add_folder_navigation(client, result)
         _fit_browse_reply(ctx.req_id, result)
         with self._state_lock:
             ctx.check_cancelled()
@@ -3167,6 +3224,9 @@ class TelegramService:
         key = flow.folder or "main"
         if action == "open_folder":
             key = _as_str(values.get("folder"))
+            # 轮询只补充宿主首栏，点新分组时仍使用同一版视图。
+            if flow.pending_folders:
+                flow.folders = _chat_folders(client.cached_folders)
             if key not in flow.folders:
                 solen_plugin.fail("other", "请重新选择文件夹")
         try:
@@ -3174,18 +3234,17 @@ class TelegramService:
             if key not in flow.folders:
                 return _removed_folder(flow)
             self._load_chat_list(client, ctx, flow, key, action)
-            if key not in {"main", "archive"}:
-                # 加载会话期间，另一台设备可能已经改名或删除了文件夹。
-                flow.folders = _chat_folders(client.folder_state(ctx))
-                if key not in flow.folders:
-                    return _removed_folder(flow)
+            # 加载会话期间可能收到首批分组，也可能有文件夹被改名或删除。
+            flow.folders = _chat_folders(client.cached_folders)
+            if key not in flow.folders:
+                return _removed_folder(flow)
         except TdCallError as err:
             if (
                 key not in {"main", "archive"}
                 and err.code == TD_ERR_BAD_REQUEST
                 and err.message == "Chat list not found"
             ):
-                flow.folders = _chat_folders(client.folder_state(ctx))
+                flow.folders = _chat_folders(client.cached_folders)
                 if key not in flow.folders:
                     return _removed_folder(flow)
             raise map_td_error(err, account_id=ctx.account_id) from err
@@ -3391,7 +3450,7 @@ class TelegramService:
         error_notice: bool = False,
     ) -> dict[str, object]:
         flow.rev += 1
-        blocks = flow.navigation()
+        blocks = flow.chat_navigation()
         flow.append_avatar_notice(blocks)
         # 赞助消息正文由 Telegram 提供。仅标题需要翻译，避免重复传输正文。
         if flow.sponsored_notes:
@@ -3474,14 +3533,7 @@ class TelegramService:
                 }
             )
         if flow.next_from_id > 0:
-            actions.append(
-                {
-                    "id": "next_page",
-                    "label": "下一页",
-                    "label_i18n": NEXT,
-                    "send": [],
-                }
-            )
+            actions.append(_browse_action("next_page", NEXT_MEDIA, []))
         title = flow.selected.title
         if flow.topic is not None:
             actions.append(_browse_action("back_topics", _i18n("返回话题", "返回話題", "Topics"), []))

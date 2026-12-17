@@ -1321,9 +1321,161 @@ def test_large_reply_keeps_every_avatar_and_original_import_title(tmp_path: Path
         pipe.close()
 
 
+def _poll_folders(pipe: _LivePipe, view: dict[str, object], req_id: int, *, flow: str = "folders") -> dict[str, object]:
+    pipe.send({"id": req_id, "op": "browse", "event": "poll", "flow": flow, "rev": view["rev"]})
+    return pipe.recv_terminal(req_id)[0]
+
+
+def _wait_for_folders(pipe: _LivePipe, view: dict[str, object]) -> list[dict[str, object]]:
+    # 通过实际接收线程分发 updateChatFolders，不假设推送和协议请求的线程调度顺序。
+    for req_id in range(200, 300):
+        result = _obj(_poll_folders(pipe, view, req_id)["ok"])
+        if "items" in result:
+            assert set(result) == {"items"}
+            return _items(result["items"])
+        assert result == {"pending": True}
+        time.sleep(0.01)
+    pytest.fail("接收线程未能及时显示账号文件夹")
+
+
+@pytest.mark.parametrize("initial", ["missing", "empty"])
+def test_late_folders_leave_selected_media_and_revision_intact(tmp_path: Path, initial: str) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getCurrentState"] = lambda _t, _r: {
+        "@type": "updates",
+        "updates": [_folder_update()] if initial == "empty" else [],
+    }
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    fake.handlers["searchChatMessages"] = lambda _t, _r: {
+        "@type": "foundChatMessages",
+        "messages": [_video_message(_VideoSpec(SAVED_USER_ID, i << 20, i)) for i in (8, 7)],
+        "next_from_message_id": 0,
+    }
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        main = _browse_view(pipe)
+        assert _block(main, "folder")["pending"] is True
+        media = _browse_view(pipe, main, "open_chat", chat=str(SAVED_USER_ID))
+        before = _block(media, "folder")
+        assert before["pending"] is True
+        selected = _ids(media, "preview")[1]
+        requests = len(fake.sent_requests)
+        assert _poll_folders(pipe, media, 91)["ok"] == {"pending": True}
+        fake.push_event(_folder_update((9, "所有聊天"), (12, "Studio"), position=1))
+        items = _wait_for_folders(pipe, media)
+        assert [row["id"] for row in items] == ["9", "main", "12", "archive"]
+        assert all("avatar_jpeg" not in row for row in items)
+        old_main, old_archive = _items(before["items"])
+        assert items[1] == {**old_main, "detail": items[1]["detail"], "detail_i18n": items[1]["detail_i18n"]}
+        assert items[3] == old_archive
+        assert _poll_folders(pipe, media, 301)["ok"] == {"items": items}
+        assert len(fake.sent_requests) == requests
+        pipe.send(
+            {
+                "id": 302,
+                "op": "browse",
+                "event": "submit",
+                "flow": "folders",
+                "rev": media["rev"],
+                "action": "import_page",
+                "values": {"preview": [selected]},
+            }
+        )
+        entries = _items(_obj(pipe.recv_terminal(302)[0]["ok"])["entries"])
+        assert [item["id"] for item in entries] == [selected]
+    finally:
+        pipe.close()
+
+
+def test_new_folders_are_selectable_at_original_revision_and_poll_stops_on_cancel(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        view = _browse_view(pipe)
+        fake.push_event(_folder_update((17, "Studio")))
+        items = _wait_for_folders(pipe, view)
+        selected = _browse_view(pipe, view, "open_folder", folder=str(items[1]["id"]))
+        assert _block(selected, "folder")["value"] == "17"
+        assert "pending" not in _block(selected, "folder")
+        assert "error" in _poll_folders(pipe, view, 301)
+        assert "error" in _poll_folders(pipe, selected, 302)
+        fake.push_event(_folder_update())
+        removed = _browse_view(pipe, selected, "refresh_chats")
+        assert _block(removed, "folder")["pending"] is True
+        pipe.send({"id": 303, "op": "browse", "flow": "folders", "event": "cancel"})
+        assert pipe.recv_terminal(303)[0]["ok"] == {"cancelled": True}
+        assert "error" in _poll_folders(pipe, removed, 304)
+        pipe.send({"id": 305, "op": "browse", "flow": "saved", "event": "open", "entry": "saved"})
+        saved = _obj(_obj(pipe.recv_terminal(305)[0]["ok"])["view"])
+        assert "error" in _poll_folders(pipe, saved, 306, flow="saved")
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("request_type", ["getChats", "getChat"])
+def test_first_chat_list_includes_folders_received_while_loading(tmp_path: Path, request_type: str) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getCurrentState"] = lambda _t, _r: {"@type": "updates", "updates": [_folder_update()]}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [321]}
+    handler = fake.handlers[request_type]
+
+    def update(t: FakeTdTransport, r: dict[str, object]) -> dict[str, object] | None:
+        t.push_event(_folder_update((9, "Studio")))
+        return handler(t, r)
+
+    fake.handlers[request_type] = update
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        view = _browse_view(pipe)
+        assert _ids(view, "folder") == ["main", "9", "archive"]
+        assert "pending" not in _block(view, "folder")
+    finally:
+        pipe.close()
+
+
+def test_poll_during_chat_switch_does_not_cancel_submit_or_restore_stale_folders(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": []}
+    entered, release = threading.Event(), threading.Event()
+
+    def search(t: FakeTdTransport, _req: dict[str, object]) -> dict[str, object]:
+        t.push_event(_folder_update((9, "Studio")))
+        entered.set()
+        if not release.wait(timeout=5):
+            return {"@type": "error", "code": 500, "message": "Timed out"}
+        return {"@type": "foundChatMessages", "messages": [], "next_from_message_id": 0}
+
+    fake.handlers["searchChatMessages"] = search
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        main = _browse_view(pipe)
+        pipe.send(
+            {
+                "id": 2,
+                "op": "browse",
+                "event": "submit",
+                "flow": "folders",
+                "rev": main["rev"],
+                "action": "open_chat",
+                "values": {"chat": str(SAVED_USER_ID)},
+            }
+        )
+        assert entered.wait(timeout=3)
+        assert [item["id"] for item in _wait_for_folders(pipe, main)] == ["main", "9", "archive"]
+        release.set()
+        result = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["view"])
+        assert _ids(result, "folder") == ["main", "9", "archive"]
+        assert "pending" not in _block(result, "folder")
+        assert _block(result, "chat")["value"] == str(SAVED_USER_ID)
+    finally:
+        release.set()
+        pipe.close()
+
+
 def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
-    update = _folder_update((9, "🗂 工作"), (8, "🗂 工作"), (17, "已归档"), (18, "主列表"), position=1)
+    update = _folder_update((9, "🗂 工作"), (8, "🗂 工作"), (17, "已归档"), (18, "所有聊天"), position=1)
     grouped: dict[object, list[dict[str, object]]] = {
         200: [{"@type": "chatListMain"}],
         300: [{"@type": "chatListArchive"}],
@@ -1358,9 +1510,8 @@ def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> N
     fake.handlers["getChats"] = chats
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        main = _browse_view(pipe)
-        assert _ids(main) == ["7001", "200"]
-        folders = main
+        folders = _browse_view(pipe)
+        assert _ids(folders) == ["7001", "200"]
         assert _ids(folders, "folder") == ["9", "main", "8", "17", "18", "archive"]
         details = {row["id"]: str(row["detail"]) for row in _items(_items(folders["blocks"])[0]["items"])}
         assert "第 1 个" in details["9"]
@@ -1373,8 +1524,9 @@ def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> N
         archived = _browse_view(pipe, empty, "open_folder", folder="archive")
         assert _ids(archived) == ["300"]
         page_one = _browse_view(pipe, archived, "open_folder", folder="9")
-        assert "🗂 工作" in str(_block(page_one, "chat")["label"])
+        assert _block(page_one, "chat")["label"] == "🗂 工作 · 1–20"
         page_two = _browse_view(pipe, page_one, "next_chats")
+        assert _block(page_two, "chat")["label"] == "🗂 工作 · 21–22"
         assert _ids(page_one) + _ids(page_two) == [str(cid) for cid in range(110, 132)]
         results = _browse_view(pipe, page_two, "open_chat", chat="131")
         assert _ids(results) == _ids(page_two)
