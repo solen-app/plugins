@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import os
 import queue
@@ -220,6 +221,7 @@ class _LivePipe:
     """支持后台线程持续收发 JSON 行的双向文本通道，用于测试 `multiplex` 全双工交互。"""
 
     def __init__(self, app: solen_plugin.Plugin) -> None:
+        self.extend_ids = itertools.count(500)
         self._in_r, self._in_w = os.pipe()
         self._out_r, self._out_w = os.pipe()
         self._req_reader = os.fdopen(self._in_r, "r", encoding="utf-8", buffering=1)
@@ -949,10 +951,56 @@ def _browse_view(
     assert len(json.dumps(response, ensure_ascii=True)) + 1 <= 256 * 1024
     assert "ok" in response, response
     result = _obj(_obj(response["ok"])["view"])
-    for block in _items(result["blocks"]):
+    blocks = _items(result["blocks"])
+    for block in blocks:
+        if block.get("reuse"):
+            assert view is not None
+            old = _block(view, str(block["key"]))
+            assert block["items"] == []
+            assert block["more"] == old["more"]
+            assert _block(view, "folder")["value"] == _block(result, "folder")["value"]
+            block["items"] = old["items"]
         if block["type"] == "navigation" and "value" in block:
             assert block["value"] in [item["id"] for item in _items(block["items"])]
-    return result
+    return {**result, "blocks": blocks}
+
+
+def _extend_request(pipe: _LivePipe, view: dict[str, object], key: str, offset: int) -> dict[str, object]:
+    req_id = next(pipe.extend_ids)
+    pipe.send(
+        {
+            "id": req_id,
+            "op": "browse",
+            "event": "extend",
+            "flow": "folders",
+            "rev": view["rev"],
+            "key": key,
+            "offset": offset,
+        }
+    )
+    response = pipe.recv_terminal(req_id)[0]
+    assert len(json.dumps(response)) + 1 <= 256 * 1024
+    return response
+
+
+def _extend(pipe: _LivePipe, view: dict[str, object], key: str = "chat") -> dict[str, object]:
+    blocks = _items(view["blocks"])
+    nav = next(b for b in blocks if b.get("key") == key)
+    assert nav["more"] is True
+    items = _items(nav["items"])
+    result = _obj(_extend_request(pipe, view, key, len(items))["ok"])
+    assert set(result) == {"items", "more"}
+    new = _items(result["items"])
+    assert new or result["more"] is False
+    nav = {**nav, "items": items + new, "more": result["more"]}
+    assert len(items + new) == len({item["id"] for item in items + new})
+    return {**view, "blocks": [nav if b.get("key") == key else b for b in blocks]}
+
+
+def _load_all(pipe: _LivePipe, view: dict[str, object], key: str = "chat") -> dict[str, object]:
+    while _block(view, key)["more"]:
+        view = _extend(pipe, view, key)
+    return view
 
 
 def _folder_update(*folders: tuple[int, str], position: int = 0) -> dict[str, object]:
@@ -1040,6 +1088,36 @@ def _forum_transport() -> FakeTdTransport:
     return fake
 
 
+def test_topic_overlap_and_empty_final_batch_keep_earlier_topics_selectable(tmp_path: Path) -> None:
+    fake = _forum_transport()
+    original = fake.handlers["getForumTopics"]
+    first_end, second_end = 8, 15
+
+    def reordered(t: FakeTdTransport, req: dict[str, object]) -> dict[str, object]:
+        offset = req["offset_forum_topic_id"]
+        result = original(t, req)
+        assert result is not None
+        if offset == first_end:
+            prior = original(t, {**req, "offset_forum_topic_id": 0})
+            assert prior is not None
+            result["topics"] = [*_items(prior["topics"]), *_items(result["topics"])]
+            result["next_offset_forum_topic_id"] = second_end
+        if offset == second_end:
+            result["topics"] = []
+        return result
+
+    fake.handlers["getForumTopics"] = reordered
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        first = _browse_view(pipe, _browse_view(pipe), "open_chat", chat=str(FORUM_ID))
+        complete = _load_all(pipe, first, "topic")
+        assert _ids(complete, "topic") == ["1", "8", "15"]
+        result = _browse_view(pipe, complete, "open_topic", topic="8")
+        assert _ids(result, "preview") == [f"{FORUM_ID}:{8 << 20}"]
+    finally:
+        pipe.close()
+
+
 def test_browse_forum_keeps_avatars_and_scope_across_paging_search_and_history(tmp_path: Path) -> None:
     fake = _forum_transport()
     pipe, _ = _open_pipe(fake, tmp_path)
@@ -1048,15 +1126,16 @@ def test_browse_forum_keeps_avatars_and_scope_across_paging_search_and_history(t
         topics = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
         assert _ids(topics, "topic") == ["1", "8"]
         assert [item["detail"] for item in _items(_block(topics, "topic")["items"])] == ["默认话题 · #1", "#8"]
-        page = _browse_view(pipe, topics, "next_topics")
-        assert _ids(page, "topic") == ["15"]
+        assert _block(topics, "chat").get("reuse") is True
+        page = _extend(pipe, topics, "topic")
+        assert _ids(page, "topic") == ["1", "8", "15"]
+        assert _items(_block(page, "topic")["items"])[-1]["detail"] == "#15"
         media = _browse_view(pipe, page, "open_topic", topic="15")
         assert _ids(media, "preview") == [f"{FORUM_ID}:{15 << 20}"]
         assert [row.get("avatar_jpeg") for row in _items(_block(media, "chat")["items"])] == [None, AVATAR, AVATAR]
         back = _browse_view(pipe, media, "back_topics")
-        assert _ids(back, "topic") == ["15"]
-        first = _browse_view(pipe, back, "prev_topics")
-        general = _browse_view(pipe, first, "open_topic", topic="1")
+        assert _ids(_load_all(pipe, back, "topic"), "topic") == _ids(page, "topic")
+        general = _browse_view(pipe, back, "open_topic", topic="1")
         lookup = _browse_view(pipe, general, "search", keyword="studio")
         history = _browse_view(pipe, lookup, "search", keyword="", media_type="all")
         assert (
@@ -1235,6 +1314,7 @@ def test_avatar_cache_failure_preserves_browsing_and_refresh_respects_wire_budge
     try:
         view = _browse_view(pipe)
         assert "TDLib 400" in str(view["blocks"])
+        view = _load_all(pipe, view)
         assert _ids(view) == [str(SAVED_USER_ID), *map(str, sizes)]
         rows = _items(_block(view, "chat")["items"])
         assert "avatar_jpeg" not in rows[1]
@@ -1243,10 +1323,9 @@ def test_avatar_cache_failure_preserves_browsing_and_refresh_respects_wire_budge
         fake.handlers["readFilePart"] = photo
         refreshed = _browse_view(pipe, view, "refresh_chats")
         assert "TDLib 400" not in str(refreshed["blocks"])
-        rows = _items(_block(refreshed, "chat")["items"])
-        assert rows[1]["avatar_jpeg"] == photos[1]
-        assert any("avatar_jpeg" in row for row in rows[4:])
-        assert any("avatar_jpeg" not in row for row in rows[4:])
+        assert _block(refreshed, "chat")["more"] is True
+        rows = _items(_block(_load_all(pipe, refreshed), "chat")["items"])
+        assert [row["avatar_jpeg"] for row in rows[1:]] == list(photos.values())
     finally:
         pipe.close()
 
@@ -1294,7 +1373,8 @@ def _full_page_transport() -> FakeTdTransport:
 def test_large_reply_keeps_every_avatar_and_original_import_title(tmp_path: Path) -> None:
     pipe, _ = _open_pipe(_full_page_transport(), tmp_path)
     try:
-        page = _browse_view(pipe, _browse_view(pipe), "open_folder", folder="9")
+        page = _load_all(pipe, _browse_view(pipe, _browse_view(pipe), "open_folder", folder="9"))
+        assert _ids(page) == [str(FORUM_ID - i) for i in range(20)]
         view = _browse_view(pipe, page, "open_chat", chat=str(FORUM_ID))
         full = _browse_view(pipe, view, "search", keyword="🌍" * 1024, page_size="100")
         assert all(item["avatar_jpeg"] for item in _items(_block(full, "chat")["items"]))
@@ -1473,7 +1553,7 @@ def test_poll_during_chat_switch_does_not_cancel_submit_or_restore_stale_folders
         pipe.close()
 
 
-def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> None:
+def test_chat_folder_order_empty_archive_and_return_without_loading_media(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     update = _folder_update((9, "🗂 工作"), (8, "🗂 工作"), (17, "已归档"), (18, "所有聊天"), position=1)
     grouped: dict[object, list[dict[str, object]]] = {
@@ -1523,21 +1603,20 @@ def test_chat_folder_order_empty_archive_and_return_to_page(tmp_path: Path) -> N
         assert all(a["id"] != "open_chat" for a in _items(empty["actions"]))
         archived = _browse_view(pipe, empty, "open_folder", folder="archive")
         assert _ids(archived) == ["300"]
-        page_one = _browse_view(pipe, archived, "open_folder", folder="9")
-        assert _block(page_one, "chat")["label"] == "🗂 工作 · 1–20"
-        page_two = _browse_view(pipe, page_one, "next_chats")
-        assert _block(page_two, "chat")["label"] == "🗂 工作 · 21–22"
-        assert _ids(page_one) + _ids(page_two) == [str(cid) for cid in range(110, 132)]
-        results = _browse_view(pipe, page_two, "open_chat", chat="131")
-        assert _ids(results) == _ids(page_two)
-        refreshed = _browse_view(pipe, results, "refresh_chats")
-        assert _ids(refreshed) == _ids(page_two)
-        assert _block(refreshed, "chat")["value"] == "131"
-        returned = _browse_view(pipe, refreshed, "open_folder", folder="main")
-        back = _browse_view(pipe, returned, "open_folder", folder="9")
-        assert _ids(back) == _ids(page_two)
-        assert _block(back, "chat")["value"] == "131"
-        assert _ids(_browse_view(pipe, back, "prev_chats")) == _ids(page_one)
+        first = _browse_view(pipe, archived, "open_folder", folder="9")
+        assert _block(first, "chat")["label"] == "🗂 工作"
+        assert not _block(first, "chat")["tools"]
+        listed = _extend(pipe, first)
+        assert _ids(listed) == [str(cid) for cid in range(110, 132)]
+        results = _browse_view(pipe, listed, "open_chat", chat="131")
+        assert _ids(results) == _ids(listed)
+        assert _block(results, "chat")["value"] == "131"
+        fake.sent_requests.clear()
+        returned = _browse_view(pipe, results, "open_folder", folder="main")
+        back = _load_all(pipe, _browse_view(pipe, returned, "open_folder", folder="9"))
+        assert _ids(back) == _ids(listed)
+        assert "value" not in _block(back, "chat")
+        assert not any(r["@type"] in {"searchChatMessages", "getChat"} for r in fake.sent_requests)
     finally:
         pipe.close()
 
@@ -1573,7 +1652,7 @@ def test_refresh_accepts_late_folders_and_removed_folder_requires_new_selection(
         pipe.close()
 
 
-def test_reordered_chats_keep_each_page_and_selection_until_refresh(tmp_path: Path) -> None:
+def test_reordered_chats_append_without_replacing_selection(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
     order = list(range(1, 22))
     group = {"@type": "chatListFolder", "chat_folder_id": 9}
@@ -1596,48 +1675,66 @@ def test_reordered_chats_keep_each_page_and_selection_until_refresh(tmp_path: Pa
         assert _ids(first) == [str(cid) for cid in order[:-1]]
         order.insert(0, order.pop())
         selected = _browse_view(pipe, first, "open_chat", chat="7")
-        second = _browse_view(pipe, selected, "next_chats")
-        assert _ids(second) == ["21"]
+        second = _extend(pipe, selected)
+        assert _ids(second) == [*_ids(first), "21"]
+        assert _block(second, "chat")["value"] == "7"
         back = _browse_view(pipe, second, "open_chat", chat="21")
-        assert _ids(back) == ["21"]
-        previous = _browse_view(pipe, back, "prev_chats")
-        assert _ids(previous) == _ids(first)
-        assert _block(previous, "chat")["value"] == "7"
+        assert _ids(back) == _ids(second)
         order.remove(7)
-        changed = _browse_view(pipe, previous, "open_folder", folder="9")
-        assert "7" not in _ids(changed)
-        assert "所选会话已移出列表" in str(changed["blocks"])
-        refreshed = _browse_view(pipe, changed, "refresh_chats")
-        assert _ids(refreshed) == [str(cid) for cid in order]
-        assert all(a["id"] != "next_chats" for a in _items(_block(refreshed, "chat")["tools"]))
+        changed = _browse_view(pipe, back, "open_folder", folder="9")
+        assert _ids(changed) == [str(cid) for cid in order]
+        assert "value" not in _block(changed, "chat")
+        assert not _block(changed, "chat")["more"]
     finally:
         pipe.close()
 
 
-def test_chat_refresh_keeps_selection_only_while_visible(tmp_path: Path) -> None:
+def test_extend_beyond_one_hundred_chats_checks_offset_and_keeps_media(tmp_path: Path) -> None:
     fake = _make_resolve_fake()
-    ids = [3, 7, 9]
-    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": ids}
+    ids = list(range(1, 143))
+    fake.handlers["getChats"] = lambda _t, r: {
+        "@type": "chats",
+        "chat_ids": ids[: int(str(r["limit"]))],
+        "total_count": len(ids),
+    }
     pipe, _ = _open_pipe(fake, tmp_path)
     try:
-        selected = _browse_view(pipe, _browse_view(pipe), "open_chat", chat="7")
+        opening = _browse_view(pipe)
+        assert "error" in _extend_request(pipe, opening, "topic", 0)
+        assert "error" in _extend_request(pipe, opening, "chat", len(_ids(opening)) + 1)
+        media = _browse_view(pipe, opening, "open_chat", chat="7")
+        assert "error" in _extend_request(pipe, opening, "chat", len(_ids(opening)))
+        first = _extend(pipe, media)
+        again = _extend(pipe, media)
+        assert first == again
+        complete = _load_all(pipe, first)
+        assert _ids(complete) == [str(SAVED_USER_ID), *map(str, ids)]
+        assert "error" in _extend_request(pipe, complete, "chat", len(_ids(complete)))
+        assert _block(complete, "chat")["value"] == "7"
+        selected = _browse_view(pipe, complete, "open_chat", chat=str(ids[-1]))
+        assert _block(selected, "chat")["value"] == str(ids[-1])
+        fake.sent_requests.clear()
         refreshed = _browse_view(pipe, selected, "refresh_chats")
-        assert _block(refreshed, "chat")["value"] == "7"
-        ids.insert(0, ids.pop())
-        reordered = _browse_view(pipe, refreshed, "refresh_chats")
-        assert _block(reordered, "chat")["value"] == "7"
-        ids[:0] = range(20, 40)
-        moved = _browse_view(pipe, reordered, "refresh_chats")
-        assert "7" not in _ids(moved)
-        assert "value" not in _block(moved, "chat")
-        assert "所选会话不在当前页" in str(moved["blocks"])
-        second = _browse_view(pipe, moved, "next_chats")
-        assert "7" in _ids(second)
-        chosen = _browse_view(pipe, second, "open_chat", chat="7")
-        del ids[:20]
-        smaller = _browse_view(pipe, chosen, "refresh_chats")
-        assert _block(smaller, "chat")["value"] == "7"
-        assert _ids(smaller) == _ids(reordered)
+        assert _ids(refreshed) == _ids(opening)
+        assert "value" not in _block(refreshed, "chat")
+        assert not any(r["@type"] == "searchChatMessages" for r in fake.sent_requests)
+    finally:
+        pipe.close()
+
+
+def test_short_chat_prefix_can_retry_without_skipping_or_ending_the_list(tmp_path: Path) -> None:
+    fake = _make_resolve_fake()
+    ids = [1, 2, 3]
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": ids[:], "total_count": 5}
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        first = _browse_view(pipe)
+        assert _ids(first) == ["7001", "1", "2", "3"]
+        assert "error" in _extend_request(pipe, first, "chat", len(_ids(first)))
+        ids[:] = [5, 2, 3, 1, 4]
+        complete = _extend(pipe, first)
+        assert _ids(complete) == [*_ids(first), "5", "4"]
+        assert not _block(complete, "chat")["more"]
     finally:
         pipe.close()
 

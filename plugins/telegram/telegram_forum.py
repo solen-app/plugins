@@ -12,8 +12,6 @@ import solen_plugin
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-# 一页 20 个常规头像经 Base64 编码后最多占 107 KiB。大图按页面剩余字节分配。
-DEFAULT_AVATAR_BYTES = 4096
 _MAX_AVATAR_BYTES = 64 * 1024
 _MAX_AVATAR_CHARS = 4 * ((_MAX_AVATAR_BYTES + 2) // 3)
 _LOCAL_TIMEOUT = 1.0
