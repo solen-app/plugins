@@ -1091,6 +1091,53 @@ def _forum_transport() -> FakeTdTransport:
     return fake
 
 
+def test_full_chat_list_keeps_navigation_when_topics_no_longer_fit(tmp_path: Path) -> None:
+    fake = _forum_transport()
+    # 主列表还包含账号自己的收藏会话。
+    limit = 10_000
+    ids = [FORUM_ID, *range(10000, 10000 + limit - 2)]
+    fake.handlers["getChats"] = lambda _t, r: {"@type": "chats", "chat_ids": ids[: int(str(r["limit"]))]}
+    original_chat = fake.handlers["getChat"]
+    fake.handlers["getChat"] = lambda t, r: (
+        _obj(original_chat(t, r))
+        if r["chat_id"] == FORUM_ID
+        else {"@type": "chat", "id": r["chat_id"], "title": "Profile", "chat_lists": [{"@type": "chatListMain"}]}
+    )
+    original_search = fake.handlers["searchChatMessages"]
+    fake.handlers["searchChatMessages"] = lambda t, r: (
+        original_search(t, r)
+        if r["chat_id"] == FORUM_ID
+        else {
+            "@type": "foundChatMessages",
+            "messages": [_video_message(_VideoSpec(SAVED_USER_ID, 1 << 20, 1))],
+            "next_from_message_id": 0,
+        }
+    )
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        initial = _browse_view(pipe)
+        topics = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
+        media = _browse_view(pipe, topics, "open_topic", topic="8")
+        complete = _load_all(pipe, media)
+        assert len(_ids(complete)) == limit
+        back = _browse_view(pipe, complete, "back_topics")
+        again = _browse_view(pipe, back, "open_chat", chat=str(FORUM_ID))
+        for view in (back, again):
+            assert _ids(view) == _ids(complete)
+            assert _block(view, "chat")["value"] == str(FORUM_ID)
+            assert all(block.get("key") != "topic" for block in _items(view["blocks"]))
+            assert any(
+                block.get("tone") == "error" and "上限" in str(block["text"]) for block in _items(view["blocks"])
+            )
+        saved = _browse_view(pipe, again, "open_chat", chat=str(SAVED_USER_ID))
+        assert _ids(saved, "preview") == [f"{SAVED_USER_ID}:{1 << 20}"]
+        refreshed = _browse_view(pipe, saved, "refresh_chats")
+        reopened = _browse_view(pipe, refreshed, "open_chat", chat=str(FORUM_ID))
+        assert _ids(reopened, "topic") == ["1", "8"]
+    finally:
+        pipe.close()
+
+
 def test_topic_overlap_and_empty_final_batch_keep_earlier_topics_selectable(tmp_path: Path) -> None:
     fake = _forum_transport()
     original = fake.handlers["getForumTopics"]

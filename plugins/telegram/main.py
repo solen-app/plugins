@@ -1587,7 +1587,7 @@ def _verification_error(code: int, reason: str) -> dict[str, str]:
     )
 
 
-def _login_error_note(message: dict[str, str]) -> dict[str, object]:
+def _error_note(message: dict[str, str]) -> dict[str, object]:
     return {"type": "note", "text": message["zh-Hans"], "text_i18n": message, "tone": "error"}
 
 
@@ -1841,12 +1841,14 @@ class _MediaList:
         items: list[dict[str, object]] = []
         for row in self.pending[:MAX_LIST_ITEMS]:
             item = row.item()
-            budget -= len(json.dumps(item)) + 2
-            if budget < 0:
+            cost = len(json.dumps(item)) + 2
+            if cost > EXTEND_CHAT_BYTES:
+                solen_plugin.fail("changed", "媒体说明超过界面大小限制")
+            # 首屏与导航和筛选共用一行。首条放不下时，宿主可以从偏移量 0 继续追加。
+            if cost > budget:
                 break
+            budget -= cost
             items.append(item)
-        if not items and self.pending:
-            solen_plugin.fail("other", "媒体说明超过界面大小限制")
         if items:
             self.size += _items_size(items) + len(items) - int(not self.entries)
             if len(self.entries) + len(items) > MAX_NAVIGATION_ITEMS or self.size > MAX_NAVIGATION_BYTES:
@@ -2020,9 +2022,12 @@ class _BrowseFlowState:
             size += self.topics.size + max(topic_count, 1) + 1
         return count, size
 
-    def check_navigation_size(self) -> None:
+    def navigation_fits(self) -> bool:
         count, size = self._navigation_usage()
-        if count > MAX_NAVIGATION_ITEMS or size > MAX_NAVIGATION_BYTES:
+        return count <= MAX_NAVIGATION_ITEMS and size <= MAX_NAVIGATION_BYTES
+
+    def check_navigation_size(self) -> None:
+        if not self.navigation_fits():
             solen_plugin.fail("changed", "会话与话题列表过大，请切换到较小的文件夹")
 
     def finish_avatar(self, chat: _BrowseChatInfo, image: str | None) -> bool:
@@ -2086,18 +2091,27 @@ def _render_navigation(flow: _BrowseFlowState, *, notice: dict[str, str] | None 
         topics = flow.topics
         items = topics.batch()
         topics.size = _items_size(items)
-        flow.check_navigation_size()
-        topic = _navigation(
-            "topic",
-            _i18n("群组话题", "群組話題", "Group topics"),
-            items,
-            tools=[_browse_action("refresh_topics", REFRESH, [])],
-        )
-        topic["more"] = topics.more
-        blocks.append(topic)
         title = dict.fromkeys(title, flow.selected.title)
-        if not items:
-            notice = _i18n("暂无话题。", "暫無話題。", "No topics yet.")
+        if flow.navigation_fits():
+            topic = _navigation(
+                "topic",
+                _i18n("群组话题", "群組話題", "Group topics"),
+                items,
+                tools=[_browse_action("refresh_topics", REFRESH, [])],
+            )
+            topic["more"] = topics.more
+            blocks.append(topic)
+            if not items:
+                notice = _i18n("暂无话题。", "暫無話題。", "No topics yet.")
+        else:
+            # 导航点击和返回操作提交新视图。超限时只显示已经加载的会话，不能提交未显示的话题。
+            flow.topics = None
+            message = _i18n(
+                "会话与话题列表已达上限。请从会话较少的文件夹打开此群，或直接粘贴消息链接。",
+                "對話與話題清單已達上限。請從對話較少的資料夾開啟此群組，或直接貼上訊息連結。",
+                "The chat and topic list is full. Open this group from a smaller folder or paste a message link.",
+            )
+            blocks.append(_error_note(message))
     elif notice is None and flow.folder:
         if flow.listing.chats:
             notice = _i18n("选择会话查看媒体。", "選擇對話查看媒體。", "Choose a chat to view media.")
@@ -2828,7 +2842,7 @@ class TelegramService:
         flow.rev += 1
         blocks: list[dict[str, object]] = []
         if error_msg:
-            blocks.append(_login_error_note(error_msg))
+            blocks.append(_error_note(error_msg))
         blocks.append(
             {
                 "type": "form",
@@ -2886,7 +2900,7 @@ class TelegramService:
         flow.rev += 1
         blocks: list[dict[str, object]] = []
         if error_msg:
-            blocks.append(_login_error_note(error_msg))
+            blocks.append(_error_note(error_msg))
         else:
             zh_hans, zh_hant, en = _otp_delivery_hint(flow.code_type, resent=resent)
             blocks.append({"type": "note", "text": zh_hans, "text_i18n": _i18n(zh_hans, zh_hant, en)})
@@ -2946,7 +2960,7 @@ class TelegramService:
         flow.rev += 1
         blocks: list[dict[str, object]] = []
         if error_msg:
-            blocks.append(_login_error_note(error_msg))
+            blocks.append(_error_note(error_msg))
         if flow.password_hint:
             hint_safe = _single_line(flow.password_hint, MAX_LABEL_BYTES)
             blocks.append(
