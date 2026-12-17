@@ -1755,6 +1755,14 @@ def _saved_chat_info(cid: int) -> _BrowseChatInfo:
     )
 
 
+@dataclass(frozen=True)
+class _CachedChat:
+    """同一会话只保留一份信息，只有核验过成员资格的文件夹才可复用。"""
+
+    info: _BrowseChatInfo
+    folders: frozenset[str]
+
+
 @dataclass
 class _ChatList:
     """按 Telegram 返回顺序记录已展示的会话，另记被过滤掉的 ID，避免排序变化后重复读取。"""
@@ -1819,7 +1827,7 @@ class _BrowseFlowState:
     folders: dict[str, dict[str, str]] = field(default_factory=dict)
     folder: str = ""
     listing: _ChatList = field(default_factory=_ChatList)
-    chat_cache: dict[tuple[str, int], _BrowseChatInfo] = field(default_factory=dict)
+    chat_cache: dict[int, _CachedChat] = field(default_factory=dict)
     cache_size: int = 0
     reuse_chats: bool = False
     last_extension: tuple[str, int, dict[str, object]] | None = None
@@ -1866,18 +1874,26 @@ class _BrowseFlowState:
         self.keyword = _as_str(values.get("keyword")).strip()
         self.page_size = int(page_size)
 
+    def cached_chat(self, cid: int) -> _BrowseChatInfo | None:
+        cached = self.chat_cache.get(cid)
+        return cached.info if cached and self.folder in cached.folders else None
+
     def remember_chat(self, info: _BrowseChatInfo) -> None:
-        key = self.folder, info.chat_id
-        old = self.chat_cache.pop(key, None)
+        cid = info.chat_id
+        old = self.chat_cache.pop(cid, None)
+        if old and old.info == info:
+            self.chat_cache[cid] = _CachedChat(info, old.folders | {self.folder})
+            return
         if old:
-            self.cache_size -= _items_size([old.item()])
+            self.cache_size -= _items_size([old.info.item()])
         if info.avatar_error:
             return
+        # 改名、类型变化和头像更新都要求其余文件夹在下次访问时重新核验。
         size = _items_size([info.item()])
         if self.cache_size + size > MAX_NAVIGATION_BYTES:
             self.chat_cache = {}
             self.cache_size = 0
-        self.chat_cache[key] = info
+        self.chat_cache[cid] = _CachedChat(info, frozenset({self.folder}))
         self.cache_size += size
 
     def append_chat_notices(self, blocks: list[dict[str, object]]) -> None:
@@ -1890,10 +1906,12 @@ class _BrowseFlowState:
                 "Group details changed. Refresh folders to update the chat list.",
             )
             blocks.append({"type": "note", "text": label["zh-Hans"], "text_i18n": label})
-        errors = sorted({c.avatar_error for c in self.listing.chats.values() if c.avatar_error})
+        errors = {c.avatar_error for c in self.listing.chats.values() if c.avatar_error}
+        if self.chat and self.chat.avatar_error:
+            errors.add(self.chat.avatar_error)
         if not errors:
             return
-        codes = ", ".join(errors)
+        codes = ", ".join(sorted(errors))
         label = _i18n(
             f"部分头像加载失败（{codes}）。请刷新会话列表重试。",
             f"部分頭像載入失敗（{codes}）。請重新整理對話清單再試。",
@@ -3248,11 +3266,8 @@ class TelegramService:
             current = self._browse_chat_info(client, ctx, chosen.chat_id, flow.folder)
             if current is None:
                 solen_plugin.fail("changed", "所选群组不在当前列表，请刷新后重新选择")
-            if current != flow.chat_cache.get((flow.folder, chosen.chat_id)):
-                # 同一群组可能同时出现于多个文件夹，已知过期的副本不能跨组复用。
+            if current != flow.cached_chat(chosen.chat_id):
                 flow.chat_cache = flow.chat_cache.copy()
-                for key in [k for k in flow.chat_cache if k[1] == chosen.chat_id]:
-                    flow.cache_size -= _items_size([flow.chat_cache.pop(key).item()])
                 flow.remember_chat(current)
             chosen = current
         return self._activate_chat(client, ctx, flow, chosen)
@@ -3380,7 +3395,7 @@ class TelegramService:
     def _cached_chat(
         self, client: TdClient, ctx: solen_plugin.Context, flow: _BrowseFlowState, cid: int
     ) -> _BrowseChatInfo | None:
-        cached = flow.chat_cache.get((flow.folder, cid))
+        cached = flow.cached_chat(cid)
         if cached is None:
             info = self._browse_chat_info(client, ctx, cid, flow.folder)
         elif isinstance(cached.avatar, forum.PendingAvatar):

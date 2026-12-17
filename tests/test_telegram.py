@@ -1210,6 +1210,62 @@ def test_chat_opens_new_forum_without_loading_unscoped_history(tmp_path: Path) -
         pipe.close()
 
 
+@pytest.mark.parametrize("retained", [True, False])
+def test_first_visit_to_folder_invalidates_changed_group_in_other_lists(tmp_path: Path, *, retained: bool) -> None:
+    fake = _forum_transport()
+    main = {"@type": "chatListMain"}
+    folder = {"@type": "chatListFolder", "chat_folder_id": 9}
+    group: dict[str, object] = {"@type": "supergroup", "id": 123, "is_forum": False}
+    chat: dict[str, object] = {
+        "@type": "chat",
+        "id": FORUM_ID,
+        "title": "Original",
+        "type": {"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": False},
+        "chat_lists": [main, folder],
+    }
+    fake.handlers["getCurrentState"] = lambda _t, _r: {"@type": "updates", "updates": [_folder_update((9, "Studio"))]}
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [FORUM_ID]}
+    fake.handlers["getChat"] = lambda _t, _r: chat
+    fake.handlers["getSupergroup"] = lambda _t, _r: group
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        initial = _browse_view(pipe)
+        assert "Original" in str(_block(initial, "chat"))
+        chat["title"] = "New name"
+        group["is_forum"] = True
+        inside = _browse_view(pipe, initial, "open_folder", folder="9")
+        assert "New name" in str(_block(inside, "chat"))
+        opened = _browse_view(pipe, inside, "open_chat", chat=str(FORUM_ID))
+        assert _ids(opened, "topic") == ["1", "8"]
+        if not retained:
+            chat["chat_lists"] = [folder]
+        returned = _browse_view(pipe, opened, "open_folder", folder="main")
+        if retained:
+            changed = _items(_block(returned, "chat")["items"])[1]
+            assert changed["title"] == "New name"
+            assert changed["detail"] == "话题群"
+        else:
+            assert _ids(returned) == [str(SAVED_USER_ID)]
+    finally:
+        pipe.close()
+
+
+def test_avatar_read_error_on_group_recheck_keeps_topics_and_reports_failure(tmp_path: Path) -> None:
+    fake = _forum_transport()
+    original = fake.handlers["getChat"]
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        initial = _browse_view(pipe)
+        small = {"id": 99, "size": 512, "local": {"is_downloading_completed": True}}
+        fake.handlers["getChat"] = lambda t, r: {**_obj(original(t, r)), "photo": {"small": small}}
+        fake.handlers["readFilePart"] = lambda _t, _r: {"@type": "error", "code": 400, "message": "File unavailable"}
+        opened = _browse_view(pipe, initial, "open_chat", chat=str(FORUM_ID))
+        assert _ids(opened, "topic") == ["1", "8"]
+        assert "TDLib 400" in str(opened["blocks"])
+    finally:
+        pipe.close()
+
+
 @pytest.mark.parametrize("activate", [True, False])
 def test_group_topic_setting_can_change_while_loading_history(tmp_path: Path, *, activate: bool) -> None:
     fake = _forum_transport()
@@ -1295,7 +1351,8 @@ def _jpeg_of_size(size: int) -> str:
     )
 
 
-def test_return_to_folder_reads_finished_avatar_without_restarting_prefetch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stopped", [True, False])
+def test_return_to_folder_distinguishes_active_stopped_and_finished_avatars(tmp_path: Path, *, stopped: bool) -> None:
     fake = _make_resolve_fake()
     with_photo, without_photo, file_id = 42, 43, 9
     size = len(base64.b64decode(AVATAR))
@@ -1305,7 +1362,7 @@ def test_return_to_folder_reads_finished_avatar_without_restarting_prefetch(tmp_
         "size": size,
         "local": {"can_be_downloaded": True, "is_downloading_completed": False},
     }
-    ready = {**photo, "local": {"is_downloading_completed": True}}
+    ready: dict[str, object] = {**photo, "local": {"is_downloading_completed": True}}
     fake.handlers["getChats"] = lambda _t, r: {
         "@type": "chats",
         "chat_ids": [with_photo, without_photo] if _obj(r["chat_list"])["@type"] == "chatListMain" else [],
@@ -1334,6 +1391,24 @@ def test_return_to_folder_reads_finished_avatar_without_restarting_prefetch(tmp_
         initial = _browse_view(pipe)
         pending = roundtrip(initial)
         assert all("avatar_jpeg" not in i for i in _items(_block(pending, "chat")["items"]))
+        active = {**photo, "local": {"is_downloading_active": True, "is_downloading_completed": False}}
+        fake.push_event({"@type": "updateFile", "file": active})
+        pending = roundtrip(pending)
+        assert "头像加载失败" not in str(pending["blocks"])
+        if stopped:
+            halted = {
+                **active,
+                "local": {"is_downloading_active": False, "is_downloading_completed": False, "can_be_downloaded": True},
+            }
+            fake.push_event({"@type": "updateFile", "file": halted})
+            failed = roundtrip(pending)
+            assert "头像加载失败" in str(failed["blocks"])
+            assert [r["file_id"] for r in fake.sent_requests if r["@type"] == "downloadFile"] == [file_id]
+            fake.handlers["downloadFile"] = lambda _t, _r: ready
+            refreshed = _browse_view(pipe, failed, "refresh_chats")
+            assert _items(_block(refreshed, "chat")["items"])[1]["avatar_jpeg"] == AVATAR
+            assert "头像加载失败" not in str(refreshed["blocks"])
+            return
         fake.push_event({"@type": "updateFile", "file": ready})
         resolved = roundtrip(pending)
         cached = roundtrip(resolved)

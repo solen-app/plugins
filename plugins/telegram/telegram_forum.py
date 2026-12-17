@@ -274,8 +274,15 @@ def _pending_photo(
     state = solen_plugin.as_mapping(snapshot.get("local")) if snapshot else None
     if snapshot and state and state.get("is_downloading_completed") is True:
         return _read_avatar(client, ctx, snapshot)
-    if not start or (state and state.get("is_downloading_active") is True):
+    if state and state.get("is_downloading_active") is True:
         return pending
+    if not start:
+        # getChat 中尚未下载的小图可以发起预取。只有预取后的停止事件才代表失败。
+        if snapshot is None:
+            return pending
+        if state and state.get("is_downloading_active") is False and state.get("is_downloading_completed") is False:
+            solen_plugin.fail("network", "Telegram 头像下载已停止，请刷新")
+        solen_plugin.fail("other", "Telegram 头像下载状态不完整，请刷新")
     # 低优先级预取 160×160 小图，缓存命中时 downloadFile 也可直接返回完整文件。
     started = client.call(
         {
