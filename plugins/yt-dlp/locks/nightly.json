@@ -50,11 +50,11 @@
     },
     {
       "name": "yt-dlp",
-      "version": "2026.12.17.232812.dev0",
-      "filename": "yt_dlp-2026.12.17.232812.dev0-py3-none-any.whl",
-      "url": "https://files.pythonhosted.org/packages/3c/ff/7df79be547fe61f00e15df83d43658d2c0eb44c56a656e1e579fd16d84bb/yt_dlp-2026.12.17.232812.dev0-py3-none-any.whl",
-      "size": 3202892,
-      "sha256": "93a2bb11da722c4f600a9da5fd52629ccf35454564608244469ea9dc7cca0f16"
+      "version": "2026.12.18.232715.dev0",
+      "filename": "yt_dlp-2026.12.18.232715.dev0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/a6/42/0821749fa828b2b5153c63aab9c63469bc0acd7d66d7af68997b42796a35/yt_dlp-2026.12.18.232715.dev0-py3-none-any.whl",
+      "size": 3203538,
+      "sha256": "5ea99755780634a9710098fee7b37f6930ae12f38b1417713d25f4e1ebeaf360"
     },
     {
       "name": "yt-dlp-ejs",
