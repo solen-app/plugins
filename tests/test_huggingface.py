@@ -1037,7 +1037,12 @@ def test_real_loopback_socks5_range_resume_redirect_auth_stripping_and_cleanup(t
         (dl_dir / "weights.gguf.part").write_bytes(payload[:cut_offset])
 
         ctx, events = _make_ctx(tmp_path)
-        transport = hf_http.StdHttpTransport()
+        # 生产默认传输实例严禁请求明文 http://127.0.0.1
+        prod_transport = hf_http.StdHttpTransport()
+        with pytest.raises(hf_main.solen_plugin.PluginError):
+            prod_transport.request(hf_http.HttpRequest(url=f"http://127.0.0.1:{hub_port}/probe"), ctx=ctx)
+
+        transport = hf_http.StdHttpTransport(allow_loopback_http=True)
         transport.download_to_file(
             hf_http.StreamDownloadSpec(
                 url=f"http://127.0.0.1:{hub_port}/Qwen/Model/resolve/{COMMIT_V1}/weights.gguf",
@@ -1075,3 +1080,260 @@ def test_real_loopback_socks5_range_resume_redirect_auth_stripping_and_cleanup(t
         hub_srv.server_close()
         cdn_srv.shutdown()
         cdn_srv.server_close()
+
+
+# --- 审查发现的 5 类安全与协议边界回归测试 ---
+
+
+def test_gated_same_origin_resolve_cache_307_preserves_auth_and_uses_plugin_download(tmp_path: Path) -> None:
+    merges_bytes = b"a b\nc d\n"
+    config_bytes = b'{"model_type": "llama"}\n'
+    routes: dict[str, object] = {
+        f"https://huggingface.co/meta-llama/Llama-3.3-70B/resolve/{COMMIT_V1}/merges.txt": _empty_resp(
+            f"https://huggingface.co/meta-llama/Llama-3.3-70B/resolve/{COMMIT_V1}/merges.txt",
+            status=307,
+            headers={
+                "Location": f"/meta-llama/Llama-3.3-70B-Instruct/resolve/{COMMIT_V1}/merges.txt",
+                "X-Repo-Commit": COMMIT_V1,
+            },
+        ),
+        f"https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct/resolve/{COMMIT_V1}/merges.txt": _empty_resp(
+            f"https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct/resolve/{COMMIT_V1}/merges.txt",
+            status=307,
+            headers={
+                "Location": f"/api/resolve-cache/models/meta-llama/Llama-3.3-70B-Instruct/{COMMIT_V1}/merges.txt",
+            },
+        ),
+        f"https://huggingface.co/api/resolve-cache/models/meta-llama/Llama-3.3-70B-Instruct/{COMMIT_V1}/merges.txt": (
+            _empty_resp(
+                f"https://huggingface.co/api/resolve-cache/models/meta-llama/Llama-3.3-70B-Instruct/{COMMIT_V1}/merges.txt",
+                status=200,
+                headers={"Content-Length": str(len(merges_bytes))},
+            )
+        ),
+        f"https://huggingface.co/meta-llama/Llama-3.3-70B/resolve/{COMMIT_V1}/config.json": _empty_resp(
+            f"https://huggingface.co/meta-llama/Llama-3.3-70B/resolve/{COMMIT_V1}/config.json",
+            status=307,
+            headers={
+                "Location": f"/api/resolve-cache/models/meta-llama/Llama-3.3-70B/{COMMIT_V1}/config.json",
+                "X-Repo-Commit": COMMIT_V1,
+            },
+        ),
+        f"https://huggingface.co/api/resolve-cache/models/meta-llama/Llama-3.3-70B/{COMMIT_V1}/config.json": (
+            _empty_resp(
+                f"https://huggingface.co/api/resolve-cache/models/meta-llama/Llama-3.3-70B/{COMMIT_V1}/config.json",
+                status=200,
+                headers={"Content-Length": str(len(config_bytes))},
+            )
+        ),
+    }
+
+    def responder(req: _ReqLike) -> object:
+        assert req.headers.get("Authorization") == f"Bearer {SAMPLE_HF_PAT}"
+        if req.url.endswith("/api/models/meta-llama/Llama-3.3-70B/refs"):
+            return _json_resp(req.url, {"branches": [{"name": "main", "targetCommit": COMMIT_V1}], "tags": []})
+        hit = routes.get(req.url)
+        if hit is not None:
+            return hit
+        return _json_resp(req.url, {"error": "not found"}, status=404)
+
+    transport = FakeHfTransport(responder)
+    _, svc = hf_main.create_plugin(lambda: transport)
+    ctx, _ = _make_ctx(tmp_path, settings={"token": SAMPLE_HF_PAT})
+
+    # 1) 安全后缀 merges.txt 在 Gated 同源 resolve-cache 下必须走 download="plugin"（禁止无鉴权 auto 导致 401）
+    res_merges = svc.handle_resolve(
+        ctx,
+        {"url": "https://huggingface.co/meta-llama/Llama-3.3-70B/blob/main/merges.txt"},
+    )
+    media_merges = _obj(res_merges["media"])
+    fmt_merges = _list_objs(media_merges["formats"])[0]
+    assert fmt_merges["download"] == "plugin"
+    assert fmt_merges["ext"] == "txt"
+    assert fmt_merges["size"] == {"bytes": len(merges_bytes), "exact": True}
+
+    # 2) 非安全后缀 config.json 在 Gated 同源 resolve-cache 下禁返无鉴权 Redirect，须走 plugin 带 Authorization 下载
+    res_cfg = svc.handle_resolve(
+        ctx,
+        {"url": "https://huggingface.co/meta-llama/Llama-3.3-70B/blob/main/config.json"},
+    )
+    assert "redirect" not in res_cfg
+    media_cfg = _obj(res_cfg["media"])
+    assert _list_objs(media_cfg["formats"])[0]["download"] == "plugin"
+
+    dl_dir = tmp_path / "gated_dl"
+    svc.handle_download(
+        ctx,
+        {
+            "url": str(media_cfg["page_url"]),
+            "media_id": str(media_cfg["id"]),
+            "dir": str(dl_dir),
+            "name": "config.json",
+        },
+    )
+    assert len(transport.downloads) == 1
+    assert transport.downloads[0].headers.get("Authorization") == f"Bearer {SAMPLE_HF_PAT}"
+    assert transport.downloads[0].url == (
+        f"https://huggingface.co/api/resolve-cache/models/meta-llama/Llama-3.3-70B/{COMMIT_V1}/config.json"
+    )
+
+
+def test_ssrf_trailing_dot_ipv4_mapped_link_traversal_and_control_char_boundaries() -> None:
+    for bad_host_ep in (
+        "https://localhost.",
+        "https://sub.localhost",
+        "https://nas.local.",
+        "https://[::ffff:127.0.0.1]",
+        "https://[::ffff:169.254.169.254]",
+    ):
+        with pytest.raises(hf_main.solen_plugin.PluginError):
+            hf_quant.validate_hf_endpoint(bad_host_ep)
+
+    for bad_dl_url in (
+        "https://127.0.0.1:8443/secret.bin",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.5/weights.gguf",
+        "https://localhost./weights.gguf",
+    ):
+        with pytest.raises(hf_main.solen_plugin.PluginError):
+            hf_http.assert_url_has_no_secret(bad_dl_url)
+        with pytest.raises(hf_main.solen_plugin.PluginError):
+            hf_http.build_safe_redirect(bad_dl_url)
+
+    # Link 分页头拦截 %2e%2e 百分号编码路径穿越与非预期 API 前缀跳转
+    assert (
+        hf_main.extract_next_api_path(
+            '<https://hf-mirror.com/api/models/%2e%2e/%2e%2e/admin>; rel="next"',
+            expected_prefix="/api/models",
+        )
+        is None
+    )
+    assert (
+        hf_main.extract_next_api_path(
+            '<https://hf-mirror.com/api/whoami-v2>; rel="next"',
+            expected_prefix="/api/models",
+        )
+        is None
+    )
+    assert (
+        hf_main.extract_next_api_path(
+            '<https://huggingface.co/api/models?author=alice&cursor=next2>; rel="next"',
+            expected_prefix="/api/models",
+        )
+        == "/api/models?author=alice&cursor=next2"
+    )
+
+    # DEL (0x7F) 与 C1 控制字符 (0x85) 拦截 + ASCII 大小上限校验
+    assert hf_quant.has_control_char("abc\x7fdef")
+    assert hf_quant.has_control_char("abc\x85def")
+    with pytest.raises(hf_main.solen_plugin.PluginError):
+        hf_main.validate_account_id_token("user\x7fid")
+    assert hf_quant.parse_ascii_size("\u00b2") is None
+    assert hf_quant.parse_ascii_size(str(1 << 63)) is None
+    expected_parsed_4k = 4096
+    assert hf_quant.parse_ascii_size("4096") == expected_parsed_4k
+
+
+def test_default_endpoint_auto_routes_hf_mirror_urls_and_browse_edge_cases(tmp_path: Path) -> None:
+    many_branches = [{"name": f"branch-{i}", "targetCommit": COMMIT_V1} for i in range(1, 108)]
+    many_my_repos = [
+        {"id": "invalid//double-slash"},
+        {"id": "settings/tokens"},
+        {"id": "alice/dup-model"},
+        {"id": "alice/dup-model"},
+        *[{"id": f"alice/model-{i}"} for i in range(1, 114)],
+    ]
+
+    json_routes: dict[str, object] = {
+        "https://hf-mirror.com/api/models/Qwen/Qwen2.5-Mirror/refs": {
+            "branches": [{"name": "main", "targetCommit": COMMIT_V1}],
+            "tags": [],
+        },
+        "https://hf-mirror.com/api/datasets/org/fineweb": {"id": "org/fineweb", "sha": COMMIT_V1},
+        "https://hf-mirror.com/api/datasets/org/fineweb/refs": {
+            "branches": many_branches,
+            "converts": [{"name": "refs/convert/parquet", "targetCommit": COMMIT_PARQUET}],
+            "tags": [],
+        },
+        f"https://hf-mirror.com/api/datasets/org/fineweb/tree/{COMMIT_PARQUET}?recursive=true": [
+            {
+                "type": "file",
+                "path": "sample/10BT/000.parquet",
+                "size": SIZE_PARQUET,
+                "lfs": {"oid": SHA_PARQUET, "size": SIZE_PARQUET},
+            }
+        ],
+        "https://huggingface.co/api/models?author=alice&limit=30": many_my_repos,
+    }
+
+    def responder(req: _ReqLike) -> object:
+        # 1) 默认设置下粘贴 hf-mirror.com 链接，绝不可请求 huggingface.co！
+        if "fineweb" in req.url or "Qwen2.5-Mirror" in req.url:
+            assert req.url.startswith("https://hf-mirror.com/")
+
+        if req.url == f"https://hf-mirror.com/Qwen/Qwen2.5-Mirror/resolve/{COMMIT_V1}/model.gguf":
+            return _empty_resp(
+                req.url,
+                status=302,
+                headers={
+                    "Location": "https://cdn.hf-mirror.com/qwen-mirror.gguf",
+                    "X-Repo-Commit": COMMIT_V1,
+                    "X-Linked-Etag": f'"{SHA_Q4KM}"',
+                    "X-Linked-Size": str(SIZE_Q4KM),
+                },
+            )
+        if req.url in json_routes:
+            return _json_resp(req.url, json_routes[req.url])
+        return _json_resp(req.url, {"error": f"unexpected {req.url}"}, status=404)
+
+    transport = FakeHfTransport(responder)
+    _, svc = hf_main.create_plugin(lambda: transport)
+
+    # A. 默认空 settings 下直接 resolve hf-mirror.com 链接 -> 全程走 hf-mirror.com
+    default_ctx, _ = _make_ctx(tmp_path)
+    res = svc.handle_resolve(
+        default_ctx,
+        {"url": "https://hf-mirror.com/Qwen/Qwen2.5-Mirror/resolve/main/model.gguf"},
+    )
+    assert _list_objs(_obj(res["media"])["formats"])[0]["url"] == "https://cdn.hf-mirror.com/qwen-mirror.gguf"
+
+    # B. 默认空 settings 下粘贴 >100 分支仓库的多段 converts 链接 -> 选中项必在前 100 项窗口内且自动定位子目录
+    svc.handle_browse(default_ctx, {"flow": "bm", "event": "open", "entry": "browse_repo"})
+    v_ds = _obj(
+        svc.handle_browse(
+            default_ctx,
+            {
+                "flow": "bm",
+                "event": "submit",
+                "rev": 1,
+                "action": "open_repo",
+                "values": {
+                    "repo_type": "model",
+                    "repo": "https://hf-mirror.com/datasets/org/fineweb/tree/refs/convert/parquet/sample/10BT",
+                },
+            },
+        )["view"]
+    )
+    ds_blocks = _list_objs(v_ds["blocks"])
+    rev_nav = ds_blocks[0]
+    rev_ids = {str(it["id"]) for it in _list_objs(rev_nav["items"])}
+    assert str(rev_nav["value"]) in rev_ids
+    folder_nav = ds_blocks[1]
+    selected_folder_item = next(it for it in _list_objs(folder_nav["items"]) if it["id"] == folder_nav["value"])
+    assert selected_folder_item["title"] == "sample/10BT"
+
+    # C. my_repos 过滤非法项/重复项，且单页 >100 项时首屏严格发 100 项并支持 extend(offset=100) 取出剩余 14 项
+    acc_ctx, _ = _make_ctx(tmp_path, account_id="u_alice", session_role="account")
+    (tmp_path / "acc_u_alice" / "auth.json").write_text(
+        json.dumps({"id": "u_alice", "name": "alice", "token": SAMPLE_HF_PAT}),
+        encoding="utf-8",
+    )
+    v_my = _obj(svc.handle_browse(acc_ctx, {"flow": "bmy", "event": "open", "entry": "my_repos"})["view"])
+    my_nav = _list_objs(v_my["blocks"])[1]
+    max_nav_page = 100
+    expected_overflow_rem = 14
+    assert len(_list_objs(my_nav["items"])) == max_nav_page
+    assert my_nav["more"] is True
+    ext = svc.handle_browse(acc_ctx, {"flow": "bmy", "event": "extend", "rev": 1, "key": "my_repo", "offset": 100})
+    assert len(_list_objs(ext["items"])) == expected_overflow_rem
+    assert ext["more"] is False

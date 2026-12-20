@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -63,8 +64,8 @@ COMMIT_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 DIGEST_PREFIX_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
 TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9_]+")
-ASCII_CONTROL_LIMIT = 32
 DEFAULT_HTTPS_PORT = 443
+MAX_INT64 = (1 << 63) - 1
 PAIR_LEN = 2
 MIN_TYPED_REPO_PARTS = 3
 MIN_FILE_TAIL_PARTS = 2
@@ -119,6 +120,53 @@ _QUANT_BADGES: tuple[tuple[str, str], ...] = (
 )
 
 
+def has_control_char(text: str) -> bool:
+    """判断字符串是否包含任何 Unicode 控制字符（`Cc`，含 `0x00..0x1F`、`0x7F` 及 `0x80..0x9F`）。"""
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def parse_ascii_size(raw: str) -> int | None:
+    """解析非负 ASCII 十进制字节长度并校验不超过 64 位有符号整数上限。"""
+    trimmed = raw.strip()
+    if not trimmed or not trimmed.isascii() or not trimmed.isdigit():
+        return None
+    val = int(trimmed)
+    return val if 0 <= val <= MAX_INT64 else None
+
+
+def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
+        isinstance(ip_obj, ipaddress.IPv6Address)
+        and ip_obj.ipv4_mapped is not None
+        and _is_non_public_ip(ip_obj.ipv4_mapped)
+    ):
+        return True
+    return bool(
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+    )
+
+
+def ensure_public_hostname(raw_host: str, *, what: str = "目标地址") -> str:
+    """规范化主机名（剥离末尾根点号）并拒绝回环、局域网、链路本地及保留地址。"""
+    host = raw_host.strip().lower().rstrip(".")
+    if not host or has_control_char(host):
+        solen_plugin.fail("other", f"{what}缺少有效主机名")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith((".localhost", ".local")):
+        solen_plugin.fail("other", f"{what}不允许指向本地回环或局域网主机")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and _is_non_public_ip(ip_obj):
+        solen_plugin.fail("other", f"{what}不允许指向私有、回环或保留 IP 地址")
+    return host
+
+
 def validate_hf_endpoint(raw_endpoint: str) -> str:
     """校验并规范化 Hugging Face 服务端点（强制 `https://`、禁止内嵌凭据/路径/本地私有网段）。"""
     trimmed = raw_endpoint.strip().rstrip("/")
@@ -126,23 +174,14 @@ def validate_hf_endpoint(raw_endpoint: str) -> str:
         return DEFAULT_HF_ENDPOINT
     parsed = urllib.parse.urlsplit(trimmed)
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").strip().lower()
-    if scheme != "https" or not host:
+    raw_host = (parsed.hostname or "").strip()
+    if scheme != "https" or not raw_host:
         solen_plugin.fail("other", "Hugging Face 服务端点必须为有效的 https:// 域名地址")
     if parsed.username or parsed.password:
         solen_plugin.fail("other", "服务端点地址不允许内嵌用户名或口令")
     if (parsed.path and parsed.path != "/") or parsed.query or parsed.fragment:
         solen_plugin.fail("other", "服务端点仅填写根域名（如 https://hf-mirror.com），勿附带路径或查询参数")
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        solen_plugin.fail("other", "服务端点不允许指向本地回环主机")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None and (
-        ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_reserved
-    ):
-        solen_plugin.fail("other", "服务端点不允许指向私有或保留 IP 地址")
+    host = ensure_public_hostname(raw_host, what="服务端点")
 
     try:
         port = parsed.port
@@ -184,7 +223,7 @@ def clean_rel_segments(raw_tail: Sequence[str], what: str, *, min_len: int = 1) 
     out: list[str] = []
     for raw_seg in raw_tail:
         decoded = urllib.parse.unquote(raw_seg).strip()
-        if not decoded or "\\" in decoded or "\x00" in decoded or any(ord(c) < ASCII_CONTROL_LIMIT for c in decoded):
+        if not decoded or "\\" in decoded or has_control_char(decoded):
             solen_plugin.fail("unsupported", f"无效的 {what} 参数")
         for sub in decoded.split("/"):
             if not sub or sub in {".", ".."}:
@@ -327,11 +366,14 @@ def parse_hf_url(raw_url: str, *, extra_endpoint: str = "") -> ParsedHfUrl:
 
 @dataclass(frozen=True)
 class ParsedHfRepoInput:
-    """`browse` 仓库输入框解析结果。"""
+    """`browse` 仓库输入框解析结果（保留原始尾部路径段以支持多段分支名消歧）。"""
 
     repo_type: RepoType
     owner: str
     repo: str
+    source_host: str = ""
+    raw_tail: tuple[str, ...] = ()
+    tail_is_file: bool = False
     revision_hint: str = ""
     folder_hint: str = ""
 
@@ -342,20 +384,28 @@ def parse_hf_repo_input(raw_input: str, *, extra_endpoint: str = "") -> ParsedHf
     if not text:
         solen_plugin.fail("other", "请输入 Hugging Face 仓库标识（如 Qwen/Qwen2.5-7B-Instruct）")
     if text.startswith(("http://", "https://")):
+        src_host = (urllib.parse.urlsplit(text).hostname or "").strip().lower().rstrip(".")
         parsed = parse_hf_url(text, extra_endpoint=extra_endpoint)
+        is_file = parsed.kind == "file"
         rev_hint = parsed.raw_tail[0] if parsed.raw_tail else ""
-        folder_hint = "/".join(parsed.raw_tail[1:]) if (parsed.kind == "tree" and len(parsed.raw_tail) > 1) else ""
+        tail_rest = parsed.raw_tail[1:-1] if is_file else parsed.raw_tail[1:]
+        folder_hint = "/".join(tail_rest)
         return ParsedHfRepoInput(
             repo_type=parsed.repo_type,
             owner=parsed.owner,
             repo=parsed.repo,
+            source_host=src_host,
+            raw_tail=parsed.raw_tail,
+            tail_is_file=is_file,
             revision_hint=rev_hint,
             folder_hint=folder_hint,
         )
 
     cleaned = text.strip("/")
+    src_host = ""
     for domain in ("huggingface.co/", "hf-mirror.com/"):
         if cleaned.lower().startswith(domain):
+            src_host = domain.rstrip("/")
             cleaned = cleaned[len(domain) :]
             break
     segs = [s for s in cleaned.split("/") if s]
@@ -368,7 +418,7 @@ def parse_hf_repo_input(raw_input: str, *, extra_endpoint: str = "") -> ParsedHf
     if len(segs) < PAIR_LEN:
         solen_plugin.fail("other", "仓库格式无效，请按 owner/repo 格式输入")
     owner, repo = validate_repo_pair(segs[0], segs[1], repo_type=repo_type)
-    return ParsedHfRepoInput(repo_type=repo_type, owner=owner, repo=repo)
+    return ParsedHfRepoInput(repo_type=repo_type, owner=owner, repo=repo, source_host=src_host)
 
 
 def extract_lfs_sha256(node: Mapping[str, object]) -> str | None:

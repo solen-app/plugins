@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 import solen_plugin
+from hf_quant import ensure_public_hostname, has_control_char, parse_ascii_size
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -280,14 +281,24 @@ def _proxy_basic_auth_header(proxy: ParsedProxy) -> dict[str, str]:
     return {"Proxy-Authorization": f"Basic {encoded}"}
 
 
-def _validate_target_url(url: str) -> tuple[str, str, int, str]:
+def _validate_target_url(url: str, *, allow_loopback_http: bool = False) -> tuple[str, str, int, str]:
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
-    host = parsed.hostname or ""
-    if scheme not in {"https", "http"} or not host:
+    raw_host = (parsed.hostname or "").strip()
+    if scheme not in {"https", "http"} or not raw_host:
         solen_plugin.fail("unsupported", f"不支持的请求地址：{url}")
-    if scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"}:
-        solen_plugin.fail("unsupported", f"禁止向非本地主机发送明文 HTTP 请求：{host}")
+    if parsed.username or parsed.password:
+        solen_plugin.fail("other", "请求地址不允许内嵌用户名或口令")
+
+    normalized_host = raw_host.lower().rstrip(".")
+    if scheme == "http":
+        if allow_loopback_http and normalized_host in {"127.0.0.1", "localhost", "::1"}:
+            host = normalized_host
+        else:
+            solen_plugin.fail("unsupported", f"禁止发送明文 HTTP 请求：{normalized_host}")
+    else:
+        host = ensure_public_hostname(raw_host, what="请求地址")
+
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as err:
@@ -407,13 +418,14 @@ def _check_no_https_downgrade(old_url: str, new_url: str) -> None:
 
 
 def assert_url_has_no_secret(url: str, secret_token: str = "") -> str:
-    """校验返回给宿主引擎的直链为 `https://` 且不夹带任何个人访问令牌。"""
+    """校验返回给宿主引擎的直链为公网 `https://` 地址且不夹带任何个人访问令牌或内网 SSRF 目标。"""
     trimmed = url.strip()
     parsed = urllib.parse.urlsplit(trimmed)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         solen_plugin.fail("network", "下载地址必须使用有效的 HTTPS 协议")
     if parsed.username or parsed.password:
         solen_plugin.fail("other", "拒绝向宿主返回内嵌凭据的下载地址")
+    ensure_public_hostname(parsed.hostname, what="下载地址")
     tok = secret_token.strip()
     quoted_tok = urllib.parse.quote(tok, safe="") if tok else ""
     if tok and (tok in trimmed or (quoted_tok and quoted_tok in trimmed)):
@@ -447,22 +459,26 @@ def build_safe_redirect(
     return {"redirect": payload}
 
 
+def is_same_origin(url_a: str, url_b: str) -> bool:
+    """判断两个 URL 是否属于完全相同的 `(scheme, host, port)` 源。"""
+    pa = urllib.parse.urlsplit(url_a)
+    pb = urllib.parse.urlsplit(url_b)
+    port_a = pa.port or (443 if pa.scheme.lower() == "https" else 80)
+    port_b = pb.port or (443 if pb.scheme.lower() == "https" else 80)
+    return (
+        pa.scheme.lower() == pb.scheme.lower()
+        and (pa.hostname or "").lower().rstrip(".") == (pb.hostname or "").lower().rstrip(".")
+        and port_a == port_b
+    )
+
+
 def strip_cross_origin_sensitive_headers(
     old_url: str,
     new_url: str,
     headers: Mapping[str, str],
 ) -> dict[str, str]:
     """跨源跳转时剥离 `Authorization` 与 `Cookie`，防止向外部 CDN 对象存储泄漏 Hugging Face Token。"""
-    old_p = urllib.parse.urlsplit(old_url)
-    new_p = urllib.parse.urlsplit(new_url)
-    old_port = old_p.port or (443 if old_p.scheme.lower() == "https" else 80)
-    new_port = new_p.port or (443 if new_p.scheme.lower() == "https" else 80)
-    same_origin = (
-        old_p.scheme.lower() == new_p.scheme.lower()
-        and (old_p.hostname or "").lower() == (new_p.hostname or "").lower()
-        and old_port == new_port
-    )
-    if same_origin:
+    if is_same_origin(old_url, new_url):
         return dict(headers)
     return {k: v for k, v in headers.items() if k.lower() not in {"authorization", "cookie"}}
 
@@ -503,6 +519,7 @@ class _RoundtripSpec:
     max_bytes: int
     skip_redirect_body: bool
     secrets: Sequence[str]
+    allow_loopback_http: bool = False
 
 
 def _read_bounded_body(
@@ -529,7 +546,7 @@ def _execute_roundtrip(
     spec: _RoundtripSpec,
     ctx: solen_plugin.Context | None,
 ) -> HttpResponse:
-    scheme, host, port, path = _validate_target_url(spec.url)
+    scheme, host, port, path = _validate_target_url(spec.url, allow_loopback_http=spec.allow_loopback_http)
     try:
         conn, proxy_auth = _open_connection(scheme, host, port, spec.proxy, spec.timeout)
     except BaseException as err:
@@ -584,6 +601,10 @@ def _hash_existing_file(path: Path, ctx: solen_plugin.Context) -> str:
 class StdHttpTransport:
     """基于 Python 标准库 `http.client` 与 `ssl` 的 HTTP/SOCKS5 传输实现。"""
 
+    def __init__(self, *, allow_loopback_http: bool = False) -> None:
+        """初始化标准库传输层；生产环境默认严禁明文 HTTP 与本地回环目标。"""
+        self._allow_loopback_http = allow_loopback_http
+
     def request(self, req: HttpRequest, *, ctx: solen_plugin.Context | None = None) -> HttpResponse:
         """执行单次（或自动跟随安全重定向的）HTTP 请求，跨源跳转自动剥离 `Authorization`。"""
         proxy = parse_proxy_url(req.proxy)
@@ -607,6 +628,7 @@ class StdHttpTransport:
                     max_bytes=req.max_bytes,
                     skip_redirect_body=req.follow_redirects,
                     secrets=secrets,
+                    allow_loopback_http=self._allow_loopback_http,
                 ),
                 ctx,
             )
@@ -656,6 +678,7 @@ class StdHttpTransport:
                 timeout=spec.timeout,
                 expected_size=spec.expected_size,
                 secrets=secrets,
+                allow_loopback_http=self._allow_loopback_http,
             ),
             ctx,
         )
@@ -681,6 +704,7 @@ class StdHttpTransport:
                 timeout=inp.timeout,
                 expected_size=inp.expected_size,
                 secrets=inp.secrets,
+                allow_loopback_http=inp.allow_loopback_http,
             )
             next_loc = self._stream_single_hop(hop_inp, ctx)
             if next_loc is None:
@@ -693,7 +717,7 @@ class StdHttpTransport:
 
     @staticmethod
     def _stream_single_hop(inp: _StreamWriteInput, ctx: solen_plugin.Context) -> str | None:
-        scheme, host, port, path = _validate_target_url(inp.url)
+        scheme, host, port, path = _validate_target_url(inp.url, allow_loopback_http=inp.allow_loopback_http)
         try:
             conn, proxy_auth = _open_connection(scheme, host, port, inp.proxy, inp.timeout)
         except BaseException as err:
@@ -737,6 +761,7 @@ class _StreamWriteInput:
     timeout: float
     expected_size: int | None
     secrets: Sequence[str]
+    allow_loopback_http: bool = False
 
 
 def _check_stream_status(status: int, inp: _StreamWriteInput, ctx: solen_plugin.Context) -> bool:
@@ -769,7 +794,8 @@ def _copy_response_to_part(
     mode = "ab" if resuming else "wb"
     done = inp.existing_bytes if resuming else 0
     raw_len = resp.getheader("Content-Length") or ""
-    total = (done + int(raw_len)) if raw_len.isdigit() else inp.expected_size
+    parsed_len = parse_ascii_size(raw_len)
+    total = (done + parsed_len) if parsed_len is not None else inp.expected_size
     if done > 0:
         ctx.progress(float(done), float(total) if total is not None else None)
 
@@ -817,5 +843,5 @@ def _verify_downloaded_part(
 
 
 def _validate_dest_name(name: str) -> None:
-    if not name or "/" in name or "\\" in name or name in {".", ".."} or any(ord(c) < ASCII_CONTROL_MIN for c in name):
+    if not name or "/" in name or "\\" in name or name in {".", ".."} or has_control_char(name):
         solen_plugin.fail("other", f"输出文件名不合法：{name!r}")

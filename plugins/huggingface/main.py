@@ -14,7 +14,7 @@ import os
 import re
 import threading
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast
 
@@ -28,6 +28,7 @@ from hf_http import (
     HTTP_SERVER_ERROR,
     HTTP_TOO_MANY_REQUESTS,
     HTTP_UNAUTHORIZED,
+    MAX_REDIRECTS,
     REDIRECT_STATUSES,
     HfTransport,
     HttpRequest,
@@ -36,11 +37,13 @@ from hf_http import (
     StreamDownloadSpec,
     assert_url_has_no_secret,
     build_safe_redirect,
+    is_same_origin,
     redact_secrets,
 )
 from hf_quant import (
     COMMIT_SHA40_RE,
     DEFAULT_HF_ENDPOINT,
+    MAX_INT64,
     HfFileFilter,
     HfRepoCoord,
     ParsedHfUrl,
@@ -48,12 +51,15 @@ from hf_quant import (
     build_canonical_resolve_url,
     extract_lfs_sha256,
     extract_linked_etag_sha256,
+    has_control_char,
     matches_hf_filter,
+    parse_ascii_size,
     parse_hf_repo_input,
     parse_hf_url,
     quote_rel_path,
     quote_seg,
     validate_hf_endpoint,
+    validate_repo_pair,
 )
 from hf_views import (
     ALL_FOLDERS_ID,
@@ -204,6 +210,11 @@ def _as_int(value: object, default: int = 0) -> int:
     return default
 
 
+def _as_bounded_size(value: object) -> int:
+    raw = _as_int(value)
+    return raw if 0 <= raw <= MAX_INT64 else 0
+
+
 def _sanitize_ext(filename: str) -> str | None:
     if "." not in filename:
         return None
@@ -220,17 +231,27 @@ def _media_stem_title(rel_path: str, ext: str | None) -> str:
 
 
 def _canonical_claim_base(raw_url: str) -> str:
-    host = (urllib.parse.urlsplit(raw_url).hostname or "").strip().lower()
+    host = (urllib.parse.urlsplit(raw_url).hostname or "").strip().lower().rstrip(".")
     if host == "hf-mirror.com":
         return "https://hf-mirror.com"
     return DEFAULT_HF_ENDPOINT
 
 
+def _is_hf_mirror_hint(url_or_host: str) -> bool:
+    trimmed = url_or_host.strip().lower()
+    if not trimmed:
+        return False
+    if trimmed in {"hf-mirror.com", "https://hf-mirror.com", "http://hf-mirror.com"}:
+        return True
+    if trimmed.startswith("hf-mirror.com/"):
+        return True
+    host = (urllib.parse.urlsplit(trimmed).hostname or "").strip().lower().rstrip(".")
+    return host == "hf-mirror.com"
+
+
 def _normalize_tree_rel_path(raw_path: str) -> str | None:
     trimmed = raw_path.strip()
-    if not trimmed or trimmed.startswith("/") or "\\" in trimmed or "\x00" in trimmed:
-        return None
-    if any(ord(ch) < ASCII_CONTROL_LIMIT for ch in trimmed):
+    if not trimmed or trimmed.startswith("/") or "\\" in trimmed or has_control_char(trimmed):
         return None
     segs = trimmed.split("/")
     if any(not s or s in {".", ".."} for s in segs):
@@ -238,8 +259,8 @@ def _normalize_tree_rel_path(raw_path: str) -> str | None:
     return "/".join(segs)
 
 
-def _extract_next_api_path(link_header: str) -> str | None:
-    """提取 `Link: <...>; rel="next"` 中的相对 `/api/...` 路径与查询串，强制锚定当前已校验端点。"""
+def extract_next_api_path(link_header: str, *, expected_prefix: str = "/api/") -> str | None:
+    """提取 `Link: <...>; rel="next"` 中的相对 `/api/...` 路径与查询串，解码拦截 `%2e%2e` 穿越并锚定当前端点。"""
     if not link_header:
         return None
     matched = LINK_NEXT_RE.search(link_header)
@@ -248,19 +269,31 @@ def _extract_next_api_path(link_header: str) -> str | None:
     raw_url = matched.group(1).strip()
     parsed = urllib.parse.urlsplit(raw_url)
     path = parsed.path or ""
-    if not path.startswith("/api/") or ".." in path.split("/"):
+    if not path.startswith("/api/") or has_control_char(path) or "\\" in path:
+        return None
+    decoded_segs: list[str] = []
+    for seg in path.split("/"):
+        if not seg:
+            continue
+        unquoted = urllib.parse.unquote(seg).strip()
+        if not unquoted or unquoted in {".", ".."} or "/" in unquoted or "\\" in unquoted or has_control_char(unquoted):
+            return None
+        decoded_segs.append(unquoted)
+    normalized_check = "/" + "/".join(decoded_segs)
+    if not normalized_check.startswith(expected_prefix.rstrip("/")):
         return None
     return f"{path}?{parsed.query}" if parsed.query else path
 
 
-def _validate_account_id_token(raw_id: str) -> str:
+def validate_account_id_token(raw_id: str) -> str:
+    """校验账号唯一标识非空、不超过 128 字节且不含斜杠或任何控制字符。"""
     trimmed = raw_id.strip()
     if (
         not trimmed
         or len(trimmed.encode("utf-8")) > MAX_ACCOUNT_FIELD_BYTES
         or "/" in trimmed
         or "\\" in trimmed
-        or any(ord(ch) < ASCII_CONTROL_LIMIT for ch in trimmed)
+        or has_control_char(trimmed)
     ):
         solen_plugin.fail("other", "上游返回的账号标识格式不合法")
     return trimmed
@@ -334,9 +367,11 @@ class _BrowseFlow:
     entry: str = "browse_repo"
     screen: Literal["input", "my_repos", "repo"] = "input"
     from_my_repos: bool = False
+    flow_endpoint: str = ""
     # 我的模型与数据集导航状态（使用 <= 16 字节紧凑短 ID）
     my_scope: MyRepoScope = "models"
     my_repo_items: list[dict[str, object]] = field(default_factory=list)
+    my_repo_overflow: list[dict[str, object]] = field(default_factory=list)
     my_repo_next_path: str | None = None
     my_id_to_target: dict[str, tuple[RepoType, str, str]] = field(default_factory=dict)
     my_target_to_id: dict[tuple[RepoType, str, str], str] = field(default_factory=dict)
@@ -482,12 +517,15 @@ class HuggingFaceService:
             return AuthContext(token=setting_token, source="settings", username="", account_id=None)
         return AuthContext(token="", source="none", username="", account_id=None)
 
-    def _effective_endpoint(self, ctx: solen_plugin.Context) -> str:
+    def _effective_endpoint(self, ctx: solen_plugin.Context, *, url_hint: str = "") -> str:
         settings = ctx.settings or self._settings
         raw_ep = _as_str(settings.get("endpoint")).strip()
         if self._allow_insecure_test_endpoint and raw_ep.startswith("http://127.0.0.1:"):
             return raw_ep.rstrip("/")
-        return validate_hf_endpoint(raw_ep)
+        configured = validate_hf_endpoint(raw_ep)
+        if configured == DEFAULT_HF_ENDPOINT and _is_hf_mirror_hint(url_hint):
+            return "https://hf-mirror.com"
+        return configured
 
     def _effective_proxy(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> str:
         raw = req.get("proxy")
@@ -495,11 +533,17 @@ class HuggingFaceService:
             return raw
         return ctx.proxy
 
-    def _make_env(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> _ReqEnv:
+    def _make_env(
+        self,
+        ctx: solen_plugin.Context,
+        req: Mapping[str, object],
+        *,
+        url_hint: str = "",
+    ) -> _ReqEnv:
         return _ReqEnv(
             ctx=ctx,
             auth=self._resolve_auth(ctx),
-            endpoint=self._effective_endpoint(ctx),
+            endpoint=self._effective_endpoint(ctx, url_hint=url_hint),
             proxy=self._effective_proxy(ctx, req),
         )
 
@@ -649,7 +693,7 @@ class HuggingFaceService:
 
         values = _as_dict(req.get("values"))
         token = _as_str(values.get("token")).strip()
-        if not token or any(ord(ch) < ASCII_CONTROL_LIMIT or ch.isspace() for ch in token):
+        if not token or has_control_char(token) or any(ch.isspace() for ch in token):
             flow.rev += 1
             return render_hf_login_view(
                 flow.rev,
@@ -707,7 +751,7 @@ class HuggingFaceService:
         if not username:
             solen_plugin.fail("other", "Hugging Face 未返回有效的用户名")
         raw_id = _as_str(user.get("id")).strip() or username
-        account_id = _validate_account_id_token(raw_id)
+        account_id = validate_account_id_token(raw_id)
         self._save_account_token(ctx, account_id, username, token)
 
         fullname = _as_str(user.get("fullname")).strip() or username
@@ -753,6 +797,8 @@ class HuggingFaceService:
             return self._browse_open(env, flow_id, entry)
 
         flow = self._get_browse_flow(flow_id, req.get("rev"))
+        if flow.flow_endpoint:
+            env = replace(env, endpoint=self._effective_endpoint(ctx, url_hint=flow.flow_endpoint))
         if event == "extend":
             return self._browse_extend(env, flow, req)
         if event == "submit":
@@ -804,14 +850,18 @@ class HuggingFaceService:
         api_kind = "models" if scope == "models" else "datasets"
         repo_type: RepoType = "model" if scope == "models" else "dataset"
         init_path = f"/api/{api_kind}?author={quote_seg(username)}&limit={MY_REPOS_PER_PAGE}"
-        items, next_path = self._fetch_my_repos_page(env, flow, init_path, repo_type=repo_type)
+        page_items, next_path = self._fetch_my_repos_page(env, flow, init_path, repo_type=repo_type, seen_ids=set())
+        initial_slice = page_items[:MAX_LIST_ITEMS]
+        overflow = page_items[MAX_LIST_ITEMS:]
         flow.screen = "my_repos"
         flow.my_scope = scope
-        flow.my_repo_items = items
+        flow.my_repo_items = initial_slice
+        flow.my_repo_overflow = overflow
         flow.my_repo_next_path = next_path
         flow.last_extend = None
         flow.rev += 1
-        return render_my_repos_view(flow.rev, items, scope=scope, has_more=next_path is not None)
+        has_more = bool(overflow) or next_path is not None
+        return render_my_repos_view(flow.rev, initial_slice, scope=scope, has_more=has_more)
 
     def _fetch_my_repos_page(
         self,
@@ -820,40 +870,38 @@ class HuggingFaceService:
         api_path: str,
         *,
         repo_type: RepoType,
+        seen_ids: set[str],
     ) -> tuple[list[dict[str, object]], str | None]:
         raw, resp = self._api_json(api_path, env)
         rows = _as_dict_list(raw)
         items: list[dict[str, object]] = []
+        expected_prefix = "/api/models" if repo_type == "model" else "/api/datasets"
         for obj in rows:
             repo_id = _as_str(obj.get("id") or obj.get("modelId")).strip()
-            if "/" not in repo_id:
+            if repo_id.count("/") != 1:
                 continue
-            owner, repo = repo_id.split("/", 1)
+            raw_owner, raw_repo = repo_id.split("/", 1)
+            try:
+                owner, repo = validate_repo_pair(raw_owner, raw_repo, repo_type=repo_type)
+            except solen_plugin.PluginError:
+                continue
             target = (repo_type, owner, repo)
             short_id = flow.my_target_to_id.get(target)
             if short_id is None:
                 short_id = f"m{len(flow.my_target_to_id) + 1}"
                 flow.my_target_to_id[target] = short_id
                 flow.my_id_to_target[short_id] = target
+            if short_id in seen_ids:
+                continue
+            seen_ids.add(short_id)
 
-            badges: list[str] = []
-            if bool(obj.get("private", False)):
-                badges.append("private")
-            if obj.get("gated") not in {None, False}:
-                badges.append("gated")
-            downloads = _as_int(obj.get("downloads"))
-            if downloads > 0:
-                badges.append(f"↓{downloads}")
-            pipeline = _as_str(obj.get("pipeline_tag")).strip()
-            if pipeline:
-                badges.append(pipeline)
-
-            ui_item: dict[str, object] = {"id": short_id, "title": single_line(repo_id, MAX_LABEL_BYTES)}
+            badges = _build_my_repo_badges(obj)
+            ui_item: dict[str, object] = {"id": short_id, "title": single_line(f"{owner}/{repo}", MAX_LABEL_BYTES)}
             if badges:
                 ui_item["detail"] = single_line(" · ".join(badges), MAX_LABEL_BYTES)
             items.append(ui_item)
 
-        return items, _extract_next_api_path(resp.header("link"))
+        return items, extract_next_api_path(resp.header("link"), expected_prefix=expected_prefix)
 
     def _browse_submit(
         self,
@@ -955,14 +1003,17 @@ class HuggingFaceService:
             if (raw_repo.startswith(("http://", "https://", "datasets/", "spaces/")) or parsed_inp.repo_type != "model")
             else selected_type
         )
+        resolved_ep = self._effective_endpoint(env.ctx, url_hint=parsed_inp.source_host)
+        flow.flow_endpoint = resolved_ep
+        active_env = replace(env, endpoint=resolved_ep)
         coord = HfRepoCoord(repo_type=effective_type, owner=parsed_inp.owner, repo=parsed_inp.repo)
         try:
             return self._load_repo_into_flow(
-                env,
+                active_env,
                 flow,
                 coord,
-                revision_hint=parsed_inp.revision_hint,
-                folder_hint=parsed_inp.folder_hint,
+                raw_tail=parsed_inp.raw_tail,
+                tail_is_file=parsed_inp.tail_is_file,
             )
         except solen_plugin.AccountRequiredError:
             raise
@@ -982,10 +1033,15 @@ class HuggingFaceService:
         flow: _BrowseFlow,
         coord: HfRepoCoord,
         *,
-        revision_hint: str = "",
-        folder_hint: str = "",
+        raw_tail: tuple[str, ...] = (),
+        tail_is_file: bool = False,
     ) -> dict[str, object]:
-        revisions, selected_entry = self._load_repo_revisions(env, coord, revision_hint=revision_hint)
+        revisions, selected_entry, folder_hint = self._load_repo_revisions(
+            env,
+            coord,
+            raw_tail=raw_tail,
+            tail_is_file=tail_is_file,
+        )
         flow.screen = "repo"
         flow.repo_type = coord.repo_type
         flow.owner = coord.owner
@@ -1007,13 +1063,14 @@ class HuggingFaceService:
         with contextlib.suppress(solen_plugin.PluginError):
             refs_raw, _ = self._api_json(f"/api/{coord.api_type_plural}/{q_owner}/{q_repo}/refs", env)
             refs_obj = _as_dict(refs_raw)
-            for br in _as_dict_list(refs_obj.get("branches")):
-                b_name = _as_str(br.get("name")).strip()
-                b_sha = _as_str(br.get("targetCommit")).strip().lower()
-                if b_name and COMMIT_SHA40_RE.match(b_sha):
-                    branches.append((b_name, b_sha))
+            for group in ("branches", "converts"):
+                for br in _as_dict_list(refs_obj.get(group)):
+                    b_name = _as_str(br.get("name")).strip().strip("/")
+                    b_sha = _as_str(br.get("targetCommit")).strip().lower()
+                    if b_name and COMMIT_SHA40_RE.match(b_sha):
+                        branches.append((b_name, b_sha))
             for tg in _as_dict_list(refs_obj.get("tags")):
-                t_name = _as_str(tg.get("name")).strip()
+                t_name = _as_str(tg.get("name")).strip().strip("/")
                 t_sha = _as_str(tg.get("targetCommit")).strip().lower()
                 if t_name and COMMIT_SHA40_RE.match(t_sha):
                     tags.append((t_name, t_sha))
@@ -1024,27 +1081,15 @@ class HuggingFaceService:
         env: _ReqEnv,
         coord: HfRepoCoord,
         *,
-        revision_hint: str,
-    ) -> tuple[list[_RevisionEntry], _RevisionEntry]:
+        raw_tail: tuple[str, ...],
+        tail_is_file: bool,
+    ) -> tuple[list[_RevisionEntry], _RevisionEntry, str]:
         q_owner, q_repo = quote_seg(coord.owner), quote_seg(coord.repo)
         meta_raw, _ = self._api_json(f"/api/{coord.api_type_plural}/{q_owner}/{q_repo}", env)
         head_sha = _as_str(_as_dict(meta_raw).get("sha")).strip().lower()
         branches, tags = self._fetch_branches_and_tags(env, coord)
 
-        entries: list[_RevisionEntry] = []
-        default_added = False
-        for b_name, b_sha in branches:
-            is_def = not default_added and (b_sha == head_sha or b_name == "main")
-            default_added = default_added or is_def
-            entry = _RevisionEntry(
-                nav_id=f"v{len(entries) + 1}",
-                ref_name=b_name,
-                kind="branch",
-                commit_sha=b_sha,
-                is_default=is_def,
-            )
-            entries.insert(0, entry) if is_def else entries.append(entry)
-
+        entries = _assemble_revision_entries(branches, tags, head_sha)
         if not entries:
             if not COMMIT_SHA40_RE.match(head_sha):
                 head_sha = self._pin_revision_sha(env, coord, "main")
@@ -1052,11 +1097,9 @@ class HuggingFaceService:
                 _RevisionEntry(nav_id="v1", ref_name="main", kind="branch", commit_sha=head_sha, is_default=True)
             )
 
-        for t_name, t_sha in tags[: max(0, MAX_LIST_ITEMS - 1 - len(entries))]:
-            entries.append(_RevisionEntry(nav_id=f"v{len(entries) + 1}", ref_name=t_name, kind="tag", commit_sha=t_sha))
-
-        chosen = self._match_or_fetch_revision_hint(env, coord, entries, revision_hint)
-        return entries[:MAX_LIST_ITEMS], chosen
+        rev_hint, folder_hint = _split_browse_tail_against_entries(raw_tail, entries, tail_is_file=tail_is_file)
+        chosen = self._match_or_fetch_revision_hint(env, coord, entries, rev_hint)
+        return entries[:MAX_LIST_ITEMS], chosen, folder_hint
 
     def _match_or_fetch_revision_hint(
         self,
@@ -1068,8 +1111,11 @@ class HuggingFaceService:
         hint = revision_hint.strip()
         if not hint:
             return entries[0]
-        for existing in entries:
+        for idx, existing in enumerate(entries):
             if existing.ref_name == hint or existing.commit_sha == hint.lower():
+                if idx >= MAX_LIST_ITEMS:
+                    entries.pop(idx)
+                    entries.insert(1 if entries else 0, existing)
                 return existing
         pinned = self._pin_revision_sha(env, coord, hint)
         kind: Literal["branch", "tag", "commit"] = "commit" if COMMIT_SHA40_RE.match(hint) else "branch"
@@ -1342,29 +1388,31 @@ class HuggingFaceService:
         return batch
 
     def _extend_my_repos_nav(self, env: _ReqEnv, flow: _BrowseFlow, offset: int) -> dict[str, object]:
-        if flow.screen != "my_repos" or flow.my_repo_next_path is None or len(flow.my_repo_items) != offset:
+        has_pending = bool(flow.my_repo_overflow) or flow.my_repo_next_path is not None
+        if flow.screen != "my_repos" or not has_pending or len(flow.my_repo_items) != offset:
             solen_plugin.fail("other", "个人仓库列表位置已变更，请刷新")
         repo_type: RepoType = "model" if flow.my_scope == "models" else "dataset"
-        existing_ids = {_as_str(it.get("id")) for it in flow.my_repo_items}
-        items: list[dict[str, object]] = []
-        while flow.my_repo_next_path is not None and not items:
+        seen_ids = {_as_str(it.get("id")) for it in flow.my_repo_items}
+        seen_ids.update(_as_str(it.get("id")) for it in flow.my_repo_overflow)
+
+        items: list[dict[str, object]] = list(flow.my_repo_overflow[:MAX_LIST_ITEMS])
+        flow.my_repo_overflow = list(flow.my_repo_overflow[MAX_LIST_ITEMS:])
+        while not items and flow.my_repo_next_path is not None:
             page_items, next_path = self._fetch_my_repos_page(
                 env,
                 flow,
                 flow.my_repo_next_path,
                 repo_type=repo_type,
+                seen_ids=seen_ids,
             )
             flow.my_repo_next_path = next_path
-            for it in page_items:
-                iid = _as_str(it.get("id"))
-                if iid and iid not in existing_ids:
-                    existing_ids.add(iid)
-                    items.append(it)
-                    if len(items) >= MAX_LIST_ITEMS:
-                        break
+            items = page_items[:MAX_LIST_ITEMS]
+            flow.my_repo_overflow = page_items[MAX_LIST_ITEMS:]
+
         flow.my_repo_items.extend(items)
-        has_more = flow.my_repo_next_path is not None and bool(items)
+        has_more = (bool(flow.my_repo_overflow) or flow.my_repo_next_path is not None) and bool(items)
         if not has_more:
+            flow.my_repo_overflow.clear()
             flow.my_repo_next_path = None
         return {"items": items, "more": has_more}
 
@@ -1396,12 +1444,13 @@ class HuggingFaceService:
     def _submit_import_files(flow: _BrowseFlow, picked_raw: Sequence[object]) -> dict[str, object]:
         emitted_set = set(flow.emitted_file_ids)
         picked_ids = _validate_picked_ids(picked_raw, emitted_set)
+        claim_base = "https://hf-mirror.com" if flow.flow_endpoint == "https://hf-mirror.com" else DEFAULT_HF_ENDPOINT
         entries: list[dict[str, object]] = []
         for item_id in picked_ids:
             row = flow.files_by_id.get(item_id)
             if row is None:
                 solen_plugin.fail("changed", "所选文件元数据已变更，请刷新后重试")
-            entries.append(_build_file_entry(row, claim_base=DEFAULT_HF_ENDPOINT))
+            entries.append(_build_file_entry(row, claim_base=claim_base))
         return {"entries": entries}
 
     # --- resolve / download / cleanup ---
@@ -1409,7 +1458,7 @@ class HuggingFaceService:
     def handle_resolve(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """解析 Hugging Face 模型/数据集主页、`tree/` 目录或 `blob/`/`resolve/`/`raw/` 单文件直链。"""
         raw_url = _as_str(req.get("url")).strip()
-        env = self._make_env(ctx, req)
+        env = self._make_env(ctx, req, url_hint=raw_url)
         parsed = parse_hf_url(raw_url, extra_endpoint=env.endpoint)
         claim_base = _canonical_claim_base(raw_url)
         ctx.stage("extracting")
@@ -1522,10 +1571,9 @@ class HuggingFaceService:
         subpath: str = "",
     ) -> list[tuple[str, int, str | None]]:
         q_owner, q_repo = quote_seg(coord.owner), quote_seg(coord.repo)
+        tree_prefix = f"/api/{coord.api_type_plural}/{q_owner}/{q_repo}/tree/"
         sub_suffix = f"/{quote_rel_path(subpath)}" if subpath else ""
-        next_path: str | None = (
-            f"/api/{coord.api_type_plural}/{q_owner}/{q_repo}/tree/{quote_seg(pinned_sha)}{sub_suffix}?recursive=true"
-        )
+        next_path: str | None = f"{tree_prefix}{quote_seg(pinned_sha)}{sub_suffix}?recursive=true"
 
         collected: list[tuple[str, int, str | None]] = []
         seen_paths: set[str] = set()
@@ -1539,12 +1587,13 @@ class HuggingFaceService:
                 norm_path = _normalize_tree_rel_path(_as_str(node.get("path")))
                 if norm_path is None or norm_path in seen_paths:
                     continue
+                if subpath and norm_path != subpath and not norm_path.startswith(f"{subpath}/"):
+                    continue
                 seen_paths.add(norm_path)
                 lfs_map = _as_dict(node.get("lfs"))
                 raw_size = lfs_map.get("size") if "size" in lfs_map else node.get("size")
-                size = max(0, _as_int(raw_size))
-                collected.append((norm_path, size, extract_lfs_sha256(node)))
-            next_path = _extract_next_api_path(resp.header("link"))
+                collected.append((norm_path, _as_bounded_size(raw_size), extract_lfs_sha256(node)))
+            next_path = extract_next_api_path(resp.header("link"), expected_prefix=tree_prefix)
         return collected
 
     def _resolve_single_file(
@@ -1600,7 +1649,7 @@ class HuggingFaceService:
         rel_path: str,
         env: _ReqEnv,
     ) -> _ResolveProbeResult:
-        probe_url = build_canonical_resolve_url(
+        cur_url = build_canonical_resolve_url(
             parsed.coord,
             revision,
             rel_path,
@@ -1610,53 +1659,90 @@ class HuggingFaceService:
         if env.auth.token:
             headers["Authorization"] = f"Bearer {env.auth.token}"
         transport = self._transport_factory()
+        commit_sha = ""
+        checksum: str | None = None
+        size = 0
+
+        for _ in range(MAX_REDIRECTS + 1):
+            resp = self._send_single_probe_hop(transport, cur_url, headers, env)
+            if resp.status not in REDIRECT_STATUSES and resp.status not in {HTTP_OK, HTTP_PARTIAL_CONTENT}:
+                self._raise_for_hf_status(resp, env.auth)
+
+            raw_commit = resp.header("x-repo-commit").strip().lower()
+            if COMMIT_SHA40_RE.match(raw_commit):
+                commit_sha = raw_commit
+            hop_sha = extract_linked_etag_sha256(resp.header("x-linked-etag"))
+            if hop_sha is not None:
+                checksum = hop_sha
+            hop_size = _extract_probed_file_size(resp)
+            if hop_size > 0:
+                size = hop_size
+
+            if resp.status in REDIRECT_STATUSES:
+                loc = resp.header("location").strip()
+                if not loc:
+                    solen_plugin.fail("network", "上游重定向响应缺少 Location 地址")
+                next_url = urllib.parse.urljoin(cur_url, loc)
+                if not is_same_origin(cur_url, next_url):
+                    return _ResolveProbeResult(
+                        terminal_url=cur_url,
+                        cdn_redirect_url=self._validate_cross_origin_cdn_url(next_url, env.auth.token),
+                        commit_sha=commit_sha,
+                        size=size,
+                        checksum=checksum,
+                    )
+                cur_url = next_url
+                continue
+
+            return _ResolveProbeResult(
+                terminal_url=cur_url,
+                cdn_redirect_url="",
+                commit_sha=commit_sha,
+                size=size,
+                checksum=checksum,
+            )
+
+        return solen_plugin.fail("network", "探测 Hugging Face 文件直链时同源重定向次数超出上限")
+
+    def _validate_cross_origin_cdn_url(self, url: str, token: str) -> str:
+        if self._allow_insecure_test_endpoint and url.startswith("http://127.0.0.1:"):
+            return url
+        return assert_url_has_no_secret(url, token)
+
+    @staticmethod
+    def _send_single_probe_hop(
+        transport: HfTransport,
+        url: str,
+        headers: Mapping[str, str],
+        env: _ReqEnv,
+    ) -> HttpResponse:
+        secrets = (env.auth.token,) if env.auth.token else ()
         resp = transport.request(
             HttpRequest(
-                url=probe_url,
+                url=url,
                 method="HEAD",
                 headers=headers,
                 proxy=env.proxy,
                 follow_redirects=False,
                 max_bytes=65536,
-                secrets=(env.auth.token,) if env.auth.token else (),
+                secrets=secrets,
             ),
             ctx=env.ctx,
         )
         if resp.status == HTTP_METHOD_NOT_ALLOWED:
-            range_headers = {**headers, "Range": "bytes=0-0"}
             resp = transport.request(
                 HttpRequest(
-                    url=probe_url,
+                    url=url,
                     method="GET",
-                    headers=range_headers,
+                    headers={**headers, "Range": "bytes=0-0"},
                     proxy=env.proxy,
                     follow_redirects=False,
                     max_bytes=65536,
-                    secrets=(env.auth.token,) if env.auth.token else (),
+                    secrets=secrets,
                 ),
                 ctx=env.ctx,
             )
-
-        if resp.status not in REDIRECT_STATUSES and resp.status not in {HTTP_OK, HTTP_PARTIAL_CONTENT}:
-            self._raise_for_hf_status(resp, env.auth)
-
-        raw_commit = resp.header("x-repo-commit").strip().lower()
-        commit_sha = raw_commit if COMMIT_SHA40_RE.match(raw_commit) else ""
-        checksum = extract_linked_etag_sha256(resp.header("x-linked-etag"))
-        size = _extract_probed_file_size(resp)
-        redirect_url = ""
-        if resp.status in REDIRECT_STATUSES:
-            loc = resp.header("location").strip()
-            if loc:
-                redirect_url = urllib.parse.urljoin(probe_url, loc)
-
-        return _ResolveProbeResult(
-            probe_url=probe_url,
-            redirect_url=redirect_url,
-            commit_sha=commit_sha,
-            size=size,
-            checksum=checksum,
-        )
+        return resp
 
     def _lookup_paths_info(
         self,
@@ -1673,7 +1759,7 @@ class HuggingFaceService:
                 if _normalize_tree_rel_path(_as_str(item.get("path"))) == rel_path:
                     lfs_map = _as_dict(item.get("lfs"))
                     raw_sz = lfs_map.get("size") if "size" in lfs_map else item.get("size")
-                    return max(0, _as_int(raw_sz)), extract_lfs_sha256(item)
+                    return _as_bounded_size(raw_sz), extract_lfs_sha256(item)
         return 0, None
 
     def _finalize_single_file_output(
@@ -1751,19 +1837,18 @@ class HuggingFaceService:
         if not out_dir_raw or not out_name:
             solen_plugin.fail("other", "download 请求缺少输出目录或文件名")
 
-        env = self._make_env(ctx, req)
+        env = self._make_env(ctx, req, url_hint=raw_url)
         parsed = parse_hf_url(raw_url, extra_endpoint=env.endpoint)
         if parsed.kind != "file":
             solen_plugin.fail("unsupported", "download 仅支持单个 Hugging Face 仓库文件链接")
 
-        rev_name, rel_path, known_sha = self._disambiguate_tail(parsed, env, require_file=True)
-        pinned_sha = known_sha or self._pin_revision_sha(env, parsed.coord, rev_name)
+        pinned_sha, rel_path = self._resolve_download_identity(parsed, req, env)
         probe = self._probe_resolve_endpoint(parsed, pinned_sha, rel_path, env)
         size, checksum = self._resolve_size_and_sha(parsed, pinned_sha, rel_path, probe, env)
 
         headers: dict[str, str] = {"User-Agent": USER_AGENT}
-        dl_url = probe.redirect_url or probe.probe_url
-        if not probe.redirect_url and env.auth.token:
+        dl_url = probe.cdn_redirect_url or probe.terminal_url
+        if not probe.cdn_redirect_url and env.auth.token:
             headers["Authorization"] = f"Bearer {env.auth.token}"
 
         ctx.stage("downloading")
@@ -1782,6 +1867,22 @@ class HuggingFaceService:
             ctx=ctx,
         )
         return {}
+
+    def _resolve_download_identity(
+        self,
+        parsed: ParsedHfUrl,
+        req: Mapping[str, object],
+        env: _ReqEnv,
+    ) -> tuple[str, str]:
+        media_id = _as_str(req.get("media_id")).strip()
+        if media_id:
+            exp = _parse_expected_media_id(media_id)
+            if (exp.repo_type, exp.owner, exp.repo) != (parsed.repo_type, parsed.owner, parsed.repo):
+                solen_plugin.fail("changed", "download 媒体标识与目标仓库不一致")
+            return exp.pinned_sha, exp.rel_path
+        rev_name, rel_path, known_sha = self._disambiguate_tail(parsed, env, require_file=True)
+        pinned_sha = known_sha or self._pin_revision_sha(env, parsed.coord, rev_name)
+        return pinned_sha, rel_path
 
     def handle_cleanup(self, ctx: solen_plugin.Context, _req: Mapping[str, object]) -> dict[str, object]:
         """清理插件专属缓存目录下的临时文件（任务暂存目录由宿主统一回收）。"""
@@ -1804,11 +1905,88 @@ class _SingleFileTarget:
 
 @dataclass(frozen=True)
 class _ResolveProbeResult:
-    probe_url: str
-    redirect_url: str
+    terminal_url: str
+    cdn_redirect_url: str
     commit_sha: str
     size: int
     checksum: str | None
+
+
+def _build_my_repo_badges(obj: Mapping[str, object]) -> list[str]:
+    badges: list[str] = []
+    if bool(obj.get("private", False)):
+        badges.append("private")
+    if obj.get("gated") not in {None, False}:
+        badges.append("gated")
+    downloads = _as_int(obj.get("downloads"))
+    if downloads > 0:
+        badges.append(f"↓{downloads}")
+    pipeline = _as_str(obj.get("pipeline_tag")).strip()
+    if pipeline:
+        badges.append(pipeline)
+    return badges
+
+
+def _assemble_revision_entries(
+    branches: Sequence[tuple[str, str]],
+    tags: Sequence[tuple[str, str]],
+    head_sha: str,
+) -> list[_RevisionEntry]:
+    entries: list[_RevisionEntry] = []
+    seen_names: set[str] = set()
+    default_added = False
+    for b_name, b_sha in branches:
+        if b_name in seen_names:
+            continue
+        seen_names.add(b_name)
+        is_def = not default_added and (b_sha == head_sha or b_name == "main")
+        default_added = default_added or is_def
+        entry = _RevisionEntry(
+            nav_id=f"v{len(entries) + 1}",
+            ref_name=b_name,
+            kind="branch",
+            commit_sha=b_sha,
+            is_default=is_def,
+        )
+        entries.insert(0, entry) if is_def else entries.append(entry)
+
+    for t_name, t_sha in tags:
+        if t_name in seen_names:
+            continue
+        seen_names.add(t_name)
+        entries.append(_RevisionEntry(nav_id=f"v{len(entries) + 1}", ref_name=t_name, kind="tag", commit_sha=t_sha))
+    return entries
+
+
+def _split_browse_tail_against_entries(
+    raw_tail: tuple[str, ...],
+    entries: Sequence[_RevisionEntry],
+    *,
+    tail_is_file: bool,
+) -> tuple[str, str]:
+    if not raw_tail:
+        return "", ""
+    if COMMIT_SHA40_RE.match(raw_tail[0]):
+        rem = raw_tail[1:-1] if tail_is_file else raw_tail[1:]
+        return raw_tail[0].lower(), "/".join(rem)
+
+    candidates = sorted(
+        ((tuple(s for s in e.ref_name.split("/") if s), e.ref_name) for e in entries if e.ref_name),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
+    for segs, ref_name in candidates:
+        n_ref = len(segs)
+        if raw_tail[:n_ref] != segs:
+            continue
+        after = raw_tail[n_ref:]
+        if tail_is_file and not after:
+            continue
+        folder_segs = after[:-1] if tail_is_file else after
+        return ref_name, "/".join(folder_segs)
+
+    fallback_rest = raw_tail[1:-1] if tail_is_file else raw_tail[1:]
+    return raw_tail[0], "/".join(fallback_rest)
 
 
 def _try_build_unsafe_ext_redirect(
@@ -1819,10 +1997,10 @@ def _try_build_unsafe_ext_redirect(
 ) -> dict[str, object] | None:
     if target.expected_id or "/" in target.rel_path:
         return None
-    if probe.redirect_url.lower().startswith("https://"):
-        return build_safe_redirect(probe.redirect_url, expected_checksum=checksum, secret_token=token)
-    if not token and probe.probe_url.lower().startswith("https://"):
-        return build_safe_redirect(probe.probe_url, expected_checksum=checksum)
+    if probe.cdn_redirect_url.lower().startswith("https://"):
+        return build_safe_redirect(probe.cdn_redirect_url, expected_checksum=checksum, secret_token=token)
+    if not token and probe.terminal_url.lower().startswith("https://"):
+        return build_safe_redirect(probe.terminal_url, expected_checksum=checksum)
     return None
 
 
@@ -1834,27 +2012,27 @@ def _choose_format_delivery(
 ) -> tuple[str, Literal["auto", "plugin"]]:
     if ext is None:
         return canonical_page_url, "plugin"
-    if probe.redirect_url.lower().startswith("https://"):
-        return assert_url_has_no_secret(probe.redirect_url, token), "auto"
-    if not token and probe.probe_url.lower().startswith("https://"):
-        return assert_url_has_no_secret(probe.probe_url), "auto"
+    if probe.cdn_redirect_url.lower().startswith("https://"):
+        return assert_url_has_no_secret(probe.cdn_redirect_url, token), "auto"
+    if not token and probe.terminal_url.lower().startswith("https://"):
+        return assert_url_has_no_secret(probe.terminal_url), "auto"
     return canonical_page_url, "plugin"
 
 
 def _extract_probed_file_size(resp: HttpResponse) -> int:
-    linked_sz = resp.header("x-linked-size").strip()
-    if linked_sz.isdigit():
-        return int(linked_sz)
+    linked_sz = parse_ascii_size(resp.header("x-linked-size"))
+    if linked_sz is not None:
+        return linked_sz
     if resp.status in REDIRECT_STATUSES:
         return 0
     content_range = resp.header("content-range").strip()
     if "/" in content_range:
-        total_part = content_range.rsplit("/", 1)[-1].strip()
-        if total_part.isdigit():
-            return int(total_part)
-    cl = resp.header("content-length").strip()
-    if cl.isdigit():
-        return int(cl)
+        total_val = parse_ascii_size(content_range.rsplit("/", 1)[-1])
+        if total_val is not None:
+            return total_val
+    cl_val = parse_ascii_size(resp.header("content-length"))
+    if cl_val is not None:
+        return cl_val
     return 0
 
 
