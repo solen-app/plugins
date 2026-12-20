@@ -1,0 +1,119 @@
+{
+  "protocol": 2,
+  "id": "github",
+  "min_solen_version": "0.7.2",
+  "name": "GitHub",
+  "name_i18n": {
+    "zh-Hans": "GitHub",
+    "zh-Hant": "GitHub",
+    "en": "GitHub"
+  },
+  "version": "0.1.0",
+  "description": "浏览仓库发行版、分支与标签源码，按系统与架构筛选安装包，支持仓库文件与 LFS 直下及自动 SHA-256 校验。",
+  "description_i18n": {
+    "zh-Hans": "浏览仓库发行版、分支与标签源码，按系统与架构筛选安装包，支持仓库文件与 LFS 直下及自动 SHA-256 校验。",
+    "zh-Hant": "瀏覽儲存庫發行版、分支與標籤原始碼，按系統與架構篩選安裝套件，支援儲存庫檔案與 LFS 直下及自動 SHA-256 校驗。",
+    "en": "Browse repository releases, branches, and tags; filter assets by OS and architecture; download source archives, raw/LFS files, and verify SHA-256 checksums automatically."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "multiplex",
+    "scope": "account"
+  },
+  "ui": {
+    "version": 2,
+    "entries": [
+      {
+        "key": "browse_repo",
+        "op": "browse",
+        "label": "浏览仓库",
+        "label_i18n": {
+          "zh-Hans": "浏览仓库",
+          "zh-Hant": "瀏覽儲存庫",
+          "en": "Browse repository"
+        }
+      },
+      {
+        "key": "starred",
+        "op": "browse",
+        "label": "已星标仓库",
+        "label_i18n": {
+          "zh-Hans": "已星标仓库",
+          "zh-Hant": "已加星號儲存庫",
+          "en": "Starred repositories"
+        },
+        "requires_account": true
+      }
+    ]
+  },
+  "settings": [
+    {
+      "key": "token",
+      "title": "Personal Access Token（可选，免登录提升接口配额）",
+      "title_i18n": {
+        "zh-Hans": "Personal Access Token（可选，免登录提升接口配额）",
+        "zh-Hant": "Personal Access Token（選填，免登入提升介面配額）",
+        "en": "Personal Access Token (optional, raises API rate limit)"
+      },
+      "type": "secret"
+    },
+    {
+      "key": "include_prereleases",
+      "title": "默认包含预发布版本（Pre-release）",
+      "title_i18n": {
+        "zh-Hans": "默认包含预发布版本（Pre-release）",
+        "zh-Hant": "預設包含預發佈版本（Pre-release）",
+        "en": "Include pre-releases by default"
+      },
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "oauth_client_id",
+      "title": "OAuth App Client ID（可选，用于设备码扫码登录）",
+      "title_i18n": {
+        "zh-Hans": "OAuth App Client ID（可选，用于设备码扫码登录）",
+        "zh-Hant": "OAuth App Client ID（選填，用於裝置碼掃碼登入）",
+        "en": "OAuth App Client ID (optional, for Device Flow sign-in)"
+      },
+      "type": "string",
+      "default": ""
+    }
+  ],
+  "claims": [
+    {
+      "hosts": ["github.com"],
+      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["github.com"],
+      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases(?:/(?:latest|tag/[^/?#]+(?:/[^/?#]+)*|assets/[0-9]+|download/[^/?#]+(?:/[^/?#]+)*/[^/?#]+))?/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["github.com"],
+      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:archive/[^?#]+\\.(?:zip|tar\\.gz)|(?:zipball|tarball)/[^/?#]+(?:/[^/?#]+)*|tags)/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["github.com"],
+      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["github.com"],
+      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["api.github.com"],
+      "pattern": "^https?://api\\.github\\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases(?:/(?:latest|tags/[^/?#]+(?:/[^/?#]+)*|assets/[0-9]+|[0-9]+))?/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["api.github.com"],
+      "pattern": "^https?://api\\.github\\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:zipball|tarball)(?:/[^/?#]+(?:/[^/?#]+)*)?/?(?:[?#].*)?$"
+    }
+  ]
+}
