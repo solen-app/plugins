@@ -1,0 +1,104 @@
+{
+  "protocol": 2,
+  "id": "huggingface",
+  "min_solen_version": "0.7.2",
+  "name": "Hugging Face",
+  "name_i18n": {
+    "zh-Hans": "Hugging Face",
+    "zh-Hant": "Hugging Face",
+    "en": "Hugging Face"
+  },
+  "version": "0.1.0",
+  "description": "浏览与高速续传开源模型和数据集，按 GGUF 量化精度筛选多选，锁定提交版本并自动校验 LFS SHA-256。",
+  "description_i18n": {
+    "zh-Hans": "浏览与高速续传开源模型和数据集，按 GGUF 量化精度筛选多选，锁定提交版本并自动校验 LFS SHA-256。",
+    "zh-Hant": "瀏覽與高速續傳開源模型和資料集，按 GGUF 量化精度篩選多選，鎖定提交版本並自動校驗 LFS SHA-256。",
+    "en": "Browse and resume models and datasets at full speed, filter GGUF quantizations, pin commit revisions, and verify LFS SHA-256 automatically."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "multiplex",
+    "scope": "account"
+  },
+  "ui": {
+    "version": 2,
+    "entries": [
+      {
+        "key": "browse_repo",
+        "op": "browse",
+        "label": "浏览模型与数据集",
+        "label_i18n": {
+          "zh-Hans": "浏览模型与数据集",
+          "zh-Hant": "瀏覽模型與資料集",
+          "en": "Browse models & datasets"
+        }
+      },
+      {
+        "key": "my_repos",
+        "op": "browse",
+        "label": "我的模型与数据集",
+        "label_i18n": {
+          "zh-Hans": "我的模型与数据集",
+          "zh-Hant": "我的模型與資料集",
+          "en": "My models & datasets"
+        },
+        "requires_account": true
+      }
+    ]
+  },
+  "settings": [
+    {
+      "key": "token",
+      "title": "Access Token（可选，用于已获授权的 Gated 受限模型）",
+      "title_i18n": {
+        "zh-Hans": "Access Token（可选，用于已获授权的 Gated 受限模型）",
+        "zh-Hant": "Access Token（選填，用於已獲授權的 Gated 受限模型）",
+        "en": "Access Token (optional, for authorized gated models)"
+      },
+      "type": "secret"
+    },
+    {
+      "key": "endpoint",
+      "title": "服务端点（支持 HTTPS 镜像站，如 https://hf-mirror.com）",
+      "title_i18n": {
+        "zh-Hans": "服务端点（支持 HTTPS 镜像站，如 https://hf-mirror.com）",
+        "zh-Hant": "服務端點（支援 HTTPS 鏡像站，如 https://hf-mirror.com）",
+        "en": "Hub endpoint (HTTPS mirror supported, e.g. https://hf-mirror.com)"
+      },
+      "type": "string",
+      "default": "https://huggingface.co"
+    }
+  ],
+  "claims": [
+    {
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
+    }
+  ]
+}

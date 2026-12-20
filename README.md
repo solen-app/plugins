@@ -5,6 +5,7 @@
 - [Telegram](plugins/telegram/README.md) 支持粘贴消息链接保存附件。在 Solen 0.7.2 或更高版本中，还可以按文件夹浏览会话，在群组话题中搜索并多选媒体。
 - [yt-dlp](plugins/yt-dlp/README.md) 提供网站视频与音频解析，支持清晰度选择、直播流提取和浏览器登录信息。
 - [GitHub](plugins/github/README.md) 支持浏览开源与授权仓库的发行版、分支与标签源码，按操作系统与架构筛选安装包，支持仓库单文件与 Git LFS 直下并自动核验 SHA-256 校验值。
+- [Hugging Face](plugins/huggingface/README.md) 支持浏览开源与已获授权的受限（Gated）模型和数据集，按 GGUF 量化精度与权重格式筛选多选，锁定提交版本 SHA 续传、支持 `hf-mirror.com` 镜像换源并自动核验 Git LFS SHA-256。
 - [示例插件](examples/example/README.md) 位于 `examples/` 目录，面向开发者演示网址认领、媒体解析和断点续传（仅供开发参考与 CI 沙盒校验，不上架公开索引）。开发规范见 [Solen 插件协议](https://github.com/solen-app/solen/blob/dev/PLUGINS.md)。
 
 ## 收录范围与合规边界
