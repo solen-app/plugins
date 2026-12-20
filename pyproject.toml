@@ -22,7 +22,7 @@ package = false
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["scripts", "tests", "plugins"]
+src = ["scripts", "tests", "plugins", "examples"]
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -50,6 +50,7 @@ ignore = [
 "scripts/**" = ["S310", "S603", "S607"]
 # 插件与构建脚本：各自是独立子进程入口目录而非 Python 包（无 __init__.py）；校验协议后请求目标站点、调用宿主传入的运行时或 plugin-check、读取经 hello 自检核对过的上游库属性
 "plugins/**" = ["INP001", "S310", "S603", "SLF001"]
+"examples/**" = ["INP001", "S310", "S603", "SLF001"]
 
 [tool.mypy]
 strict = true
@@ -57,7 +58,7 @@ mypy_path = ["scripts", "build/sdk"]
 python_version = "3.12"
 
 [tool.basedpyright]
-include = ["scripts", "tests", "plugins"]
+include = ["scripts", "tests", "plugins", "examples"]
 extraPaths = ["scripts", "build/sdk"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"

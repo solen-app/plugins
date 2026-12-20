@@ -369,11 +369,41 @@ def _assert_not_mutating_published(
             raise RegistryError(msg)
 
 
+def discover_example_dirs(repo_dir: Path) -> list[Path]:
+    """按编号字母序枚举可选的 `examples/*/` 示例插件目录（仅供本地与 CI 校验，不上架公开索引）。"""
+    examples_root = repo_dir / "examples"
+    if not examples_root.is_dir():
+        return []
+    dirs: list[Path] = []
+    for entry in sorted(examples_root.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if not entry.is_dir():
+            msg = f"examples/ 根部不允许直接放置文件：{entry.name}"
+            raise RegistryError(msg)
+        dirs.append(entry)
+    return dirs
+
+
+def _verify_example_dirs(repo_dir: Path, runtime: RuntimeEnv) -> None:
+    example_dirs = discover_example_dirs(repo_dir)
+    if not example_dirs:
+        return
+    with tempfile.TemporaryDirectory(prefix="solen-examples-verify-") as tmp_out:
+        out_path = Path(tmp_out)
+        for pdir in example_dirs:
+            manifest = validate_plugin_source_tree(pdir)
+            for ch_name, is_pre in channels_of(manifest).items():
+                verify_and_pack_channel(pdir, ch_name, prerelease=is_pre, runtime=runtime, out_dir=out_path)
+
+
 def run_verify_command(opts: VerifyOptions) -> list[BuiltChannel]:
     """执行仓库与插件清单校验、渠道构建、沙盒测试及确定性打包。"""
     all_dirs = discover_plugin_dirs(opts.repo_dir)
     for pdir in all_dirs:
         validate_plugin_source_tree(pdir)
+    if not opts.plugin_filter and not opts.only_changed:
+        _verify_example_dirs(opts.repo_dir, opts.runtime)
 
     notices: dict[str, PrChangeNotice] = {}
     changed_ids: set[str] = set()
