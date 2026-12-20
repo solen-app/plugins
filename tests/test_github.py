@@ -278,6 +278,31 @@ def test_platform_classifier_checksums_and_lfs_pointer_parser() -> None:
     ).encode()
     assert gh_checksum.parse_git_lfs_pointer(lfs_bytes) == (SHA_LFS_HEX, LFS_ACTUAL_SIZE)
     assert gh_checksum.parse_git_lfs_pointer(b"# ordinary markdown file\n") is None
+    # Unicode 上标数字、超大溢出整数与夹带 LFS 示例的普通 Markdown 文档均必须被拒绝
+    bad_unicode_num = f"version https://git-lfs.github.com/spec/v1\noid sha256:{SHA_LFS_HEX}\nsize \u00b2\n".encode()
+    assert gh_checksum.parse_git_lfs_pointer(bad_unicode_num) is None
+    overflow_num = f"version https://git-lfs.github.com/spec/v1\noid sha256:{SHA_LFS_HEX}\nsize {'9' * 25}\n".encode()
+    assert gh_checksum.parse_git_lfs_pointer(overflow_num) is None
+    markdown_with_lfs_example = (
+        f"# Git LFS Pointer Guide\nversion https://git-lfs.github.com/spec/v1\noid sha256:{SHA_LFS_HEX}\nsize 123\n"
+    ).encode()
+    assert gh_checksum.parse_git_lfs_pointer(markdown_with_lfs_example) is None
+
+
+def test_build_safe_redirect_blocks_http_and_token_leakage() -> None:
+    with pytest.raises(gh_main.solen_plugin.PluginError):
+        gh_http.build_safe_redirect("http://codeload.github.com/o/r/zip/main")
+    with pytest.raises(gh_main.solen_plugin.PluginError):
+        gh_http.build_safe_redirect(
+            f"https://raw.githubusercontent.com/o/r/main/a.txt?token={TEST_PAT}",
+            secret_token=TEST_PAT,
+        )
+    with pytest.raises(gh_main.solen_plugin.PluginError):
+        gh_http.build_safe_redirect(
+            "https://objects.githubusercontent.com/a",
+            headers={"Authorization": f"Bearer {TEST_PAT}"},
+            secret_token=TEST_PAT,
+        )
 
 
 # --- 登录（PAT + Device Flow）与登出测试 ---
@@ -625,6 +650,118 @@ def test_resolve_blob_public_private_and_git_lfs(tmp_path: Path) -> None:
     assert redir_lfs["expected_checksum"] == f"sha256:{SHA_LFS_HEX}"
 
 
+def test_starred_long_repo_id_large_blob_object_accept_and_six_companions(tmp_path: Path) -> None:
+    long_owner = "o" * 39
+    long_repo = "r" * 98
+    long_full = f"{long_owner}/{long_repo}"
+    max_item_id_len = 128
+
+    six_assets: list[dict[str, object]] = []
+    for idx in range(1, 7):
+        six_assets.extend(
+            [
+                {
+                    "id": idx * 10,
+                    "name": f"pkg-{idx}.tar.gz",
+                    "size": 4096,
+                    "digest": None,
+                    "url": f"https://api.github.com/repos/{long_full}/releases/assets/{idx * 10}",
+                    "browser_download_url": f"https://github.com/{long_full}/releases/download/v1.0/pkg-{idx}.tar.gz",
+                },
+                {
+                    "id": idx * 10 + 1,
+                    "name": f"pkg-{idx}.tar.gz.sha256",
+                    "size": 70,
+                    "digest": None,
+                    "url": f"https://api.github.com/repos/{long_full}/releases/assets/{idx * 10 + 1}",
+                    "browser_download_url": f"https://github.com/{long_full}/releases/download/v1.0/pkg-{idx}.tar.gz.sha256",
+                },
+            ]
+        )
+
+    def handle_manual_pdf(req: _ReqLike) -> object:
+        if req.headers.get("Accept") != "application/vnd.github.object+json":
+            return _json_resp(
+                req.url,
+                {"message": "This API returns blobs up to 1 MB in size", "errors": [{"code": "too_large"}]},
+                status=403,
+            )
+        return _json_resp(
+            req.url,
+            {
+                "type": "file",
+                "name": "manual.pdf",
+                "path": "docs/manual.pdf",
+                "size": 5 * 1024 * 1024,
+                "encoding": "none",
+                "download_url": f"https://raw.githubusercontent.com/{long_full}/main/docs/manual.pdf",
+            },
+        )
+
+    def responder(req: _ReqLike) -> object:
+        if req.url == "https://api.github.com/user/starred?per_page=30&page=1":
+            return _json_resp(req.url, [{"full_name": long_full, "stargazers_count": 12, "language": "Rust"}])
+        if f"/repos/{long_full}/releases?per_page=30&page=1" in req.url:
+            return _json_resp(req.url, [{"id": 9, "tag_name": "v1.0", "assets": six_assets}])
+        if req.url.endswith(".sha256"):
+            idx_char = req.url.rsplit("pkg-", 1)[-1][0]
+            return _text_resp(req.url, f"{idx_char * 64}\n")
+        if "/contents/docs/manual.pdf?ref=main" in req.url:
+            return handle_manual_pdf(req)
+        if "/git/matching-refs/" in req.url:
+            return _json_resp(req.url, [])
+        return pytest.fail(f"unexpected request: {req.url}")
+
+    fake = FakeGhTransport(responder)
+    _, svc = gh_main.create_plugin(lambda: fake)
+    pat_ctx, _ = _make_ctx(tmp_path, settings={"token": TEST_PAT})
+    pub_ctx, _ = _make_ctx(tmp_path)
+
+    # 1) >128 字节的 owner/repo 在 starred 导航栏中使用短 ID（<=128 字节）且可正常点选进入该仓库
+    star_view = _obj(svc.handle_browse(pat_ctx, {"flow": "s1", "event": "open", "entry": "starred"})["view"])
+    star_nav_items = _list_objs(_list_objs(star_view["blocks"])[1]["items"])
+    short_id = str(star_nav_items[0]["id"])
+    assert len(short_id.encode("utf-8")) <= max_item_id_len
+    repo_view = _obj(
+        svc.handle_browse(
+            pat_ctx,
+            {
+                "flow": "s1",
+                "event": "submit",
+                "rev": 1,
+                "action": "pick_starred_repo",
+                "values": {"starred_repo": short_id},
+            },
+        )["view"]
+    )
+    assert repo_view["title"] == long_full
+
+    # 2) 同 Release 下 6 个独立伴随 .sha256 文件全部被提取，第 5、6 个资产不会丢失 expected_checksum
+    all_asset_ids = [str(idx * 10) for idx in range(1, 7)]
+    imported = _list_objs(
+        svc.handle_browse(
+            pub_ctx,
+            {"flow": "b6", "event": "open", "entry": "browse_repo"},
+        )
+        and svc.handle_browse(
+            pub_ctx,
+            {"flow": "b6", "event": "submit", "rev": 1, "action": "open_repo", "values": {"repo": long_full}},
+        )
+        and svc.handle_browse(
+            pub_ctx,
+            {"flow": "b6", "event": "submit", "rev": 2, "action": "import_assets", "values": {"assets": all_asset_ids}},
+        )["entries"]
+    )
+    expected_six_count = 6
+    assert len(imported) == expected_six_count
+    assert imported[4]["expected_checksum"] == f"sha256:{'5' * 64}"
+    assert imported[5]["expected_checksum"] == f"sha256:{'6' * 64}"
+
+    # 3) 5 MiB 非 LFS 普通文件通过 Accept: application/vnd.github.object+json 正常解析，不误报 account_required
+    pdf_res = svc.handle_resolve(pub_ctx, {"url": f"https://github.com/{long_full}/blob/main/docs/manual.pdf"})
+    assert _obj(pdf_res["redirect"])["url"] == f"https://raw.githubusercontent.com/{long_full}/main/docs/manual.pdf"
+
+
 # --- browse (ui.version = 2) 三分栏（发行版 / 分支源码 / 标签源码）与跨页多选协议流测试 ---
 
 
@@ -839,14 +976,17 @@ class _RangeHandler(http.server.BaseHTTPRequestHandler):
     payload = b"0123456789abcdefghijklmnopqrstuvwxyz" * 512
 
     def do_HEAD(self) -> None:
-        """返回文件总大小与 Range 支持响应头。"""
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(self.payload)))
-        self.send_header("Accept-Ranges", "bytes")
+        """模拟仅允许 GET 的对象存储预签名链接（对 HEAD 返回 405）。"""
+        self.send_response(405)
         self.end_headers()
 
     def do_GET(self) -> None:
-        """支持 `Range: bytes=N-` 的分段或全量文件下载。"""
+        """支持 GET 302 跳转与 `Range: bytes=N-` 的分段或全量文件下载。"""
+        if self.path == "/redirect-artifact":
+            self.send_response(302)
+            self.send_header("Location", "/artifact.bin")
+            self.end_headers()
+            return
         range_hdr = self.headers.get("Range", "")
         if range_hdr.startswith("bytes=") and range_hdr.endswith("-"):
             start = int(range_hdr[len("bytes=") : -1])
@@ -922,7 +1062,7 @@ def test_real_loopback_range_resume_over_socks5_and_sha256_check(tmp_path: Path)
     try:
         http_port = http_srv.server_address[1]
         socks_port = socks_srv.server_address[1]
-        url = f"http://127.0.0.1:{http_port}/artifact.bin"
+        url = f"http://127.0.0.1:{http_port}/redirect-artifact"
         proxy_url = f"socks5h://127.0.0.1:{socks_port}"
 
         dl_dir = tmp_path / "dl"

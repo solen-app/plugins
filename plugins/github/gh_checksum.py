@@ -13,10 +13,13 @@ if TYPE_CHECKING:
 SHA256_HEX_LEN = 64
 MAX_CHECKSUM_FILE_BYTES = 1024 * 1024
 MAX_LFS_POINTER_BYTES = 2048
-LFS_VERSION_PREFIX = "https://git-lfs.github.com/spec/v1"
+LFS_VERSION_LINE = "version https://git-lfs.github.com/spec/v1"
+MAX_INT64 = (1 << 63) - 1
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DIGEST_FIELD_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
+_LFS_KEY_RE = re.compile(r"^[a-z0-9.-]+$")
+_ASCII_SIZE_RE = re.compile(r"^[0-9]{1,19}$")
 _BSD_CHECKSUM_RE = re.compile(r"^SHA256\s*\((.+)\)\s*=\s*([0-9a-fA-F]{64})$", re.IGNORECASE)
 _GNU_CHECKSUM_RE = re.compile(r"^([0-9a-fA-F]{64})(?:\s+\*|\s+)(\S.*)$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
@@ -301,30 +304,43 @@ def parse_git_lfs_pointer(raw_bytes: bytes) -> tuple[str, int] | None:
 
 
 def _parse_lfs_kv_lines(text: str) -> tuple[str, int] | None:
-    has_version = False
+    lines = [raw.strip() for raw in text.splitlines() if raw.strip()]
+    if not lines or lines[0] != LFS_VERSION_LINE:
+        return None
+
+    seen_keys: set[str] = {"version"}
     oid_hex = ""
     lfs_size = -1
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        key, sep, raw_val = line.partition(" ")
-        val = raw_val.strip()
-        if not sep or not val:
+    for line in lines[1:]:
+        parsed_kv = _parse_single_lfs_kv(line, seen_keys)
+        if parsed_kv is None:
             return None
-        if key == "version" and val.startswith(LFS_VERSION_PREFIX):
-            has_version = True
-        elif key == "oid":
+        key, val = parsed_kv
+        if key == "oid":
             matched = _DIGEST_FIELD_RE.match(val)
             if matched is None:
                 return None
             oid_hex = matched.group(1).lower()
         elif key == "size":
-            if not val.isdigit():
+            if not _ASCII_SIZE_RE.match(val):
                 return None
-            lfs_size = int(val)
+            cand_size = int(val)
+            if cand_size > MAX_INT64:
+                return None
+            lfs_size = cand_size
 
-    return (oid_hex, lfs_size) if (has_version and oid_hex and lfs_size >= 0) else None
+    return (oid_hex, lfs_size) if (oid_hex and lfs_size >= 0) else None
+
+
+def _parse_single_lfs_kv(line: str, seen_keys: set[str]) -> tuple[str, str] | None:
+    key, sep, raw_val = line.partition(" ")
+    val = raw_val.strip()
+    if not sep or not val or not _LFS_KEY_RE.match(key) or key in seen_keys:
+        return None
+    if key not in {"oid", "size"} and not key.startswith("ext-"):
+        return None
+    seen_keys.add(key)
+    return key, val
 
 
 def format_platform_badge(filename: str) -> str:

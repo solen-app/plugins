@@ -61,6 +61,7 @@ from gh_http import (
     HttpResponse,
     StdHttpTransport,
     StreamDownloadSpec,
+    build_safe_redirect,
     redact_secrets,
 )
 from gh_views import (
@@ -512,7 +513,8 @@ class _ReqEnv:
 @dataclass
 class _ReleaseChecksumEntry:
     digests: dict[str, str] = field(default_factory=dict)
-    fetched_asset_ids: set[int] = field(default_factory=set)
+    fetched_summary_ids: set[int] = field(default_factory=set)
+    fetched_companion_ids: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -538,8 +540,10 @@ class _BrowseFlow:
     current_repo: str = ""
     default_branch: str = ""
     include_prereleases: bool = False
-    # 已星标仓库分页状态
+    # 已星标仓库分页状态（使用 <= 16 字节短 ID 防止 owner/repo 超出宿主 128 字节上限）
     starred_items: list[dict[str, object]] = field(default_factory=list)
+    starred_repo_to_id: dict[str, str] = field(default_factory=dict)
+    starred_id_to_repo: dict[str, str] = field(default_factory=dict)
     starred_page: int = 0
     starred_more: bool = False
     # 发行版（releases）分页与筛选状态
@@ -713,6 +717,13 @@ class GitHubService:
             ctx=env.ctx,
             transport_factory=self._transport_factory,
             api_json=lambda path: self._api_json(path, env.auth, env.proxy, env.ctx),
+            api_contents=lambda path: self._api_json(
+                path,
+                env.auth,
+                env.proxy,
+                env.ctx,
+                accept="application/vnd.github.object+json",
+            ),
             raise_repo_or_missing=lambda o, r: self._raise_repo_or_resource_missing(o, r, env.auth, env.proxy, env.ctx),
             sanitize_ext=_sanitize_ext,
         )
@@ -733,13 +744,15 @@ class GitHubService:
         auth: AuthContext,
         proxy: str,
         ctx: solen_plugin.Context,
+        *,
+        accept: str = "application/vnd.github+json",
     ) -> tuple[object, HttpResponse]:
         url = path_or_url if path_or_url.startswith(("https://", "http://")) else f"{GITHUB_API_BASE}{path_or_url}"
         transport = self._transport_factory()
         resp = transport.request(
             HttpRequest(
                 url=url,
-                headers=self._api_headers(auth.token),
+                headers=self._api_headers(auth.token, accept=accept),
                 proxy=proxy,
                 secrets=(auth.token,) if auth.token else (),
             ),
@@ -770,6 +783,8 @@ class GitHubService:
             fail_account_required("访问此 GitHub 资源需要登录账号", reason="missing")
 
         if resp.status == HTTP_FORBIDDEN:
+            if _is_blob_too_large(resp, msg):
+                solen_plugin.fail("unavailable", f"目标仓库文件体积超出 GitHub Contents 接口单文件上限：{msg}")
             if auth.source == "account":
                 fail_account_required(
                     f"当前 GitHub 账号无权访问目标仓库或资产（{msg}）",
@@ -1218,32 +1233,30 @@ class GitHubService:
     ) -> str | None:
         owner, repo = repo_full.split("/", 1)
         cache_key = (owner.lower(), repo.lower(), rel_id)
-        already_fetched: set[int] = set()
+        already_summary: set[int] = set()
+        already_companion: set[int] = set()
         with self._lock:
             cached = self._checksum_cache.get(cache_key)
             if cached is not None:
                 self._checksum_cache.move_to_end(cache_key)
                 if target_name in cached.digests:
                     return cached.digests[target_name]
-                already_fetched = set(cached.fetched_asset_ids)
+                already_summary = set(cached.fetched_summary_ids)
+                already_companion = set(cached.fetched_companion_ids)
 
-        candidates = find_checksum_candidates(assets, target_name)
+        planned = _plan_checksum_fetches(assets, target_name, already_summary, already_companion)
         new_digests: dict[str, str] = {}
-        newly_fetched: set[int] = set()
-        for cand in candidates:
-            if len(already_fetched) + len(newly_fetched) >= MAX_CHECKSUM_FETCHES_PER_RELEASE:
-                break
-            aid = _as_int(cand.get("id"))
-            cand_name = _as_str(cand.get("name")).strip()
-            if aid <= 0 or not cand_name or aid in already_fetched or aid in newly_fetched:
-                continue
-            newly_fetched.add(aid)
+        newly_summary: set[int] = set()
+        newly_companion: set[int] = set()
+        for aid, cand, companion in planned:
+            if companion is not None:
+                newly_companion.add(aid)
+            else:
+                newly_summary.add(aid)
             text = self._download_checksum_text(owner, repo, cand, env)
             if text is None:
                 continue
-            companion = companion_target_for(cand_name, target_name)
-            parsed = parse_checksum_text(text, single_target_name=companion)
-            new_digests.update(parsed)
+            new_digests.update(parse_checksum_text(text, single_target_name=companion))
             if target_name in new_digests:
                 break
 
@@ -1256,7 +1269,8 @@ class GitHubService:
                     self._checksum_cache.popitem(last=False)
             else:
                 self._checksum_cache.move_to_end(cache_key)
-            entry.fetched_asset_ids.update(newly_fetched)
+            entry.fetched_summary_ids.update(newly_summary)
+            entry.fetched_companion_ids.update(newly_companion)
             entry.digests.update(new_digests)
             return entry.digests.get(target_name)
 
@@ -1348,6 +1362,8 @@ class GitHubService:
     def _clone_browse_flow(src: _BrowseFlow) -> _BrowseFlow:
         cloned = copy.copy(src)
         cloned.starred_items = list(src.starred_items)
+        cloned.starred_repo_to_id = dict(src.starred_repo_to_id)
+        cloned.starred_id_to_repo = dict(src.starred_id_to_repo)
         cloned.loaded_releases = list(src.loaded_releases)
         cloned.seen_release_ids = set(src.seen_release_ids)
         cloned.emitted_release_nav_ids = list(src.emitted_release_nav_ids)
@@ -1372,36 +1388,55 @@ class GitHubService:
         if entry == "starred":
             if not env.auth.token:
                 fail_account_required("浏览已星标仓库需要登录 GitHub 账号", reason="missing")
-            items, has_more = self._fetch_starred_page(env, page=1)
             flow = _BrowseFlow(
                 rev=1,
                 entry="starred",
                 screen="starred",
                 from_starred=True,
                 include_prereleases=default_pre,
-                starred_items=items,
-                starred_page=1,
-                starred_more=has_more,
             )
+            items, has_more = self._fetch_starred_page(env, flow, page=1)
+            flow.starred_items = items
+            flow.starred_page = 1
+            flow.starred_more = has_more
             return flow, render_starred_repos_view(1, items, has_more=has_more)
         return solen_plugin.fail("other", f"未知的浏览入口：{entry}")
 
-    def _fetch_starred_page(self, env: _ReqEnv, *, page: int) -> tuple[list[dict[str, object]], bool]:
+    def _fetch_starred_page(
+        self,
+        env: _ReqEnv,
+        flow: _BrowseFlow,
+        *,
+        page: int,
+    ) -> tuple[list[dict[str, object]], bool]:
         path = f"/user/starred?per_page={STARRED_PER_PAGE}&page={page}"
         raw, _ = self._api_json(path, env.auth, env.proxy, env.ctx)
         rows = _as_dict_list(raw)
         items: list[dict[str, object]] = []
-        seen_ids: set[str] = set()
+        seen_repos: set[str] = set()
         for repo_obj in rows:
-            full_name = _as_str(repo_obj.get("full_name")).strip()
-            if "/" not in full_name or full_name in seen_ids:
+            raw_full = _as_str(repo_obj.get("full_name")).strip()
+            if "/" not in raw_full:
                 continue
-            seen_ids.add(full_name)
+            raw_owner, raw_repo = raw_full.split("/", 1)
+            try:
+                owner, repo = _validate_repo_pair(raw_owner, raw_repo)
+            except solen_plugin.PluginError:
+                continue
+            full_name = f"{owner}/{repo}"
+            if full_name in seen_repos:
+                continue
+            seen_repos.add(full_name)
+            short_id = flow.starred_repo_to_id.get(full_name)
+            if short_id is None:
+                short_id = f"s{len(flow.starred_repo_to_id) + 1}"
+                flow.starred_repo_to_id[full_name] = short_id
+                flow.starred_id_to_repo[short_id] = full_name
             desc = _as_str(repo_obj.get("description")).strip()
             stars = _as_int(repo_obj.get("stargazers_count"))
             lang = _as_str(repo_obj.get("language")).strip()
             detail_parts = [p for p in (f"★ {stars}" if stars > 0 else "", lang, desc) if p]
-            item: dict[str, object] = {"id": full_name, "title": single_line(full_name, MAX_LABEL_BYTES)}
+            item: dict[str, object] = {"id": short_id, "title": single_line(full_name, MAX_LABEL_BYTES)}
             if detail_parts:
                 item["detail"] = single_line(" · ".join(detail_parts), MAX_LABEL_BYTES)
             items.append(item)
@@ -1501,14 +1536,17 @@ class GitHubService:
         if action == "pick_starred_repo":
             picked = _as_str(values.get("starred_repo")).strip()
             known = {_as_str(it.get("id")) for it in flow.starred_items}
-            if not picked or picked not in known:
+            repo_full = flow.starred_id_to_repo.get(picked, "")
+            if not picked or picked not in known or not repo_full:
                 solen_plugin.fail("other", "所选星标仓库已变更，请刷新列表")
             flow.from_starred = True
-            return self._open_repo_into_flow(env, flow, picked, tab="releases", target_tag=None)
+            return self._open_repo_into_flow(env, flow, repo_full, tab="releases", target_tag=None)
         if action == "refresh_starred" or not flow.starred_items:
             if not env.auth.token:
                 fail_account_required("浏览已星标仓库需要登录 GitHub 账号", reason="missing")
-            items, has_more = self._fetch_starred_page(env, page=1)
+            flow.starred_repo_to_id.clear()
+            flow.starred_id_to_repo.clear()
+            items, has_more = self._fetch_starred_page(env, flow, page=1)
             flow.starred_items = items
             flow.starred_page = 1
             flow.starred_more = has_more
@@ -2045,7 +2083,7 @@ class GitHubService:
         items: list[dict[str, object]] = []
         while flow.starred_more and not items:
             next_page = flow.starred_page + 1
-            raw_items, has_more = self._fetch_starred_page(env, page=next_page)
+            raw_items, has_more = self._fetch_starred_page(env, flow, page=next_page)
             flow.starred_page = next_page
             flow.starred_more = has_more
             for it in raw_items:
@@ -2173,8 +2211,8 @@ class GitHubService:
             if row.is_source_archive:
                 entries.append(
                     {
-                        "id": f"{row.repo}:{row.item_id}",
-                        "title": row.name,
+                        "id": single_line(f"{row.repo}:{row.item_id}", MAX_LABEL_BYTES),
+                        "title": single_line(row.name, MAX_LABEL_BYTES),
                         "url": row.browser_download_url,
                     }
                 )
@@ -2193,8 +2231,8 @@ class GitHubService:
                 checksum = self._lookup_release_checksum(row.repo, row.release_id, raw_assets, row.name, env)
 
             entry: dict[str, object] = {
-                "id": f"{row.repo}:asset:{row.asset_id}",
-                "title": row.name,
+                "id": single_line(f"{row.repo}:asset:{row.asset_id}", MAX_LABEL_BYTES),
+                "title": single_line(row.name, MAX_LABEL_BYTES),
                 "url": entry_url,
             }
             if row.size > 0:
@@ -2215,8 +2253,11 @@ class GitHubService:
                 solen_plugin.fail("changed", "所选分支或标签条目已变更，请刷新后重试")
             entries.append(
                 {
-                    "id": f"{row.repo}:{row.ref_kind}:{row.ref_name}:{row.archive_ext}",
-                    "title": row.archive_filename,
+                    "id": single_line(
+                        f"{row.repo}:{row.ref_kind}:{row.ref_name}:{row.archive_ext}",
+                        MAX_LABEL_BYTES,
+                    ),
+                    "title": single_line(row.archive_filename, MAX_LABEL_BYTES),
                     "url": row.download_url,
                 }
             )
@@ -2273,8 +2314,8 @@ class GitHubService:
         entries = self._build_release_entries(parsed.full_repo, rel_obj, env, include_tag_source_zip=False)
         entries.append(
             {
-                "id": f"{parsed.full_repo}:branch:{default_branch}:zip",
-                "title": f"{parsed.repo}-{safe_ref_filename(default_branch)}.zip",
+                "id": single_line(f"{parsed.full_repo}:branch:{default_branch}:zip", MAX_LABEL_BYTES),
+                "title": single_line(f"{parsed.repo}-{safe_ref_filename(default_branch)}.zip", MAX_LABEL_BYTES),
                 "url": f"{GITHUB_WEB_BASE}/{parsed.full_repo}/archive/refs/heads/{quote_ref_path(default_branch)}.zip",
             }
         )
@@ -2367,22 +2408,20 @@ class GitHubService:
         size = _as_int(asset_obj.get("size"))
         browser_url = _as_str(asset_obj.get("browser_download_url")).strip()
 
-        if not env.auth.token and browser_url:
-            redirect_payload: dict[str, object] = {"url": browser_url, "headers": {}}
-            if checksum:
-                redirect_payload["expected_checksum"] = checksum
-            return {"redirect": redirect_payload}
+        if not env.auth.token and browser_url and browser_url.lower().startswith("https://"):
+            return build_safe_redirect(browser_url, expected_checksum=checksum)
 
         api_url = (
             _as_str(asset_obj.get("url")).strip()
             or f"{GITHUB_API_BASE}/repos/{quote_seg(owner)}/{quote_seg(repo)}/releases/assets/{aid}"
         )
         presigned = self._exchange_octet_stream_redirect(api_url, env, accept="application/octet-stream")
-        if presigned is not None:
-            redirect_payload = {"url": presigned, "headers": {}}
-            if checksum:
-                redirect_payload["expected_checksum"] = checksum
-            return {"redirect": redirect_payload}
+        if presigned is not None and presigned.lower().startswith("https://"):
+            return build_safe_redirect(
+                presigned,
+                expected_checksum=checksum,
+                secret_token=env.auth.token,
+            )
 
         canonical_url = f"{GITHUB_WEB_BASE}/{repo_full}/releases/assets/{aid}"
         ext = _sanitize_ext(asset_name)
@@ -2456,7 +2495,8 @@ class GitHubService:
         if resp.status in REDIRECT_STATUSES:
             loc = resp.header("location").strip()
             if loc:
-                return {"redirect": {"url": urllib.parse.urljoin(api_url, loc), "headers": {}}}
+                resolved_loc = urllib.parse.urljoin(api_url, loc)
+                return build_safe_redirect(resolved_loc, secret_token=env.auth.token)
         if resp.status in {HTTP_NOT_FOUND, HTTP_GONE}:
             self._raise_repo_or_resource_missing(parsed.owner, parsed.repo, env.auth, env.proxy, env.ctx)
         self._raise_for_github_status(resp, env.auth)
@@ -2514,8 +2554,8 @@ class GitHubService:
             entry_url = dl_url if (dl_url and not is_draft) else f"{GITHUB_WEB_BASE}/{repo_full}/releases/assets/{aid}"
             checksum = self._resolve_asset_checksum(repo_full, rel_obj, asset, env)
             entry: dict[str, object] = {
-                "id": f"{repo_full}:asset:{aid}",
-                "title": name,
+                "id": single_line(f"{repo_full}:asset:{aid}", MAX_LABEL_BYTES),
+                "title": single_line(name, MAX_LABEL_BYTES),
                 "url": entry_url,
             }
             if size > 0:
@@ -2529,8 +2569,8 @@ class GitHubService:
             repo_short = repo_full.split("/", 1)[-1]
             entries.append(
                 {
-                    "id": f"{repo_full}:tag:{tag}:zip",
-                    "title": f"{repo_short}-{safe_ref_filename(tag)}.zip",
+                    "id": single_line(f"{repo_full}:tag:{tag}:zip", MAX_LABEL_BYTES),
+                    "title": single_line(f"{repo_short}-{safe_ref_filename(tag)}.zip", MAX_LABEL_BYTES),
                     "url": f"{GITHUB_WEB_BASE}/{repo_full}/archive/refs/tags/{quote_ref_path(tag)}.zip",
                 }
             )
@@ -2666,15 +2706,39 @@ class GitHubService:
         )
         return api_url, self._api_headers(env.auth.token, accept="application/octet-stream"), expected_size, checksum
 
-    def handle_cleanup(self, _ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
-        """清理任务取消或删除时遗留的本地 `.part` 暂存文件。"""
-        out_dir_raw = _as_str(req.get("dir")).strip()
-        out_name = _as_str(req.get("name")).strip()
-        if out_dir_raw and out_name and "/" not in out_name and "\\" not in out_name and out_name not in {".", ".."}:
-            part_path = Path(out_dir_raw) / f"{out_name}.part"
-            with contextlib.suppress(OSError):
-                part_path.unlink()
+    def handle_cleanup(self, ctx: solen_plugin.Context, _req: Mapping[str, object]) -> dict[str, object]:
+        """清理插件专属缓存目录下的临时文件（任务暂存目录由宿主统一回收）。"""
+        cache_root = Path(ctx.cache_dir or self._cache_dir)
+        if cache_root.is_dir():
+            for tmp_file in cache_root.glob("*.tmp"):
+                with contextlib.suppress(OSError):
+                    tmp_file.unlink()
         return {}
+
+
+def _plan_checksum_fetches(
+    assets: Sequence[Mapping[str, object]],
+    target_name: str,
+    already_summary: set[int],
+    already_companion: set[int],
+) -> list[tuple[int, Mapping[str, object], str | None]]:
+    out: list[tuple[int, Mapping[str, object], str | None]] = []
+    seen_summary = set(already_summary)
+    seen_companion = set(already_companion)
+    for cand in find_checksum_candidates(assets, target_name):
+        aid = _as_int(cand.get("id"))
+        cand_name = _as_str(cand.get("name")).strip()
+        if aid <= 0 or not cand_name:
+            continue
+        companion = companion_target_for(cand_name, target_name)
+        if companion is not None:
+            if aid not in seen_companion:
+                seen_companion.add(aid)
+                out.append((aid, cand, companion))
+        elif aid not in seen_summary and len(seen_summary) < MAX_CHECKSUM_FETCHES_PER_RELEASE:
+            seen_summary.add(aid)
+            out.append((aid, cand, None))
+    return out
 
 
 def _pick_release_from_list(
@@ -2718,6 +2782,20 @@ def _extract_github_error_message(resp: HttpResponse, secrets: Sequence[str]) ->
         raw_msg = resp.body[:256].decode("utf-8", errors="replace")
     redacted = redact_secrets(raw_msg, secrets)
     return single_line(redacted, 240, fallback=f"HTTP {resp.status}")
+
+
+def _is_blob_too_large(resp: HttpResponse, redacted_msg: str) -> bool:
+    lower = redacted_msg.lower()
+    if "too_large" in lower or "too large" in lower or "blobs up to 1 mb" in lower:
+        return True
+    with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+        raw = solen_plugin.as_mapping(json.loads(resp.body.decode("utf-8")))
+        if raw is not None:
+            for err_item in solen_plugin.as_list(raw.get("errors")):
+                err_map = solen_plugin.as_mapping(err_item)
+                if err_map is not None and _as_str(err_map.get("code")).strip().lower() == "too_large":
+                    return True
+    return False
 
 
 def _is_rate_limited(resp: HttpResponse, redacted_msg: str) -> bool:

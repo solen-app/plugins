@@ -14,7 +14,17 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 import solen_plugin
 from gh_checksum import MAX_LFS_POINTER_BYTES, parse_git_lfs_pointer, safe_ref_filename
-from gh_http import HTTP_FORBIDDEN, HTTP_NOT_FOUND, HTTP_OK, HTTP_UNAUTHORIZED, GhTransport, HttpRequest, HttpResponse
+from gh_http import (
+    HTTP_FORBIDDEN,
+    HTTP_NOT_FOUND,
+    HTTP_OK,
+    HTTP_UNAUTHORIZED,
+    GhTransport,
+    HttpRequest,
+    HttpResponse,
+    build_safe_redirect,
+)
+from gh_views import MAX_LABEL_BYTES, single_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -93,6 +103,7 @@ class ContentClientHooks:
     ctx: solen_plugin.Context
     transport_factory: Callable[[], GhTransport]
     api_json: Callable[[str], tuple[object, HttpResponse]]
+    api_contents: Callable[[str], tuple[object, HttpResponse]]
     raise_repo_or_missing: Callable[[str, str], None]
     sanitize_ext: Callable[[str], str | None]
 
@@ -182,8 +193,8 @@ def resolve_tags_list(hooks: ContentClientHooks, owner: str, repo: str) -> dict[
             continue
         entries.append(
             {
-                "id": f"{owner}/{repo}:tag:{tag_name}:zip",
-                "title": f"{repo}-{safe_ref_filename(tag_name)}.zip",
+                "id": single_line(f"{owner}/{repo}:tag:{tag_name}:zip", MAX_LABEL_BYTES),
+                "title": single_line(f"{repo}-{safe_ref_filename(tag_name)}.zip", MAX_LABEL_BYTES),
                 "url": f"{GITHUB_WEB_BASE}/{owner}/{repo}/archive/refs/tags/{quote_ref_path(tag_name)}.zip",
             }
         )
@@ -204,17 +215,18 @@ def resolve_directory_contents(
     q_repo = quote_seg(repo)
     api_path = f"/repos/{q_owner}/{q_repo}/contents/{quote_ref_path(subpath)}?ref={quote_seg(ref)}"
     try:
-        raw, _ = hooks.api_json(api_path)
+        raw, _ = hooks.api_contents(api_path)
     except solen_plugin.PluginError as err:
         if err.kind == "unavailable":
             hooks.raise_repo_or_missing(owner, repo)
         raise
 
     single_map = solen_plugin.as_mapping(raw)
-    if single_map is not None:
+    if single_map is not None and _as_str(single_map.get("type")).strip() != "dir":
         return resolve_file_object(hooks, owner, repo, ref, single_map)
 
-    items = [dict(m) for x in solen_plugin.as_list(raw) if (m := solen_plugin.as_mapping(x)) is not None]
+    raw_items = single_map.get("entries") if single_map is not None else raw
+    items = [dict(m) for x in solen_plugin.as_list(raw_items) if (m := solen_plugin.as_mapping(x)) is not None]
     file_entries: list[dict[str, object]] = []
     subdir_entries: list[dict[str, object]] = []
     q_ref = quote_ref_path(ref)
@@ -227,8 +239,8 @@ def resolve_directory_contents(
             continue
         if itype == "file":
             entry: dict[str, object] = {
-                "id": f"{owner}/{repo}:blob:{ref}:{rel_path}",
-                "title": name,
+                "id": single_line(f"{owner}/{repo}:blob:{ref}:{rel_path}", MAX_LABEL_BYTES),
+                "title": single_line(name, MAX_LABEL_BYTES),
                 "url": f"{GITHUB_WEB_BASE}/{owner}/{repo}/blob/{q_ref}/{quote_ref_path(rel_path)}",
             }
             if size > 0:
@@ -237,8 +249,8 @@ def resolve_directory_contents(
         elif itype == "dir":
             subdir_entries.append(
                 {
-                    "id": f"{owner}/{repo}:tree:{ref}:{rel_path}",
-                    "title": name,
+                    "id": single_line(f"{owner}/{repo}:tree:{ref}:{rel_path}", MAX_LABEL_BYTES),
+                    "title": single_line(name, MAX_LABEL_BYTES),
                     "url": f"{GITHUB_WEB_BASE}/{owner}/{repo}/tree/{q_ref}/{quote_ref_path(rel_path)}",
                 }
             )
@@ -261,13 +273,14 @@ def resolve_blob_or_raw(
     q_repo = quote_seg(repo)
     api_path = f"/repos/{q_owner}/{q_repo}/contents/{quote_ref_path(filepath)}?ref={quote_seg(ref)}"
     try:
-        raw, _ = hooks.api_json(api_path)
+        raw, _ = hooks.api_contents(api_path)
     except solen_plugin.PluginError as err:
         if err.kind == "unavailable":
             hooks.raise_repo_or_missing(owner, repo)
         raise
 
-    if isinstance(raw, list):
+    single_map = solen_plugin.as_mapping(raw)
+    if isinstance(raw, list) or (single_map is not None and _as_str(single_map.get("type")).strip() == "dir"):
         return resolve_directory_contents(hooks, owner, repo, ref, filepath)
     return resolve_file_object(hooks, owner, repo, ref, _as_dict(raw))
 
@@ -297,18 +310,20 @@ def resolve_file_object(
         sha_checksum = f"sha256:{hashlib.sha256(decoded_bytes).hexdigest()}"
 
     download_url = _as_str(file_obj.get("download_url")).strip()
-    dl_query = urllib.parse.urlsplit(download_url).query if download_url else ""
-    is_public_raw = not hooks.token or (bool(download_url) and "token=" not in dl_query)
+    dl_query_lower = urllib.parse.urlsplit(download_url).query.lower() if download_url else ""
+    has_query_token = "token=" in dl_query_lower
+    is_public_raw = not hooks.token or (bool(download_url) and not has_query_token)
 
     if is_public_raw:
         fallback_raw = (
             f"{GITHUB_RAW_BASE}/{quote_seg(owner)}/{quote_seg(repo)}/{quote_ref_path(ref)}/{quote_ref_path(filepath)}"
         )
-        clean_raw_url = download_url if (download_url and "token=" not in dl_query) else fallback_raw
-        redir: dict[str, object] = {"url": clean_raw_url, "headers": {}}
-        if sha_checksum:
-            redir["expected_checksum"] = sha_checksum
-        return {"redirect": redir}
+        clean_raw_url = download_url if (download_url and not has_query_token) else fallback_raw
+        return build_safe_redirect(
+            clean_raw_url,
+            expected_checksum=sha_checksum,
+            secret_token=hooks.token,
+        )
 
     coords = _FileCoords(owner=owner, repo=repo, ref=ref, filepath=filepath, filename=filename)
     return _build_plugin_managed_file_media(hooks, coords, size=file_size, checksum=sha_checksum)
@@ -467,18 +482,22 @@ def _resolve_git_lfs_download(
     lfs_size: int,
 ) -> dict[str, object]:
     action = exchange_lfs_batch_object(hooks, coords.owner, coords.repo, oid_hex, lfs_size)
-    has_sensitive_hdr = any(
-        k.lower() in {"authorization", "cookie"} or (hooks.token and hooks.token in v)
+    quoted_tok = urllib.parse.quote(hooks.token, safe="") if hooks.token else ""
+    href_has_tok = bool(hooks.token) and (
+        hooks.token in action.href or (bool(quoted_tok) and quoted_tok in action.href)
+    )
+    has_sensitive_hdr = href_has_tok or any(
+        k.lower() in {"authorization", "cookie"}
+        or (hooks.token and (hooks.token in v or (bool(quoted_tok) and quoted_tok in v)))
         for k, v in action.headers.items()
     )
-    if not has_sensitive_hdr:
-        return {
-            "redirect": {
-                "url": action.href,
-                "headers": action.headers,
-                "expected_checksum": action.expected_checksum,
-            }
-        }
+    if not has_sensitive_hdr and action.href.lower().startswith("https://"):
+        return build_safe_redirect(
+            action.href,
+            headers=action.headers,
+            expected_checksum=action.expected_checksum,
+            secret_token=hooks.token,
+        )
     return _build_plugin_managed_file_media(hooks, coords, size=action.size, checksum=action.expected_checksum)
 
 
@@ -531,7 +550,7 @@ def prepare_blob_plugin_stream(
     q_owner = quote_seg(owner)
     q_repo = quote_seg(repo)
     meta_path = f"/repos/{q_owner}/{q_repo}/contents/{quote_ref_path(filepath)}?ref={quote_seg(ref)}"
-    raw, _ = hooks.api_json(meta_path)
+    raw, _ = hooks.api_contents(meta_path)
     file_obj = _as_dict(raw)
     file_size = _as_int(file_obj.get("size"))
     decoded_bytes = _extract_inline_or_small_raw_bytes(hooks, owner, repo, ref, file_obj)

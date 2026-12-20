@@ -405,6 +405,43 @@ def _open_http_proxy_connection(
     return conn, proxy_headers.get("Proxy-Authorization")
 
 
+def _check_no_https_downgrade(old_url: str, new_url: str) -> None:
+    if old_url.lower().startswith("https://") and not new_url.lower().startswith("https://"):
+        solen_plugin.fail("network", "禁止从 HTTPS 重定向降级至明文 HTTP")
+
+
+def build_safe_redirect(
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    expected_checksum: str | None = None,
+    secret_token: str = "",
+) -> dict[str, object]:
+    """构造返回给宿主的零凭据 `redirect` 响应，强制校验 `https://` 协议且不含任何令牌或鉴权头。"""
+    trimmed = url.strip()
+    parsed = urllib.parse.urlsplit(trimmed)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        solen_plugin.fail("network", "重定向下载地址必须使用有效的 HTTPS 协议")
+
+    clean_headers: dict[str, str] = {}
+    tok = secret_token.strip()
+    quoted_tok = urllib.parse.quote(tok, safe="") if tok else ""
+    if tok and (tok in trimmed or (quoted_tok and quoted_tok in trimmed)):
+        solen_plugin.fail("other", "拒绝向宿主返回包含个人访问令牌的重定向地址")
+
+    for k, v in (headers or {}).items():
+        if k.lower() in {"authorization", "cookie"}:
+            solen_plugin.fail("other", f"拒绝向宿主返回敏感重定向请求头：{k}")
+        if tok and (tok in v or (quoted_tok and quoted_tok in v)):
+            solen_plugin.fail("other", "拒绝向宿主返回包含个人访问令牌的重定向请求头")
+        clean_headers[k] = v
+
+    payload: dict[str, object] = {"url": trimmed, "headers": clean_headers}
+    if expected_checksum:
+        payload["expected_checksum"] = expected_checksum
+    return {"redirect": payload}
+
+
 def strip_cross_origin_sensitive_headers(
     old_url: str,
     new_url: str,
@@ -571,6 +608,7 @@ class StdHttpTransport:
             location = resp.header("location").strip()
             if req.follow_redirects and resp.status in REDIRECT_STATUSES and location:
                 next_url = urllib.parse.urljoin(cur_url, location)
+                _check_no_https_downgrade(cur_url, next_url)
                 cur_headers = strip_cross_origin_sensitive_headers(cur_url, next_url, cur_headers)
                 if resp.status == HTTP_SEE_OTHER or (
                     resp.status in {HTTP_MOVED_PERMANENTLY, HTTP_FOUND} and cur_method == "POST"
@@ -586,7 +624,7 @@ class StdHttpTransport:
         return solen_plugin.fail("network", "HTTP 重定向次数超出上限")
 
     def download_to_file(self, spec: StreamDownloadSpec, *, ctx: solen_plugin.Context) -> None:
-        """流式下载单个资产至 `dest_dir / dest_name`，支持 `.part` 续传、动态限速与 SHA-256 终验。"""
+        """流式下载单个资产至 `dest_dir / dest_name`，支持 `GET` 跟随重定向、`.part` 续传与 SHA-256 终验。"""
         _validate_dest_name(spec.dest_name)
         try:
             spec.dest_dir.mkdir(parents=True, exist_ok=True)
@@ -599,10 +637,13 @@ class StdHttpTransport:
         proxy = parse_proxy_url(spec.proxy)
         secrets = (*spec.secrets, proxy.password if proxy else "")
 
-        cur_url, cur_headers = self._resolve_stream_target(spec, existing, proxy, secrets, ctx)
+        cur_headers = dict(spec.headers)
+        if existing > 0:
+            cur_headers["Range"] = f"bytes={existing}-"
+
         self._stream_into_part(
             _StreamWriteInput(
-                url=cur_url,
+                url=spec.url,
                 headers=cur_headers,
                 part_path=part,
                 existing_bytes=existing,
@@ -621,45 +662,32 @@ class StdHttpTransport:
         except OSError as err:
             solen_plugin.fail("disk", f"写入目标文件失败：{err}", cause=err)
 
-    def _resolve_stream_target(
-        self,
-        spec: StreamDownloadSpec,
-        existing: int,
-        proxy: ParsedProxy | None,
-        secrets: Sequence[str],
-        ctx: solen_plugin.Context,
-    ) -> tuple[str, dict[str, str]]:
-        cur_url = spec.url
-        cur_headers = dict(spec.headers)
-        if existing > 0:
-            cur_headers["Range"] = f"bytes={existing}-"
-
-        for _ in range(MAX_REDIRECTS):
-            ctx.check_cancelled()
-            probe = _execute_roundtrip(
-                _RoundtripSpec(
-                    url=cur_url,
-                    method="HEAD",
-                    headers={k: v for k, v in cur_headers.items() if k.lower() != "range"},
-                    body=None,
-                    proxy=proxy,
-                    timeout=spec.timeout,
-                    max_bytes=4096,
-                    skip_redirect_body=True,
-                    secrets=secrets,
-                ),
-                ctx,
-            )
-            loc = probe.header("location").strip()
-            if probe.status in REDIRECT_STATUSES and loc:
-                next_url = urllib.parse.urljoin(cur_url, loc)
-                cur_headers = strip_cross_origin_sensitive_headers(cur_url, next_url, cur_headers)
-                cur_url = next_url
-                continue
-            break
-        return cur_url, cur_headers
-
     def _stream_into_part(self, inp: _StreamWriteInput, ctx: solen_plugin.Context) -> None:
+        cur_url = inp.url
+        cur_headers = dict(inp.headers)
+        for _ in range(MAX_REDIRECTS + 1):
+            ctx.check_cancelled()
+            hop_inp = _StreamWriteInput(
+                url=cur_url,
+                headers=cur_headers,
+                part_path=inp.part_path,
+                existing_bytes=inp.existing_bytes,
+                proxy=inp.proxy,
+                timeout=inp.timeout,
+                expected_size=inp.expected_size,
+                secrets=inp.secrets,
+            )
+            next_loc = self._stream_single_hop(hop_inp, ctx)
+            if next_loc is None:
+                return
+            next_url = urllib.parse.urljoin(cur_url, next_loc)
+            _check_no_https_downgrade(cur_url, next_url)
+            cur_headers = strip_cross_origin_sensitive_headers(cur_url, next_url, cur_headers)
+            cur_url = next_url
+        solen_plugin.fail("network", "下载流 HTTP 重定向次数超出上限")
+
+    @staticmethod
+    def _stream_single_hop(inp: _StreamWriteInput, ctx: solen_plugin.Context) -> str | None:
         scheme, host, port, path = _validate_target_url(inp.url)
         try:
             conn, proxy_auth = _open_connection(scheme, host, port, inp.proxy, inp.timeout)
@@ -680,6 +708,9 @@ class StdHttpTransport:
         try:
             conn.request("GET", req_target, headers=wire_headers)
             resp = conn.getresponse()
+            loc = (resp.getheader("Location") or "").strip()
+            if int(resp.status) in REDIRECT_STATUSES and loc:
+                return loc
             _copy_response_to_part(resp, inp, ctx)
         except BaseException as err:
             if ctx.is_cancelled:
@@ -688,6 +719,7 @@ class StdHttpTransport:
         finally:
             with contextlib.suppress(Exception):
                 conn.close()
+        return None
 
 
 @dataclass(frozen=True)
