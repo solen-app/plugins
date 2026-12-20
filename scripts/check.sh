@@ -24,10 +24,10 @@ cp "$SOLEN_CORE/crates/plugin/src/solen_plugin.py" "$ROOT/build/sdk/solen_plugin
 
 uv sync --locked
 bash scripts/check_no_suppression.sh
-uv run --no-sync ruff format --check scripts tests plugins
-uv run --no-sync ruff check scripts tests plugins
+uv run --no-sync ruff format --check scripts tests plugins examples
+uv run --no-sync ruff check scripts tests plugins examples
 uv run --no-sync mypy --config-file pyproject.toml scripts tests
-for plugin_dir in plugins/*; do
+for plugin_dir in plugins/* examples/*; do
   if [ -d "$plugin_dir" ]; then
     uv run --no-sync mypy --config-file pyproject.toml "$plugin_dir"
   fi

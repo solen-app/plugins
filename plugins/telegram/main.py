@@ -1,4 +1,4 @@
-"""Telegram（非官方）Solen 协议第 2 版插件。
+"""Telegram Solen 协议第 2 版插件。
 
 基于 Telegram API（TDLib / `solen_tdjson`）实现扫码与手机号验证码登录、两步验证、频道与已保存消息浏览、
 单条消息解析、断点续传下载与缓存清理；遵循按账号多路复用会话（`session: multiplex / account`）契约。
@@ -2795,11 +2795,11 @@ class TelegramService:
         return {
             "view": {
                 "rev": flow.rev,
-                "title": "扫码登录 Telegram（非官方）",
+                "title": "扫码登录 Telegram",
                 "title_i18n": _i18n(
-                    "扫码登录 Telegram（非官方）",
-                    "掃碼登入 Telegram（非官方）",
-                    "Scan QR to sign in to Telegram (Unofficial)",
+                    "扫码登录 Telegram",
+                    "掃碼登入 Telegram",
+                    "Scan QR to sign in to Telegram",
                 ),
                 "blocks": [
                     {
@@ -2866,11 +2866,11 @@ class TelegramService:
         return {
             "view": {
                 "rev": flow.rev,
-                "title": "手机号登录 Telegram（非官方）",
+                "title": "手机号登录 Telegram",
                 "title_i18n": _i18n(
-                    "手机号登录 Telegram（非官方）",
-                    "手機號碼登入 Telegram（非官方）",
-                    "Sign in with phone (Unofficial)",
+                    "手机号登录 Telegram",
+                    "手機號碼登入 Telegram",
+                    "Sign in with phone number",
                 ),
                 "blocks": blocks,
                 "actions": [

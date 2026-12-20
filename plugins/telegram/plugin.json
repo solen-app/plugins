@@ -2,13 +2,13 @@
   "protocol": 2,
   "id": "telegram",
   "min_solen_version": "0.7.2",
-  "name": "Telegram（非官方）",
+  "name": "Telegram",
   "name_i18n": {
-    "zh-Hans": "Telegram（非官方）",
-    "zh-Hant": "Telegram（非官方）",
-    "en": "Telegram (Unofficial)"
+    "zh-Hans": "Telegram",
+    "zh-Hant": "Telegram",
+    "en": "Telegram"
   },
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "按文件夹浏览频道与会话，在群组话题中查找媒体。支持多选预览、消息链接和断点续传。",
   "description_i18n": {
     "zh-Hans": "按文件夹浏览频道与会话，在群组话题中查找媒体。支持多选预览、消息链接和断点续传。",

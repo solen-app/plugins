@@ -1,4 +1,4 @@
-"""Telegram（非官方）协议 2 插件离线单元与全双工协议级测试。"""
+"""Telegram 协议 2 插件离线单元与全双工协议级测试。"""
 
 from __future__ import annotations
 
@@ -380,8 +380,8 @@ def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
     assert manifest["min_solen_version"] == "0.7.2"
     assert manifest["session"] == {"mode": "multiplex", "scope": "account"}
     assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
-    assert "非官方" in str(manifest["name"])
-    assert "Unofficial" in str(_obj(manifest["name_i18n"])["en"])
+    assert manifest["name"] == "Telegram"
+    assert _obj(manifest["name_i18n"]) == {"zh-Hans": "Telegram", "zh-Hant": "Telegram", "en": "Telegram"}
     settings_by_key = {str(item["key"]): item for item in _items(manifest["settings"])}
     assert settings_by_key["api_id"]["default"] == ""
     assert settings_by_key["api_hash"]["type"] == "secret"
