@@ -1,0 +1,51 @@
+{
+  "protocol": 2,
+  "id": "webdav",
+  "min_solen_version": "0.7.2",
+  "name": "WebDAV / OpenList",
+  "name_i18n": {
+    "zh-Hans": "WebDAV / OpenList",
+    "zh-Hant": "WebDAV / OpenList",
+    "en": "WebDAV / OpenList"
+  },
+  "version": "0.1.0",
+  "description": "只读直连 OpenList、AList、Nextcloud、群晖与标准 WebDAV 服务，支持多账号隔离、目录浏览、跨目录多选与短期直链自动刷新续传。",
+  "description_i18n": {
+    "zh-Hans": "只读直连 OpenList、AList、Nextcloud、群晖与标准 WebDAV 服务，支持多账号隔离、目录浏览、跨目录多选与短期直链自动刷新续传。",
+    "zh-Hant": "唯讀直連 OpenList、AList、Nextcloud、群暉與標準 WebDAV 服務，支援多帳號隔離、目錄瀏覽、跨目錄多選與短期直連自動重新整理續傳。",
+    "en": "Read-only connector for OpenList, AList, Nextcloud, Synology, and standard RFC 4918 WebDAV servers with isolated multi-account credentials, folder browsing, cross-folder multi-select, and automatic link refresh."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "multiplex",
+    "scope": "account"
+  },
+  "ui": {
+    "version": 2,
+    "entries": [
+      {
+        "key": "files",
+        "op": "browse",
+        "label": "浏览文件",
+        "label_i18n": {
+          "zh-Hans": "浏览文件",
+          "zh-Hant": "瀏覽檔案",
+          "en": "Browse files"
+        },
+        "requires_account": true
+      }
+    ]
+  },
+  "claims": [
+    {
+      "hosts": ["webdav.solen.invalid"],
+      "pattern": "^https://webdav\\.solen\\.invalid/[a-f0-9]{64}$"
+    }
+  ]
+}
