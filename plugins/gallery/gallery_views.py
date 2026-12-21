@@ -70,12 +70,18 @@ def make_action(action_id: str, label: Mapping[str, str], send: list[str]) -> di
     return {"id": action_id, "label": label["zh-Hans"], "label_i18n": dict(label), "send": send}
 
 
+def _clean_multiline(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(" " if unicodedata.category(ch) == "Cc" and ch not in "\n\t" else ch for ch in normalized)
+    return truncate_utf8(cleaned.strip() or "—", MAX_NOTE_BYTES)
+
+
 def make_note(message: Mapping[str, str], *, error: bool = False) -> dict[str, object]:
     """构造带三语译文的 `note` 内容块。"""
     block: dict[str, object] = {
         "type": "note",
-        "text": truncate_utf8(message["zh-Hans"], MAX_NOTE_BYTES),
-        "text_i18n": {k: truncate_utf8(v, MAX_NOTE_BYTES) for k, v in message.items()},
+        "text": _clean_multiline(message["zh-Hans"]),
+        "text_i18n": {k: _clean_multiline(v) for k, v in message.items()},
     }
     if error:
         block["tone"] = "error"

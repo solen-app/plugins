@@ -341,7 +341,7 @@ def test_browse_filter_reconciles_selection_by_stable_id_and_multi_batch_export(
     # 切换筛选后按稳定 ID 核对：仅保留 aud_id，不按序号误选 img_id
     assert filtered_list["value"] == [aud_id]
 
-    appended = _obj(_obj(flow_replies[4]["ok"])["append"])
+    appended = _obj(flow_replies[4]["ok"])
     page2_items = _items(appended["items"])
     assert len(page2_items) > 0
     page2_id = str(page2_items[0]["id"])

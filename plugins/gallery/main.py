@@ -502,7 +502,7 @@ class GalleryService:
         items, consumed = slice_item_batch(remaining, budget=EXTEND_BUDGET_BYTES, staged_ids=frozenset(flow.staged))
         flow.emitted_count += consumed
         has_more = flow.emitted_count < len(flow.filtered_items) or flow.next_cursor is not None
-        return {"append": {"key": "items", "items": items, "more": has_more}}
+        return {"items": items, "more": has_more}
 
     def _browse_submit(self, ctx: solen_plugin.Context, req: Mapping[str, object], flow_id: str) -> dict[str, object]:
         with self._lock:
