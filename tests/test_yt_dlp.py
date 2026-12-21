@@ -195,7 +195,7 @@ def test_hello_verifies_environment_and_isolates_yt_dlp_plugins(tmp_path: Path) 
     [ack_env] = [json.loads(line) for line in replies.getvalue().splitlines()]
     ack = _obj(ack_env["ok"])
     assert ack["id"] == "yt-dlp"
-    assert ack["version"] == "1.0.0"
+    assert ack["version"] == "1.0.1"
     assert set(as_list(ack["ops"])) == {"resolve", "download", "claim", "options"}
     assert isinstance(ack.get("package_version"), str)
 
@@ -701,3 +701,140 @@ def test_browser_options_report_disabled_when_directory_access_denied(
             assert denied_opts["whale"]["reason"]
     finally:
         whale_root.chmod(0o755)
+
+
+def test_request_cookies_use_memory_jar_and_skip_browser_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """宿主传入非空 cookies 时直接构造内存 YoutubeDLCookieJar，不触碰浏览器磁盘也不落盘。"""
+    received_cookies: list[str] = []
+    video_bytes = b"\x00\x00\x00\x18ftypisom" + bytes(64)
+
+    class AuthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            cookie_hdr = self.headers.get("Cookie", "")
+            received_cookies.append(cookie_hdr)
+            if "sid=ext-token" not in cookie_hdr:
+                self.send_response(401)
+                self.end_headers()
+                return
+            if self.path == "/video.html":
+                body = b'<html><head><title>Auth</title></head><body><video src="/clip.mp4"></video></body></html>'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/clip.mp4":
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(video_bytes)))
+                self.end_headers()
+                self.wfile.write(video_bytes)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        # 指向无浏览器目录的 HOME，若误走 browser-cookies 回退会触发 cookies/missing 错误
+        monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "empty-home"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-home"))
+        cookies = [
+            {
+                "domain": "127.0.0.1",
+                "include_subdomains": False,
+                "path": "/",
+                "secure": False,
+                "expires": None,
+                "name": "sid",
+                "value": "ext-token",
+            }
+        ]
+        jar = ytdlp_plugin.build_memory_cookiejar(cookies)
+        assert jar is not None
+        assert getattr(jar, "filename", "sentinel") is None
+        # 空域名、非法域名与清洗后为空的名称必须全部被过滤，绝不构造跨站 Cookie 或屏蔽回退
+        assert (
+            ytdlp_plugin.build_memory_cookiejar(
+                [
+                    {
+                        "domain": "",
+                        "include_subdomains": False,
+                        "path": "/",
+                        "secure": False,
+                        "name": "sid",
+                        "value": "x",
+                    },
+                    {
+                        "domain": ".",
+                        "include_subdomains": False,
+                        "path": "/",
+                        "secure": False,
+                        "name": "sid",
+                        "value": "x",
+                    },
+                    {"domain": "example.com", "include_subdomains": True, "path": "/", "name": "\r\n", "value": "x"},
+                ]
+            )
+            is None
+        )
+        norm_jar = ytdlp_plugin.build_memory_cookiejar(
+            [{"domain": "..example.com", "include_subdomains": True, "path": "/", "name": "sid", "value": "ok"}]
+        )
+        assert norm_jar is not None
+        assert norm_jar.get_cookie_header("https://sub.example.com/v") == "sid=ok"
+
+        lines = run_session(
+            [
+                {
+                    "id": 1,
+                    "op": "resolve",
+                    "url": f"{base}/video.html",
+                    "proxy": "",
+                    "cookies": cookies,
+                    "site": "127.0.0.1",
+                    "expected_id": "auth",
+                }
+            ],
+            tmp_path,
+            settings={"browser": "firefox"},
+        )
+        assert all(line.get("stage") != "cookies" for line in lines)
+        reply = lines[-1]
+        assert "ok" in reply, reply
+        media = _obj(_obj(reply["ok"])["media"])
+        [fmt] = [_obj(item) for item in as_list(media["formats"])]
+        assert fmt["cookie"] == "sid=ext-token"
+
+        out_dir = tmp_path / "dl"
+        out_dir.mkdir()
+        dl_replies = run_replies(
+            [
+                {
+                    "id": 2,
+                    "op": "download",
+                    "url": f"{base}/video.html",
+                    "format": ytdlp_plugin.key_of(fmt),
+                    "dir": str(out_dir),
+                    "name": "auth.mp4",
+                    "proxy": "",
+                    "cookies": cookies,
+                    "site": "127.0.0.1",
+                }
+            ],
+            tmp_path,
+            settings={"browser": "firefox"},
+        )
+        assert dl_replies == [{"id": 2, "ok": {}}]
+        assert (out_dir / "auth.mp4").read_bytes() == video_bytes
+        assert any("sid=ext-token" in hdr for hdr in received_cookies)
+    finally:
+        server.shutdown()
+        server.server_close()
