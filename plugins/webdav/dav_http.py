@@ -104,16 +104,30 @@ def basic_auth_header(username: str, password: str) -> dict[str, str]:
 
 
 def is_same_origin(url_a: str, url_b: str) -> bool:
-    """判断两个 URL 是否同源 `(scheme, host, port)`。"""
+    """判断两个 URL 是否同源 `(scheme, host, port)`；非法端口安全返回 `False`。"""
     pa = urllib.parse.urlsplit(url_a)
     pb = urllib.parse.urlsplit(url_b)
-    port_a = pa.port or (443 if pa.scheme.lower() == "https" else 80)
-    port_b = pb.port or (443 if pb.scheme.lower() == "https" else 80)
+    try:
+        port_a = pa.port or (443 if pa.scheme.lower() == "https" else 80)
+        port_b = pb.port or (443 if pb.scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
     return (
         pa.scheme.lower() == pb.scheme.lower()
         and (pa.hostname or "").lower().rstrip(".") == (pb.hostname or "").lower().rstrip(".")
         and port_a == port_b
     )
+
+
+def _format_host_port(host: str, port: int) -> str:
+    wire_host = f"[{host}]" if ":" in host else host
+    return f"{wire_host}:{port}"
+
+
+def _format_host_header(scheme: str, host: str, port: int) -> str:
+    wire_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    return wire_host if port == default_port else f"{wire_host}:{port}"
 
 
 def strip_cross_origin_sensitive_headers(old_url: str, new_url: str, headers: Mapping[str, str]) -> dict[str, str]:
@@ -306,12 +320,12 @@ def _proxy_basic_auth_header(proxy: ParsedProxy) -> dict[str, str]:
     return {"Proxy-Authorization": f"Basic {encoded}"}
 
 
-def _validate_request_url(url: str) -> tuple[str, str, int, str]:
+def _validate_request_url(url: str, secrets: Sequence[str] = ()) -> tuple[str, str, int, str]:
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
-        solen_plugin.fail("unsupported", f"不支持的 WebDAV 请求地址：{url}")
+        solen_plugin.fail("unsupported", f"不支持的 WebDAV 请求地址：{redact_secrets(url, secrets)}")
     if parsed.username or parsed.password:
         solen_plugin.fail("other", "请求地址不允许内嵌用户名或密码")
     try:
@@ -332,10 +346,15 @@ def _tunnel_over_tls_proxy(
     timeout: float,
 ) -> ssl.SSLSocket:
     target_host, target_port = target_addr
+    authority = _format_host_port(target_host, target_port)
     raw_psock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
-    psock = p_ssl.wrap_socket(raw_psock, server_hostname=proxy.host)
     try:
-        lines = [f"CONNECT {target_host}:{target_port} HTTP/1.1", f"Host: {target_host}:{target_port}"]
+        psock = p_ssl.wrap_socket(raw_psock, server_hostname=proxy.host)
+    except BaseException:
+        raw_psock.close()
+        raise
+    try:
+        lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
         for k, v in _proxy_basic_auth_header(proxy).items():
             lines.append(f"{k}: {v}")
         psock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
@@ -483,7 +502,7 @@ def _execute_roundtrip(spec: _RoundtripSpec, ctx: solen_plugin.Context | None) -
     # 严格只读边界：仅允许安全读取方法。
     if spec.method.upper() not in {"GET", "HEAD", "OPTIONS", "PROPFIND"}:
         solen_plugin.fail("unsupported", f"WebDAV 只读连接器禁止发送方法：{spec.method}")
-    scheme, host, port, path = _validate_request_url(spec.url)
+    scheme, host, port, path = _validate_request_url(spec.url, spec.secrets)
     try:
         conn, proxy_auth = _open_connection(scheme, host, port, spec.proxy, spec.timeout)
     except BaseException as err:
@@ -497,7 +516,7 @@ def _execute_roundtrip(spec: _RoundtripSpec, ctx: solen_plugin.Context | None) -
         spec.url if (spec.proxy is not None and scheme == "http" and spec.proxy.scheme in {"http", "https"}) else path
     )
     wire_headers = dict(spec.headers)
-    wire_headers.setdefault("Host", host if port in {80, 443} else f"{host}:{port}")
+    wire_headers.setdefault("Host", _format_host_header(scheme, host, port))
     if proxy_auth:
         wire_headers["Proxy-Authorization"] = proxy_auth
 
@@ -562,18 +581,42 @@ def _check_stream_status(status: int, inp: _StreamWriteInput, ctx: solen_plugin.
     return False
 
 
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def _parse_content_range_start(header: str) -> tuple[int, int | None] | None:
+    matched = _CONTENT_RANGE_RE.fullmatch(header.strip())
+    if matched is None:
+        return None
+    start = int(matched.group(1))
+    total_raw = matched.group(3)
+    total = int(total_raw) if total_raw.isdigit() else None
+    return start, total
+
+
 def _copy_response_to_part(resp: http.client.HTTPResponse, inp: _StreamWriteInput, ctx: solen_plugin.Context) -> None:
     status = int(resp.status)
     if _check_stream_status(status, inp, ctx):
         return
     resuming = status == HTTP_PARTIAL_CONTENT and inp.existing_bytes > 0
+    range_total: int | None = None
+    if resuming:
+        parsed_range = _parse_content_range_start(resp.getheader("Content-Range") or "")
+        if parsed_range is None or parsed_range[0] != inp.existing_bytes:
+            solen_plugin.fail("network", "服务器返回的 206 Content-Range 起始偏移与本地断点不符，拒绝拼接")
+        range_total = parsed_range[1]
     mode = "ab" if resuming else "wb"
     done = inp.existing_bytes if resuming else 0
     parsed_len = parse_ascii_size(resp.getheader("Content-Length"))
-    total = (done + parsed_len) if parsed_len is not None else inp.expected_size
+    total = (
+        range_total
+        if range_total is not None
+        else ((done + parsed_len) if parsed_len is not None else inp.expected_size)
+    )
     if done > 0:
         ctx.progress(float(done), float(total) if total is not None else None)
 
+    written = 0
     try:
         with inp.part_path.open(mode) as wf:
             while True:
@@ -582,6 +625,7 @@ def _copy_response_to_part(resp: http.client.HTTPResponse, inp: _StreamWriteInpu
                 if not chunk:
                     break
                 wf.write(chunk)
+                written += len(chunk)
                 done += len(chunk)
                 ctx.progress(float(done), float(total) if total is not None else None)
                 ctx.throttle(len(chunk))
@@ -591,6 +635,8 @@ def _copy_response_to_part(resp: http.client.HTTPResponse, inp: _StreamWriteInpu
         if ctx.is_cancelled:
             raise solen_plugin.CancelledError from err
         solen_plugin.fail("disk", f"写入本地暂存文件失败：{err}", cause=err)
+    if parsed_len is not None and written < parsed_len:
+        solen_plugin.fail("network", f"连接提前关闭，已保留断点（本次预期 {parsed_len} B，实际收到 {written} B）")
 
 
 class StdDavTransport:
@@ -678,8 +724,9 @@ class StdDavTransport:
             solen_plugin.fail("disk", "下载暂存文件不存在")
         actual_size = part.stat().st_size
         if spec.expected_size is not None and actual_size != spec.expected_size:
-            with contextlib.suppress(OSError):
-                part.unlink()
+            if actual_size > spec.expected_size:
+                with contextlib.suppress(OSError):
+                    part.unlink()
             solen_plugin.fail("network", f"下载字节数不完整（预期 {spec.expected_size} B，实际 {actual_size} B）")
         try:
             if target.exists() or target.is_symlink():
@@ -690,7 +737,7 @@ class StdDavTransport:
 
     @staticmethod
     def _stream_single_hop(inp: _StreamWriteInput, ctx: solen_plugin.Context) -> str | None:
-        scheme, host, port, path = _validate_request_url(inp.url)
+        scheme, host, port, path = _validate_request_url(inp.url, inp.secrets)
         try:
             conn, proxy_auth = _open_connection(scheme, host, port, inp.proxy, inp.timeout)
         except BaseException as err:
@@ -703,7 +750,7 @@ class StdDavTransport:
             inp.url if (inp.proxy is not None and scheme == "http" and inp.proxy.scheme in {"http", "https"}) else path
         )
         wire_headers = dict(inp.headers)
-        wire_headers.setdefault("Host", host if port in {80, 443} else f"{host}:{port}")
+        wire_headers.setdefault("Host", _format_host_header(scheme, host, port))
         if proxy_auth:
             wire_headers["Proxy-Authorization"] = proxy_auth
 

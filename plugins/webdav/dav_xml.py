@@ -147,8 +147,8 @@ def _extract_rel_path(href: str, base_path: str) -> str | None:
     return None
 
 
-def _find_ok_prop(response_node: _XmlNode) -> _XmlNode | None:
-    fallback_prop: _XmlNode | None = None
+def _find_ok_props(response_node: _XmlNode) -> list[_XmlNode]:
+    ok_props: list[_XmlNode] = []
     for child in response_node.children:
         if child.tag != "propstat":
             continue
@@ -159,38 +159,33 @@ def _find_ok_prop(response_node: _XmlNode) -> _XmlNode | None:
                 status_text = sub.text.strip()
             elif sub.tag == "prop":
                 prop_node = sub
-        if prop_node is None:
-            continue
-        if " 200 " in f" {status_text} ":
-            return prop_node
-        if fallback_prop is None:
-            fallback_prop = prop_node
-    return fallback_prop
+        if prop_node is not None and (not status_text or " 200 " in f" {status_text} "):
+            ok_props.append(prop_node)
+    return ok_props
 
 
-def _parse_prop_fields(prop: _XmlNode | None, *, default_is_dir: bool) -> tuple[bool, str, int | None, str, str, str]:
+def _parse_prop_fields(props: list[_XmlNode], *, default_is_dir: bool) -> tuple[bool, str, int | None, str, str, str]:
     is_dir = default_is_dir
     display_name = ""
     size: int | None = None
     content_type = ""
     etag = ""
     last_modified = ""
-    if prop is None:
-        return is_dir, display_name, size, content_type, etag, last_modified
-    for item in prop.children:
-        if item.tag == "resourcetype":
-            if any(sub.tag == "collection" for sub in item.children):
-                is_dir = True
-        elif item.tag == "displayname":
-            display_name = item.text.strip()
-        elif item.tag == "getcontentlength":
-            size = _parse_size(item.text)
-        elif item.tag == "getcontenttype":
-            content_type = item.text.strip()
-        elif item.tag == "getetag":
-            etag = item.text.strip().strip('"')
-        elif item.tag == "getlastmodified":
-            last_modified = item.text.strip()
+    for prop in props:
+        for item in prop.children:
+            if item.tag == "resourcetype":
+                if any(sub.tag == "collection" for sub in item.children):
+                    is_dir = True
+            elif item.tag == "displayname" and not display_name:
+                display_name = item.text.strip()
+            elif item.tag == "getcontentlength" and size is None:
+                size = _parse_size(item.text)
+            elif item.tag == "getcontenttype" and not content_type:
+                content_type = item.text.strip()
+            elif item.tag == "getetag" and not etag:
+                etag = item.text.strip().strip('"')
+            elif item.tag == "getlastmodified" and not last_modified:
+                last_modified = item.text.strip()
     return is_dir, display_name, size, content_type, etag, last_modified
 
 
@@ -201,10 +196,17 @@ def _parse_response_node(node: _XmlNode, *, base_path: str, norm_current: str) -
     rel_path = _extract_rel_path(href, base_path)
     if not rel_path or rel_path == norm_current:
         return None
-    if norm_current and not rel_path.startswith(norm_current + "/"):
+    if norm_current:
+        if not rel_path.startswith(norm_current + "/"):
+            return None
+        suffix = rel_path[len(norm_current) + 1 :]
+    else:
+        suffix = rel_path
+    # 仅保留当前目录的直接子项，过滤不守 Depth:1 约定的深层孙子项。
+    if "/" in suffix:
         return None
     is_dir, display_name, size, content_type, etag, last_modified = _parse_prop_fields(
-        _find_ok_prop(node),
+        _find_ok_props(node),
         default_is_dir=href.rstrip().endswith("/"),
     )
     return DavEntry(

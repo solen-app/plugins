@@ -386,6 +386,7 @@ def _fail_http_status(status: int, *, account_id: str | None) -> NoReturn:
 
 @dataclass
 class _LoginFlow:
+    lock: threading.Lock = field(default_factory=threading.Lock)
     rev: int = 1
     server_url: str = ""
     display_name: str = ""
@@ -394,6 +395,7 @@ class _LoginFlow:
 
 @dataclass
 class _BrowseFlow:
+    lock: threading.Lock = field(default_factory=threading.Lock)
     rev: int = 1
     current_rel: str = ""
     kind_filter: str = "all"
@@ -481,6 +483,16 @@ class WebDavService:
             flow = self._login_flows.get(flow_id)
         if flow is None:
             solen_plugin.fail("other", "登录会话已失效，请重新打开登录界面")
+        with flow.lock:
+            return self._login_submit_locked(ctx, req, flow, flow_id)
+
+    def _login_submit_locked(
+        self,
+        ctx: solen_plugin.Context,
+        req: Mapping[str, object],
+        flow: _LoginFlow,
+        flow_id: str,
+    ) -> dict[str, object]:
         action = _as_str(req.get("action")).strip()
         if action != "connect":
             solen_plugin.fail("other", f"未知的 login 动作：{action}")
@@ -685,10 +697,15 @@ class WebDavService:
         key = _as_str(req.get("key")).strip()
         if key != "files":
             solen_plugin.fail("other", f"不支持翻页的列表键：{key}")
-        remaining = flow.filtered_rows[flow.emitted_count :]
-        items, consumed = slice_file_batch(remaining, budget=EXTEND_BUDGET_BYTES, staged_paths=frozenset(flow.staged))
-        flow.emitted_count += consumed
-        return {"append": {"key": "files", "items": items, "more": flow.emitted_count < len(flow.filtered_rows)}}
+        with flow.lock:
+            remaining = flow.filtered_rows[flow.emitted_count :]
+            items, consumed = slice_file_batch(
+                remaining,
+                budget=EXTEND_BUDGET_BYTES,
+                staged_paths=frozenset(flow.staged),
+            )
+            flow.emitted_count += consumed
+            return {"append": {"key": "files", "items": items, "more": flow.emitted_count < len(flow.filtered_rows)}}
 
     def _browse_submit(
         self,
@@ -701,6 +718,17 @@ class WebDavService:
             flow = self._browse_flows.get(flow_id)
         if flow is None:
             solen_plugin.fail("other", "浏览会话已失效，请重新打开")
+        with flow.lock:
+            return self._browse_submit_locked(ctx, req, cfg, flow, flow_id)
+
+    def _browse_submit_locked(
+        self,
+        ctx: solen_plugin.Context,
+        req: Mapping[str, object],
+        cfg: AccountConfig,
+        flow: _BrowseFlow,
+        flow_id: str,
+    ) -> dict[str, object]:
         action = _as_str(req.get("action")).strip()
         values = _as_dict(req.get("values"))
 
@@ -841,15 +869,17 @@ class WebDavService:
 
     @staticmethod
     def _resolve_size(probe_resp: HttpResponse, cached_size: int | None) -> int | None:
+        if probe_resp.status in REDIRECT_STATUSES:
+            return cached_size
+        if probe_resp.status == HTTP_PARTIAL_CONTENT:
+            content_range = probe_resp.header("content-range")
+            if "/" in content_range:
+                parsed = parse_ascii_size(content_range.rsplit("/", 1)[-1])
+                if parsed is not None:
+                    return parsed
+            return cached_size
         size = parse_ascii_size(probe_resp.header("content-length"))
-        if size is not None:
-            return size
-        content_range = probe_resp.header("content-range")
-        if "/" in content_range:
-            parsed = parse_ascii_size(content_range.rsplit("/", 1)[-1])
-            if parsed is not None:
-                return parsed
-        return cached_size
+        return size if size is not None else cached_size
 
     @staticmethod
     def _pick_download_target(

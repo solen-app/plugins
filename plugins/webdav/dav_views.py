@@ -253,7 +253,11 @@ def _filter_fields(kind_filter: str, keyword: str) -> list[dict[str, object]]:
 def render_browse_view(spec: BrowseViewSpec) -> dict[str, object]:
     """构造 WebDAV 目录导航 + 筛选表单 + 跨目录多选文件列表视图。"""
     path_display = f"/{spec.current_rel}" if spec.current_rel else "/"
-    dir_label = i18n(f"目录：{path_display}", f"目錄：{path_display}", f"Folder: {path_display}")
+    dir_label = i18n(
+        single_line(f"目录：{path_display}", MAX_LABEL_BYTES),
+        single_line(f"目錄：{path_display}", MAX_LABEL_BYTES),
+        single_line(f"Folder: {path_display}", MAX_LABEL_BYTES),
+    )
     tools = [make_action("refresh_dir", i18n("刷新", "重新整理", "Refresh"), [])]
     if spec.current_rel:
         tools.insert(0, make_action("go_root", i18n("根目录", "根目錄", "Root"), []))
