@@ -2,7 +2,7 @@
   "protocol": 1,
   "id": "yt-dlp",
   "name": "yt-dlp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "解析视频与音频网站的多档格式、直播流与登录状态",
   "author": "solen",
   "entry": "main.py",

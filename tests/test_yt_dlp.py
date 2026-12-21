@@ -195,7 +195,7 @@ def test_hello_verifies_environment_and_isolates_yt_dlp_plugins(tmp_path: Path) 
     [ack_env] = [json.loads(line) for line in replies.getvalue().splitlines()]
     ack = _obj(ack_env["ok"])
     assert ack["id"] == "yt-dlp"
-    assert ack["version"] == "1.0.0"
+    assert ack["version"] == "1.0.1"
     assert set(as_list(ack["ops"])) == {"resolve", "download", "claim", "options"}
     assert isinstance(ack.get("package_version"), str)
 
