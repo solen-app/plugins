@@ -99,11 +99,6 @@ def _resolve_verified_ip(host: str, port: int, *, allow_loopback: bool) -> str:
     return chosen_ip
 
 
-def _format_host_port(host: str, port: int) -> str:
-    wire_host = f"[{host}]" if ":" in host else host
-    return f"{wire_host}:{port}"
-
-
 def _format_host_header(scheme: str, host: str, port: int) -> str:
     wire_host = f"[{host}]" if ":" in host else host
     default_port = 443 if scheme == "https" else 80
@@ -176,7 +171,7 @@ def parse_proxy_url(proxy_url: str) -> ParsedProxy | None:
     except ValueError as err:
         solen_plugin.fail("proxy", "代理地址或端口格式不合法", cause=err)
     scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https", "socks5", "socks5h"}:
+    if scheme not in {"http", "socks5", "socks5h"}:
         solen_plugin.fail("proxy", f"不支持的代理协议：{scheme}")
     host = parsed.hostname or ""
     if not host or port is None or not (MIN_PORT <= port <= MAX_PORT):
@@ -223,11 +218,13 @@ def _socks5_authenticate(sock: socket.socket, proxy: ParsedProxy) -> None:
 
 def _socks5_target_addr(target_host: str, *, remote_dns: bool, allow_loopback: bool) -> bytes:
     with contextlib.suppress(OSError):
+        raw_v4 = socket.inet_pton(socket.AF_INET, target_host)
         _ensure_allowed_ip(target_host, allow_loopback=allow_loopback)
-        return bytes([SOCKS5_ATYP_IPV4]) + socket.inet_pton(socket.AF_INET, target_host)
+        return bytes([SOCKS5_ATYP_IPV4]) + raw_v4
     with contextlib.suppress(OSError):
+        raw_v6 = socket.inet_pton(socket.AF_INET6, target_host)
         _ensure_allowed_ip(target_host, allow_loopback=allow_loopback)
-        return bytes([SOCKS5_ATYP_IPV6]) + socket.inet_pton(socket.AF_INET6, target_host)
+        return bytes([SOCKS5_ATYP_IPV6]) + raw_v6
     if not remote_dns:
         ip_str = _resolve_verified_ip(target_host, 0, allow_loopback=allow_loopback)
         addr = ipaddress.ip_address(ip_str)
@@ -273,12 +270,12 @@ def _open_socks5_socket(
             _recv_exact(sock, dlen + 2)
         else:
             solen_plugin.fail("proxy", f"SOCKS5 代理返回了未知地址类型：{atyp}")
-    except solen_plugin.PluginError:
-        sock.close()
-        raise
     except (OSError, EOFError) as err:
         sock.close()
         solen_plugin.fail("proxy", f"SOCKS5 代理握手失败：{err}", cause=err)
+    except BaseException:
+        sock.close()
+        raise
     return sock
 
 
@@ -308,43 +305,6 @@ def _validate_url(url: str, *, allow_loopback_http: bool) -> tuple[str, str, int
     if parsed.query:
         path = f"{path}?{parsed.query}"
     return scheme, host, port, path
-
-
-def _tunnel_over_tls_proxy(
-    p_ssl: ssl.SSLContext,
-    target_ssl: ssl.SSLContext,
-    proxy: ParsedProxy,
-    target_addr: tuple[str, int],
-    timeout: float,
-) -> ssl.SSLSocket:
-    target_host, target_port = target_addr
-    authority = _format_host_port(target_host, target_port)
-    raw_psock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
-    try:
-        psock = p_ssl.wrap_socket(raw_psock, server_hostname=proxy.host)
-    except BaseException:
-        raw_psock.close()
-        raise
-    try:
-        lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
-        for k, v in _proxy_auth_headers(proxy).items():
-            lines.append(f"{k}: {v}")
-        psock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = psock.recv(1024)
-            if not chunk or len(buf) > MAX_CONNECT_HEADER_BYTES:
-                solen_plugin.fail("proxy", "HTTPS 代理 CONNECT 隧道握手响应异常")
-            buf.extend(chunk)
-        status_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-        if " 407 " in status_line:
-            solen_plugin.fail("proxy", "HTTPS 代理服务器要求身份认证（407）")
-        if " 200 " not in status_line:
-            solen_plugin.fail("proxy", f"HTTPS 代理 CONNECT 隧道失败：{status_line}")
-        return target_ssl.wrap_socket(psock, server_hostname=target_host)
-    except BaseException:
-        psock.close()
-        raise
 
 
 def _open_connection(
@@ -385,24 +345,14 @@ def _open_connection(
         )
         conn.sock = sock
         return conn, None
-    p_ssl = ssl.create_default_context() if proxy.scheme == "https" else None
     p_headers = _proxy_auth_headers(proxy)
     try:
         if ssl_ctx is not None:
-            if p_ssl is not None:
-                tunneled_sock = _tunnel_over_tls_proxy(p_ssl, ssl_ctx, proxy, (host, port), timeout)
-                conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_ctx)
-                conn.sock = tunneled_sock
-            else:
-                conn = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout, context=ssl_ctx)
-                conn.set_tunnel(host, port, headers=p_headers)
-                conn.connect()
+            conn = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout, context=ssl_ctx)
+            conn.set_tunnel(host, port, headers=p_headers)
+            conn.connect()
             return conn, None
-        conn = (
-            http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout, context=p_ssl)
-            if p_ssl is not None
-            else http.client.HTTPConnection(proxy.host, proxy.port, timeout=timeout)
-        )
+        conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=timeout)
         conn.connect()
     except solen_plugin.PluginError:
         raise

@@ -72,7 +72,7 @@ def make_action(action_id: str, label: Mapping[str, str], send: list[str]) -> di
 
 def _clean_multiline(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = "".join(" " if unicodedata.category(ch) == "Cc" and ch not in "\n\t" else ch for ch in normalized)
+    cleaned = "".join(" " if unicodedata.category(ch) == "Cc" and ch != "\n" else ch for ch in normalized)
     return truncate_utf8(cleaned.strip() or "—", MAX_NOTE_BYTES)
 
 
