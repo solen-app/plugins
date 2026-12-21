@@ -705,7 +705,7 @@ class WebDavService:
                 staged_paths=frozenset(flow.staged),
             )
             flow.emitted_count += consumed
-            return {"append": {"key": "files", "items": items, "more": flow.emitted_count < len(flow.filtered_rows)}}
+            return {"items": items, "more": flow.emitted_count < len(flow.filtered_rows)}
 
     def _browse_submit(
         self,
