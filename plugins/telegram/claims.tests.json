@@ -11,6 +11,8 @@
   { "url": "https://t.me/c/1234567890/42", "expect": "claim" },
   { "url": "https://t.me/c/1234567890/15/42", "expect": "claim" },
   { "url": "https://t.me/c/1234567890/42?thread=15", "expect": "claim" },
+  { "url": "https://t.me/telegram/200?comment=91", "expect": "claim" },
+  { "url": "https://t.me/c/1234567890/200?comment=91&thread=15", "expect": "claim" },
   { "url": "https://t.me/", "expect": "none" },
   { "url": "https://t.me/telegram", "expect": "none" },
   { "url": "https://t.me/s/telegram", "expect": "none" },

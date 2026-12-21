@@ -745,12 +745,12 @@ def test_login_phone_otp_and_idempotent_cancel(tmp_path: Path) -> None:
         pipe.close()
 
 
-def test_comment_links_refuse_original_post_even_with_saved_media_id(tmp_path: Path) -> None:
+def test_comment_links_refuse_invalid_or_original_post_even_with_saved_media_id(tmp_path: Path) -> None:
     pipe, _ = _open_pipe(_make_resolve_fake(), tmp_path)
     try:
-        requests = [
-            {"op": "resolve", "url": "https://t.me/telegram/200?comment=91"},
-            {"op": "resolve", "url": "https://t.me/s/telegram/200?single&%63omment=92"},
+        invalid_requests = [
+            {"op": "resolve", "url": "https://t.me/telegram/200?comment="},
+            {"op": "resolve", "url": "https://t.me/s/telegram/200?single&%63omment=abc"},
             {
                 "op": "download",
                 "url": "https://t.me/c/555/15/42?comment=",
@@ -759,11 +759,107 @@ def test_comment_links_refuse_original_post_even_with_saved_media_id(tmp_path: P
                 "dir": str(tmp_path),
             },
         ]
-        for rid, req in enumerate(requests, start=1):
+        for rid, req in enumerate(invalid_requests, start=1):
             pipe.send({"id": rid, **req})
             err = _obj(pipe.recv_terminal(rid)[0]["error"])
             assert err["kind"] == "unavailable"
-            assert "讨论组" in str(err["message"])
+            assert "评论链接" in str(err["message"])
+
+        # 带原帖 expected_id 绝不能匹配到评论消息
+        pipe.send(
+            {
+                "id": 10,
+                "op": "resolve",
+                "url": "https://t.me/c/555/200?comment=91",
+                "expected_id": f"-1000000000555:{200 << 20}",
+            }
+        )
+        err_mismatch = _obj(pipe.recv_terminal(10)[0]["error"])
+        assert err_mismatch["kind"] == "changed"
+    finally:
+        pipe.close()
+
+
+def test_comment_links_resolve_and_report_trilingual_errors(tmp_path: Path) -> None:
+    discussion_chat_id = -1000000000888
+    comment_mid = 91 << 20
+    comment_resp: dict[str, object] = {
+        "@type": "messageLinkInfo",
+        "chat_id": discussion_chat_id,
+        "message": _video_message(_VideoSpec(discussion_chat_id, comment_mid, 910, unique_id="uid-comment-91")),
+    }
+    responses: dict[str, dict[str, object]] = {
+        "https://t.me/telegram/200?comment=91": comment_resp,
+        "https://t.me/c/555/200?comment=91&thread=15": comment_resp,
+        "https://t.me/private_noaccess/200?comment=91": {"@type": "error", "code": 400, "message": "CHANNEL_PRIVATE"},
+        "https://t.me/missing_comment/200?comment=91": {"@type": "error", "code": 400, "message": "MESSAGE_ID_INVALID"},
+    }
+    fake = _make_resolve_fake()
+    fake.handlers["getMessageLinkInfo"] = lambda _t, req: responses.get(
+        str(req.get("url") or ""), {"@type": "error", "code": 400, "message": "MESSAGE NOT FOUND"}
+    )
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": "https://t.me/telegram/200?comment=91"})
+        media1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
+        assert media1["id"] == f"{discussion_chat_id}:{comment_mid}"
+        assert media1["page_url"] == "https://t.me/telegram/200?comment=91"
+
+        pipe.send({"id": 2, "op": "resolve", "url": "https://t.me/c/555/200?comment=91&thread=15"})
+        media2 = _obj(_obj(pipe.recv_terminal(2)[0]["ok"])["media"])
+        assert media2["id"] == f"{discussion_chat_id}:{comment_mid}"
+        assert media2["page_url"] == "https://t.me/c/555/200?comment=91&thread=15"
+
+        pipe.send(
+            {"id": 3, "op": "resolve", "url": "https://t.me/private_noaccess/200?comment=91", "locale": "zh-Hant"}
+        )
+        err3 = _obj(pipe.recv_terminal(3)[0]["error"])
+        assert (err3["kind"], err3["reason"]) == ("account_required", "forbidden")
+        assert "討論群組" in str(err3["message"])
+
+        pipe.send({"id": 4, "op": "resolve", "url": "https://t.me/missing_comment/200?comment=91", "locale": "en"})
+        err4 = _obj(pipe.recv_terminal(4)[0]["error"])
+        assert err4["kind"] == "unavailable"
+        assert "Comment message not found" in str(err4["message"])
+    finally:
+        pipe.close()
+
+
+def test_topic_links_resolve_and_report_trilingual_errors(tmp_path: Path) -> None:
+    forum_chat_id = -1000000000777
+    topic_mid = 42 << 20
+    topic_msg = _video_message(_VideoSpec(forum_chat_id, topic_mid, 770, unique_id="uid-topic-42"))
+    topic_msg["topic_id"] = {"@type": "messageTopicForum", "forum_topic_id": 15}
+    responses: dict[str, dict[str, object]] = {
+        "https://t.me/c/777/15/42": {"@type": "messageLinkInfo", "chat_id": forum_chat_id, "message": topic_msg},
+        "https://t.me/c/777/99/42": {"@type": "messageLinkInfo", "chat_id": forum_chat_id, "message": topic_msg},
+        "https://t.me/forum_private/15/42": {"@type": "error", "code": 400, "message": "USER_NOT_PARTICIPANT"},
+    }
+    fake = _make_resolve_fake()
+    fake.handlers["getMessageLinkInfo"] = lambda _t, req: responses.get(
+        str(req.get("url") or ""), {"@type": "error", "code": 400, "message": "MESSAGE NOT FOUND"}
+    )
+    pipe, _ = _open_pipe(fake, tmp_path)
+    try:
+        pipe.send({"id": 1, "op": "resolve", "url": "https://t.me/c/777/42?thread=15"})
+        media1 = _obj(_obj(pipe.recv_terminal(1)[0]["ok"])["media"])
+        assert media1["id"] == f"{forum_chat_id}:{topic_mid}"
+        assert media1["page_url"] == "https://t.me/c/777/15/42"
+
+        pipe.send({"id": 2, "op": "resolve", "url": "https://t.me/c/777/99/42"})
+        err2 = _obj(pipe.recv_terminal(2)[0]["error"])
+        assert err2["kind"] == "unavailable"
+        assert "话题" in str(err2["message"])
+
+        pipe.send({"id": 3, "op": "resolve", "url": "https://t.me/c/777/15/42?thread=16", "locale": "en"})
+        err3 = _obj(pipe.recv_terminal(3)[0]["error"])
+        assert err3["kind"] == "unavailable"
+        assert "conflicts with the thread" in str(err3["message"])
+
+        pipe.send({"id": 4, "op": "resolve", "url": "https://t.me/forum_private/15/42", "locale": "en"})
+        err4 = _obj(pipe.recv_terminal(4)[0]["error"])
+        assert (err4["kind"], err4["reason"]) == ("account_required", "forbidden")
+        assert "group topic" in str(err4["message"])
     finally:
         pipe.close()
 

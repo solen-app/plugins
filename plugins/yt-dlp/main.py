@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import importlib
-import io
 import json
 import math
 import os
@@ -462,31 +462,53 @@ def said(message: str) -> str:
     return "unavailable"
 
 
-def netscape_cookies(raw_cookies: object) -> str | None:
-    """将协议中的结构化 Cookie 列表格式化为内存中的 Netscape cookies.txt 文本。"""
+def build_memory_cookiejar(raw_cookies: object) -> CookieJar | None:
+    """将协议中的结构化 Cookie 列表直接写入内存 `YoutubeDLCookieJar`（不落盘）。
+
+    仅在传入至少一条有效 Cookie 时返回非空罐，否则返回 `None`。
+    """
     listed = [mapping(item) for item in items(raw_cookies)]
     valid = [item for item in listed if item is not None and text(item.get("name"))]
     if not valid:
         return None
-    lines = ["# Netscape HTTP Cookie File"]
-    for cookie in valid:
-        raw_domain = text(cookie.get("domain")) or ""
-        subdomains = bool(cookie.get("include_subdomains"))
-        if subdomains and not raw_domain.startswith("."):
+    cookies_mod = importlib.import_module("yt_dlp.cookies")
+    jar = cookies_mod.YoutubeDLCookieJar(filename=None)
+    for item in valid:
+        raw_domain = (text(item.get("domain")) or "").strip()
+        subdomains = bool(item.get("include_subdomains"))
+        if subdomains and raw_domain and not raw_domain.startswith("."):
             domain = f".{raw_domain}"
         elif not subdomains and raw_domain.startswith("."):
             domain = raw_domain.lstrip(".")
         else:
             domain = raw_domain
-        path = text(cookie.get("path")) or "/"
-        secure = "TRUE" if cookie.get("secure") else "FALSE"
-        sub_flag = "TRUE" if subdomains else "FALSE"
-        exp_num = number(cookie.get("expires"))
-        expires = int(exp_num) if exp_num is not None else 0
-        name = (text(cookie.get("name")) or "").replace("\t", "").replace("\n", "")
-        value = (text(cookie.get("value")) or "").replace("\t", "").replace("\n", "")
-        lines.append(f"{domain}\t{sub_flag}\t{path}\t{secure}\t{expires}\t{name}\t{value}")
-    return "\n".join(lines) + "\n"
+        path = text(item.get("path")) or "/"
+        secure = bool(item.get("secure"))
+        exp_num = number(item.get("expires"))
+        expires = int(exp_num) if exp_num is not None and exp_num > 0 else None
+        name = (text(item.get("name")) or "").replace("\r", "").replace("\n", "")
+        value = (text(item.get("value")) or "").replace("\r", "").replace("\n", "")
+        jar.set_cookie(
+            http.cookiejar.Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=bool(domain),
+                domain_initial_dot=domain.startswith("."),
+                path=path,
+                path_specified=True,
+                secure=secure,
+                expires=expires,
+                discard=expires is None,
+                comment=None,
+                comment_url=None,
+                rest={},
+            )
+        )
+    return cast("CookieJar", jar)
 
 
 def parse_browser_setting(raw_setting: object, url: str) -> tuple[str, str | None] | None:
@@ -512,7 +534,6 @@ def build_ydl_params(
     logger: Logger,
 ) -> InfoDict:
     """构造传给 `YoutubeDL` 的公共参数。"""
-    cookies_txt = netscape_cookies(request.get("cookies"))
     js_runtimes: dict[str, object] = {"quickjs": {"path": quickjs}} if quickjs else {}
     return {
         "quiet": True,
@@ -523,7 +544,7 @@ def build_ydl_params(
         "format": "all",
         "proxy": text(request.get("proxy")) or "",
         "socket_timeout": SOCKET_TIMEOUT,
-        "cookiefile": io.StringIO(cookies_txt) if cookies_txt is not None else None,
+        "cookiefile": None,
         "cookiesfrombrowser": browser,
         "js_runtimes": js_runtimes,
         "cachedir": cache_dir or False,
@@ -954,12 +975,16 @@ def on_resolve(ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
 
     logger = Logger()
     seen = HlsExtrasSeen()
-    browser = parse_browser_setting(ctx.settings.get("browser"), url)
+    memory_jar = build_memory_cookiejar(req.get("cookies"))
+    browser = None if memory_jar is not None else parse_browser_setting(ctx.settings.get("browser"), url)
     quickjs = ctx.runtimes.get("quickjs") or ""
     options = {**build_ydl_params(req, browser, quickjs, ctx.cache_dir, logger), "match_filter": seen}
 
     with yt_dlp.YoutubeDL(options) as ydl:
-        check_browser_cookies(ctx, yt_dlp, ydl, browser, logger)
+        if memory_jar is not None:
+            ydl.cookiejar = memory_jar
+        else:
+            check_browser_cookies(ctx, yt_dlp, ydl, browser, logger)
         ctx.stage("resolving")
         try:
             raw_info = ydl.extract_info(url, download=False)
@@ -1017,6 +1042,7 @@ def on_download(ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]
         total = number(state.get("total_bytes")) or number(state.get("total_bytes_estimate"))
         ctx.progress(number(state.get("downloaded_bytes")), total)
 
+    memory_jar = build_memory_cookiejar(req.get("cookies"))
     options = build_ydl_params(req, None, quickjs, ctx.cache_dir, logger)
     options.update(
         {
@@ -1042,6 +1068,8 @@ def on_download(ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]
     prev_cwd = _enter_download_dir(out_dir)
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
+            if memory_jar is not None:
+                ydl.cookiejar = memory_jar
             try:
                 ydl.extract_info(text(req.get("url")) or "", download=True)
             except yt_dlp.utils.YoutubeDLError as error:

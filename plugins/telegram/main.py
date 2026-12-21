@@ -22,7 +22,7 @@ import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, cast
 
 import solen_plugin
 import telegram_forum as forum
@@ -258,6 +258,63 @@ def _i18n(zh_hans: str, zh_hant: str, en: str) -> dict[str, str]:
     return {"zh-Hans": zh_hans, "zh-Hant": zh_hant, "en": en}
 
 
+LINK_ERROR_MESSAGES: dict[str, dict[str, str]] = {
+    "comment_invalid": _i18n(
+        "Telegram 评论链接参数无效，请重新复制具体的评论消息链接。",
+        "Telegram 評論連結參數無效，請重新複製具體的評論訊息連結。",
+        "Invalid Telegram comment link parameter. Copy the link to a specific comment message and try again.",
+    ),
+    "thread_invalid": _i18n(
+        "Telegram 话题链接参数无效，请重新复制具体的话题消息链接。",
+        "Telegram 話題連結參數無效，請重新複製具體的話題訊息連結。",
+        "Invalid Telegram topic or thread parameter. Copy the link to a specific topic message and try again.",
+    ),
+    "thread_conflict": _i18n(
+        "Telegram 链接中的路径话题编号与 thread 参数不一致，请核对链接后重试。",
+        "Telegram 連結中的路徑話題編號與 thread 參數不一致，請核對連結後重試。",
+        "The topic ID in the Telegram link path conflicts with the thread query parameter.",
+    ),
+    "comment_forbidden": _i18n(
+        "当前账号无权访问该频道的讨论组或评论区，请加入对应讨论组后重试。",
+        "目前帳號無權存取該頻道的討論群組或評論區，請加入對應討論群組後重試。",
+        "Your account does not have access to this channel's discussion group or comments. "
+        "Join the discussion group and try again.",
+    ),
+    "comment_unavailable": _i18n(
+        "未找到该评论消息：评论可能已删除、频道未开启评论区，或当前账号无法读取关联讨论组。",
+        "找不到該評論訊息：評論可能已刪除、頻道未開啟評論區，或目前帳號無法讀取關聯討論群組。",
+        "Comment message not found. It may have been deleted, comments may be disabled, "
+        "or the linked discussion group is unavailable.",
+    ),
+    "topic_forbidden": _i18n(
+        "当前账号无权访问该群组话题或消息，请确认已加入群组并拥有查看权限。",
+        "目前帳號無權存取該群組話題或訊息，請確認已加入群組並擁有檢視權限。",
+        "Your account does not have access to this group topic or message. "
+        "Make sure you have joined the group and can view it.",
+    ),
+    "topic_unavailable": _i18n(
+        "未找到该话题消息：话题或消息可能已删除，请核对链接后重试。",
+        "找不到該話題訊息：話題或訊息可能已刪除，請核對連結後重試。",
+        "Topic message not found. The topic or message may have been deleted.",
+    ),
+    "topic_mismatch": _i18n(
+        "目标消息不属于链接指定的话题，请重新复制该消息的链接。",
+        "目標訊息不屬於連結指定的話題，請重新複製該訊息的連結。",
+        "The target message does not belong to the topic specified in the link.",
+    ),
+}
+
+
+def _pick_locale_message(key: str, locale: str = "") -> str:
+    table = LINK_ERROR_MESSAGES[key]
+    normalized = locale.strip().lower().replace("_", "-")
+    if normalized.startswith("en"):
+        return table["en"]
+    if any(tag in normalized for tag in ("zh-hant", "zh-tw", "zh-hk", "zh-mo")):
+        return table["zh-Hant"]
+    return table["zh-Hans"]
+
+
 def _as_dict(value: object) -> dict[str, object]:
     if isinstance(value, dict):
         return {str(k): v for k, v in cast("dict[object, object]", value).items()}
@@ -455,12 +512,15 @@ def parse_proxy_to_tdlib(proxy_url: str) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class ParsedLink:
-    """message_id 始终使用 TDLib 的消息编号，公开用户名链接需由 TDLib 确定会话。"""
+    """message_id 始终使用 TDLib 的消息编号，公开用户名与评论链接需由 TDLib 确定会话。"""
 
     canonical_url: str
     message_id: int
     chat_id: int | None = None
     is_import: bool = False
+    topic_id: int | None = None
+    comment_id: int | None = None
+    source_chat_id: int | None = None
 
 
 def _is_channel_number(number: int) -> bool:
@@ -512,19 +572,56 @@ def _parse_browse_link(url: str, ctx: solen_plugin.Context, media_id: str, file_
     return ParsedLink(url, message_id, chat_id, is_import=True)
 
 
+def _parse_query_id(
+    params: dict[str, list[str]],
+    name: str,
+    error_key: str,
+    locale: str = "",
+) -> int | None:
+    values = [item.strip() for key, items in params.items() if key.lower() == name for item in items]
+    if not values:
+        return None
+    parsed_nums: set[int] = set()
+    for raw in values:
+        if not raw or not DIGITS_RE.fullmatch(raw):
+            solen_plugin.fail("unavailable", _pick_locale_message(error_key, locale))
+        num = int(raw)
+        if not 0 < num <= MAX_SERVER_MESSAGE:
+            solen_plugin.fail("unavailable", _pick_locale_message(error_key, locale))
+        parsed_nums.add(num)
+    if len(parsed_nums) != 1:
+        solen_plugin.fail("unavailable", _pick_locale_message(error_key, locale))
+    return next(iter(parsed_nums))
+
+
+@dataclass(frozen=True)
+class _LinkQuery:
+    comment_num: int | None = None
+    thread_num: int | None = None
+    locale: str = ""
+
+
 def parse_telegram_url(
-    raw_url: str, ctx: solen_plugin.Context, media_id: str, file_uid: str | None = None
+    raw_url: str,
+    ctx: solen_plugin.Context,
+    media_id: str,
+    file_uid: str | None = None,
+    *,
+    locale: str = "",
 ) -> ParsedLink:
-    """本机导入记录仅在当前账号中解析。Telegram 消息链接按公开或私有频道规则解析。"""
+    """本机导入记录仅在当前账号中解析。Telegram 消息、话题与评论链接按公开或私有规则解析。"""
     parsed = urllib.parse.urlsplit(raw_url)
     host = (parsed.hostname or "").lower()
     if host == BROWSE_HOST:
         return _parse_browse_link(raw_url, ctx, media_id, file_uid)
     if parsed.scheme.lower() not in {"http", "https"} or host not in TELEGRAM_HOSTS:
         solen_plugin.fail("unsupported", "不支持的 Telegram 链接主机")
-    # comment 指向关联讨论组的另一条消息。返回 unavailable 可阻止宿主回退到原帖网页。
-    if any(key.lower() == "comment" for key in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)):
-        solen_plugin.fail("unavailable", "暂不支持 Telegram 评论链接，请从讨论组复制该条消息的链接")
+    query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    link_query = _LinkQuery(
+        comment_num=_parse_query_id(query_params, "comment", "comment_invalid", locale),
+        thread_num=_parse_query_id(query_params, "thread", "thread_invalid", locale),
+        locale=locale,
+    )
     path = parsed.path.removesuffix("/")
     private = re.fullmatch(r"/c/([0-9]{1,13})/(?:([0-9]{1,10})/)?([0-9]{1,10})", path)
     if private:
@@ -532,7 +629,7 @@ def parse_telegram_url(
         channel = int(ref)
         if not _is_channel_number(channel):
             solen_plugin.fail("unavailable", "无效的 Telegram 频道编号")
-        return _server_link(f"c/{channel}", topic, number, -CHANNEL_BASE - channel)
+        return _server_link(f"c/{channel}", topic, number, -CHANNEL_BASE - channel, link_query)
     public = re.fullmatch(r"/([^/]+)/(?:([0-9]{1,10})/)?([0-9]{1,10})", path)
     preview = re.fullmatch(r"/s/([^/]+)/([0-9]{1,10})", path)
     if preview:
@@ -544,16 +641,48 @@ def parse_telegram_url(
         solen_plugin.fail("unavailable", "请提供具体的 Telegram 单条消息链接")
     if username.lower() in RESERVED_USERNAMES or not USERNAME_RE.fullmatch(username):
         solen_plugin.fail("unsupported", "不支持的 Telegram 链接路径")
-    return _server_link(username, topic, number)
+    return _server_link(username, topic, number, None, link_query)
 
 
-def _server_link(source: str, topic: str | None, number: str, chat_id: int | None = None) -> ParsedLink:
+def _server_link(
+    source: str,
+    topic: str | None,
+    number: str,
+    chat_id: int | None = None,
+    query: _LinkQuery | None = None,
+) -> ParsedLink:
+    opts = query or _LinkQuery()
     message_num = int(number)
-    if not 0 < message_num <= MAX_SERVER_MESSAGE or (topic is not None and not 0 < int(topic) <= MAX_SERVER_MESSAGE):
+    if not 0 < message_num <= MAX_SERVER_MESSAGE:
         solen_plugin.fail("unavailable", "无效的 Telegram 话题或消息编号")
+    path_topic: int | None = None
     if topic is not None:
-        source = f"{source}/{int(topic)}"
-    return ParsedLink(f"https://t.me/{source}/{message_num}", message_num << TD_MSG_ID_SHIFT, chat_id)
+        path_topic = int(topic)
+        if not 0 < path_topic <= MAX_SERVER_MESSAGE:
+            solen_plugin.fail("unavailable", _pick_locale_message("thread_invalid", opts.locale))
+    if path_topic is not None and opts.thread_num is not None and path_topic != opts.thread_num:
+        solen_plugin.fail("unavailable", _pick_locale_message("thread_conflict", opts.locale))
+    resolved_topic = path_topic if path_topic is not None else opts.thread_num
+    if opts.comment_num is not None:
+        base_source = f"{source}/{path_topic}" if path_topic is not None else source
+        query_str = f"comment={opts.comment_num}"
+        if opts.thread_num is not None:
+            query_str = f"{query_str}&thread={opts.thread_num}"
+        return ParsedLink(
+            f"https://t.me/{base_source}/{message_num}?{query_str}",
+            opts.comment_num << TD_MSG_ID_SHIFT,
+            chat_id=None,
+            topic_id=resolved_topic,
+            comment_id=opts.comment_num,
+            source_chat_id=chat_id,
+        )
+    canonical_source = f"{source}/{resolved_topic}" if resolved_topic is not None else source
+    return ParsedLink(
+        f"https://t.me/{canonical_source}/{message_num}",
+        message_num << TD_MSG_ID_SHIFT,
+        chat_id,
+        topic_id=resolved_topic,
+    )
 
 
 def _parse_media_id(media_id: str) -> tuple[int, int]:
@@ -3009,9 +3138,10 @@ class TelegramService:
         if not raw_url:
             solen_plugin.fail("unsupported", "resolve 请求缺少 url")
         expected_id = _as_str(req.get("expected_id")).strip()
-        link = parse_telegram_url(raw_url, ctx, expected_id)
+        locale = _as_str(req.get("locale")).strip()
+        link = parse_telegram_url(raw_url, ctx, expected_id, locale=locale)
         client = self._require_ready_client(ctx)
-        media_id, extracted, chat_info = self._resolve_message(client, ctx, link, expected_id)
+        media_id, extracted, chat_info = self._resolve_message(client, ctx, link, expected_id, locale=locale)
         fmt = _build_wire_format(extracted, link.canonical_url)
         media_out: dict[str, object] = {
             "source": PLUGIN_ID,
@@ -3027,18 +3157,53 @@ class TelegramService:
             media_out["uploader"] = _single_line(chat_title, MAX_LABEL_BYTES)
         return {"media": media_out}
 
+    def _map_link_error(
+        self,
+        err: TdCallError,
+        *,
+        ctx: solen_plugin.Context,
+        link: ParsedLink,
+        locale: str = "",
+    ) -> solen_plugin.PluginError:
+        mapped = map_td_error(
+            err,
+            account_id=ctx.account_id,
+            private_context=link.chat_id is not None or link.source_chat_id is not None,
+        )
+        if link.comment_id is not None:
+            if mapped.kind == "account_required" and mapped.reason == "forbidden":
+                return solen_plugin.AccountRequiredError(
+                    _pick_locale_message("comment_forbidden", locale),
+                    reason="forbidden",
+                    account_id=ctx.account_id,
+                )
+            if mapped.kind == "unavailable" or "CHAT NOT FOUND" in err.message.upper():
+                return solen_plugin.PluginError("unavailable", _pick_locale_message("comment_unavailable", locale))
+        elif link.topic_id is not None:
+            if mapped.kind == "account_required" and mapped.reason == "forbidden":
+                return solen_plugin.AccountRequiredError(
+                    _pick_locale_message("topic_forbidden", locale),
+                    reason="forbidden",
+                    account_id=ctx.account_id,
+                )
+            if mapped.kind == "unavailable":
+                return solen_plugin.PluginError("unavailable", _pick_locale_message("topic_unavailable", locale))
+        return mapped
+
     def _resolve_message(
         self,
         client: TdClient,
         ctx: solen_plugin.Context,
         link: ParsedLink,
         expected_id: str,
+        *,
+        locale: str = "",
     ) -> tuple[str, ExtractedMedia, dict[str, object]]:
         try:
-            chat_id, message = self._locate_message(client, ctx, link, expected_id)
+            chat_id, message = self._locate_message(client, ctx, link, expected_id, locale=locale)
             chat = client.call({"@type": "getChat", "chat_id": chat_id}, ctx=ctx)
         except TdCallError as err:
-            raise map_td_error(err, account_id=ctx.account_id, private_context=link.chat_id is not None) from err
+            raise self._map_link_error(err, ctx=ctx, link=link, locale=locale) from err
         if chat.get("id") != chat_id:
             solen_plugin.fail("changed", "无法确认 Telegram 会话，请重新选择媒体")
         self._enforce_protected_policy(client, ctx, message, chat)
@@ -3052,35 +3217,70 @@ class TelegramService:
             solen_plugin.fail("changed", "原消息的附件已更换，请从插件重新选择媒体")
         return media_id, extracted, chat
 
+    def _resolve_chat_from_expected(self, link: ParsedLink, expected_id: str) -> int:
+        saved_chat_id, saved_mid = _parse_media_id(expected_id)
+        if link.message_id != saved_mid or (link.chat_id is not None and link.chat_id != saved_chat_id):
+            solen_plugin.fail("changed", "消息链接与原任务不匹配，请重新选择媒体")
+        if link.comment_id is not None and link.source_chat_id is not None and saved_chat_id == link.source_chat_id:
+            solen_plugin.fail("changed", "评论链接与原任务会话不匹配，请重新解析")
+        return saved_chat_id
+
+    def _validate_located_message(
+        self,
+        chat_id: int,
+        message: Mapping[str, object],
+        link: ParsedLink,
+        locale: str,
+    ) -> None:
+        if message.get("chat_id") != chat_id or message.get("id") != link.message_id:
+            if link.comment_id is not None:
+                solen_plugin.fail("unavailable", _pick_locale_message("comment_unavailable", locale))
+            solen_plugin.fail("changed", "返回的会话或消息编号不匹配，请重新选择媒体")
+        if link.topic_id is not None and link.comment_id is None:
+            topic_obj = _as_dict(message.get("topic_id"))
+            if topic_obj.get("@type") == "messageTopicForum":
+                actual_topic = _as_int(topic_obj.get("forum_topic_id"))
+                if actual_topic > 0 and actual_topic != link.topic_id:
+                    solen_plugin.fail("unavailable", _pick_locale_message("topic_mismatch", locale))
+
+    def _fail_missing_chat(self, link: ParsedLink, locale: str) -> NoReturn:
+        if link.comment_id is not None:
+            solen_plugin.fail("unavailable", _pick_locale_message("comment_unavailable", locale))
+        if link.topic_id is not None:
+            solen_plugin.fail("unavailable", _pick_locale_message("topic_unavailable", locale))
+        solen_plugin.fail("unavailable", "无法确认消息所属的频道或超级群，请在插件中选择会话")
+
     def _locate_message(
         self,
         client: TdClient,
         ctx: solen_plugin.Context,
         link: ParsedLink,
         expected_id: str,
+        *,
+        locale: str = "",
     ) -> tuple[int, dict[str, object]]:
         # 续传按已确认的会话定位，公开用户名可能改名或转让。
         chat_id = link.chat_id
         message: dict[str, object] = {}
         if expected_id:
-            saved_chat_id, saved_mid = _parse_media_id(expected_id)
-            if link.message_id != saved_mid or (chat_id is not None and chat_id != saved_chat_id):
-                solen_plugin.fail("changed", "消息链接与原任务不匹配，请重新选择媒体")
-            chat_id = saved_chat_id
+            chat_id = self._resolve_chat_from_expected(link, expected_id)
         elif not link.is_import:
             info = client.call({"@type": "getMessageLinkInfo", "url": link.canonical_url}, ctx=ctx)
             resolved_id = _as_int(info.get("chat_id"))
             if chat_id is not None and chat_id != resolved_id:
                 solen_plugin.fail("unavailable", "无法确认链接对应的 Telegram 频道或超级群")
+            if link.comment_id is not None and (
+                not resolved_id or (link.source_chat_id is not None and resolved_id == link.source_chat_id)
+            ):
+                solen_plugin.fail("unavailable", _pick_locale_message("comment_unavailable", locale))
             chat_id = resolved_id
             message = _as_dict(info.get("message"))
         if not chat_id or (not link.is_import and not _is_channel_number(-CHANNEL_BASE - chat_id)):
-            solen_plugin.fail("unavailable", "无法确认消息所属的频道或超级群，请在插件中选择会话")
+            self._fail_missing_chat(link, locale)
         if not message:
             client.ensure_saved_chat(chat_id, ctx)
             message = client.call({"@type": "getMessage", "chat_id": chat_id, "message_id": link.message_id}, ctx=ctx)
-        if message.get("chat_id") != chat_id or message.get("id") != link.message_id:
-            solen_plugin.fail("changed", "返回的会话或消息编号不匹配，请重新选择媒体")
+        self._validate_located_message(chat_id, message, link, locale)
         return chat_id, message
 
     def _enforce_protected_policy(
@@ -3755,14 +3955,15 @@ class TelegramService:
         fmt = _as_dict(req.get("format"))
         expected_uid = _as_str(fmt.get("id")).strip()
         media_id = _as_str(req.get("media_id")).strip()
-        link = parse_telegram_url(raw_url, ctx, media_id, expected_uid)
+        locale = _as_str(req.get("locale")).strip()
+        link = parse_telegram_url(raw_url, ctx, media_id, expected_uid, locale=locale)
         client = self._require_ready_client(ctx)
         out_dir = Path(_as_str(req.get("dir")))
         out_name = _as_str(req.get("name"))
         if not out_name:
             solen_plugin.fail("other", "download 请求缺少输出文件名")
 
-        _, extracted, _ = self._resolve_message(client, ctx, link, media_id)
+        _, extracted, _ = self._resolve_message(client, ctx, link, media_id, locale=locale)
         if extracted.unique_id != expected_uid:
             solen_plugin.fail("changed", "远端消息关联的文件已变更，请重新解析")
 
