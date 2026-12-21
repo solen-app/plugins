@@ -1,0 +1,53 @@
+{
+  "protocol": 2,
+  "id": "gallery",
+  "min_solen_version": "0.7.2",
+  "name": "图文与播客合集",
+  "name_i18n": {
+    "zh-Hans": "图文与播客合集",
+    "zh-Hant": "圖文與播客合集",
+    "en": "Galleries & Podcasts"
+  },
+  "version": "0.1.0",
+  "description": "纯标准库解析 Wikimedia Commons 公开分类图集、标准 Podcast RSS 2.0 / Atom 与 JSON Feed 1.1 媒体合集，支持筛选核对、分页与跨批多选批量下载。",
+  "description_i18n": {
+    "zh-Hans": "纯标准库解析 Wikimedia Commons 公开分类图集、标准 Podcast RSS 2.0 / Atom 与 JSON Feed 1.1 媒体合集，支持筛选核对、分页与跨批多选批量下载。",
+    "zh-Hant": "純標準庫解析 Wikimedia Commons 公開分類圖集、標準 Podcast RSS 2.0 / Atom 與 JSON Feed 1.1 媒體合集，支援篩選核對、分頁與跨批多選批次下載。",
+    "en": "Zero-dependency connector for Wikimedia Commons public categories, standard Podcast RSS 2.0 / Atom feeds, and JSON Feed 1.1 media collections with stable-ID filtering, pagination, and multi-batch selection."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["resolve", "browse"],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "stateless"
+  },
+  "ui": {
+    "version": 2,
+    "entries": [
+      {
+        "key": "collections",
+        "op": "browse",
+        "label": "浏览图集与播客合集",
+        "label_i18n": {
+          "zh-Hans": "浏览图集与播客合集",
+          "zh-Hant": "瀏覽圖集與播客合集",
+          "en": "Browse galleries & podcasts"
+        }
+      }
+    ]
+  },
+  "claims": [
+    {
+      "hosts": ["gallery.solen.invalid"],
+      "pattern": "^https://gallery\\.solen\\.invalid/[a-f0-9]{64}$"
+    },
+    {
+      "hosts": ["commons.wikimedia.org"],
+      "pattern": "^https?://commons\\.wikimedia\\.org/wiki/(?:Category|File):[^?#]+(?:[?#].*)?$"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+[
+  {
+    "url": "https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_astronomy",
+    "expect": "claim"
+  },
+  {
+    "url": "https://commons.wikimedia.org/wiki/File:Example.jpg",
+    "expect": "claim"
+  },
+  {
+    "url": "https://gallery.solen.invalid/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "expect": "claim"
+  },
+  {
+    "url": "https://commons.wikimedia.org/wiki/Main_Page",
+    "expect": "none"
+  },
+  {
+    "url": "https://example.com/feed.xml",
+    "expect": "none"
+  }
+]
