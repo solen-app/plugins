@@ -795,6 +795,13 @@ def test_comment_links_resolve_and_report_trilingual_errors(tmp_path: Path) -> N
         "https://t.me/missing_comment/200?comment=91": {"@type": "error", "code": 400, "message": "MESSAGE_ID_INVALID"},
     }
     fake = _make_resolve_fake()
+    channel_post = _video_message(_VideoSpec(discussion_chat_id, comment_mid, 910, unique_id="uid-post-91"))
+    channel_post["is_channel_post"] = True
+    responses["https://t.me/channel_post_fallback/91?comment=91"] = {
+        "@type": "messageLinkInfo",
+        "chat_id": discussion_chat_id,
+        "message": channel_post,
+    }
     fake.handlers["getMessageLinkInfo"] = lambda _t, req: responses.get(
         str(req.get("url") or ""), {"@type": "error", "code": 400, "message": "MESSAGE NOT FOUND"}
     )
@@ -821,6 +828,11 @@ def test_comment_links_resolve_and_report_trilingual_errors(tmp_path: Path) -> N
         err4 = _obj(pipe.recv_terminal(4)[0]["error"])
         assert err4["kind"] == "unavailable"
         assert "Comment message not found" in str(err4["message"])
+
+        pipe.send({"id": 5, "op": "resolve", "url": "https://t.me/channel_post_fallback/91?comment=91", "locale": "en"})
+        err5 = _obj(pipe.recv_terminal(5)[0]["error"])
+        assert err5["kind"] == "unavailable"
+        assert "Comment message not found" in str(err5["message"])
     finally:
         pipe.close()
 
@@ -834,6 +846,7 @@ def test_topic_links_resolve_and_report_trilingual_errors(tmp_path: Path) -> Non
         "https://t.me/c/777/15/42": {"@type": "messageLinkInfo", "chat_id": forum_chat_id, "message": topic_msg},
         "https://t.me/c/777/99/42": {"@type": "messageLinkInfo", "chat_id": forum_chat_id, "message": topic_msg},
         "https://t.me/forum_private/15/42": {"@type": "error", "code": 400, "message": "USER_NOT_PARTICIPANT"},
+        "https://t.me/forum_gone/15/42": {"@type": "error", "code": 400, "message": "Chat not found"},
     }
     fake = _make_resolve_fake()
     fake.handlers["getMessageLinkInfo"] = lambda _t, req: responses.get(
@@ -860,6 +873,11 @@ def test_topic_links_resolve_and_report_trilingual_errors(tmp_path: Path) -> Non
         err4 = _obj(pipe.recv_terminal(4)[0]["error"])
         assert (err4["kind"], err4["reason"]) == ("account_required", "forbidden")
         assert "group topic" in str(err4["message"])
+
+        pipe.send({"id": 5, "op": "resolve", "url": "https://t.me/forum_gone/15/42", "locale": "en"})
+        err5 = _obj(pipe.recv_terminal(5)[0]["error"])
+        assert err5["kind"] == "unavailable"
+        assert "Topic message not found" in str(err5["message"])
     finally:
         pipe.close()
 

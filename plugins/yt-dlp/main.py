@@ -50,6 +50,8 @@ KEYLESS = ("no key found",)
 CHALLENGE_FAILED = ("n challenge solving failed", "Signature solving failed")
 KEYCHAIN_FUNCTION = "_get_mac_keyring_password"
 KEYRING_ERRORS = ("secretstorage", "keyring", "kwallet")
+ASCII_CTRL_MIN = 32
+ASCII_DEL = 127
 
 BROWSERS: tuple[tuple[str, str], ...] = (
     ("chrome", "Chrome"),
@@ -465,28 +467,29 @@ def said(message: str) -> str:
 def build_memory_cookiejar(raw_cookies: object) -> CookieJar | None:
     """将协议中的结构化 Cookie 列表直接写入内存 `YoutubeDLCookieJar`（不落盘）。
 
-    仅在传入至少一条有效 Cookie 时返回非空罐，否则返回 `None`。
+    过滤空域名、含空白或控制字符的域名及清洗后为空的 Cookie 名称；仅写入至少 1 条有效条目时返回非空罐。
     """
     listed = [mapping(item) for item in items(raw_cookies)]
-    valid = [item for item in listed if item is not None and text(item.get("name"))]
-    if not valid:
+    if not listed:
         return None
     cookies_mod = importlib.import_module("yt_dlp.cookies")
     jar = cookies_mod.YoutubeDLCookieJar(filename=None)
-    for item in valid:
-        raw_domain = (text(item.get("domain")) or "").strip()
+    added = 0
+    for item in listed:
+        if item is None:
+            continue
+        name = (text(item.get("name")) or "").replace("\r", "").replace("\n", "").strip()
+        if not name:
+            continue
+        host = (text(item.get("domain")) or "").strip().lstrip(".")
+        if not host or any(ch.isspace() or ord(ch) < ASCII_CTRL_MIN or ord(ch) == ASCII_DEL for ch in host):
+            continue
         subdomains = bool(item.get("include_subdomains"))
-        if subdomains and raw_domain and not raw_domain.startswith("."):
-            domain = f".{raw_domain}"
-        elif not subdomains and raw_domain.startswith("."):
-            domain = raw_domain.lstrip(".")
-        else:
-            domain = raw_domain
+        domain = f".{host}" if subdomains else host
         path = text(item.get("path")) or "/"
         secure = bool(item.get("secure"))
         exp_num = number(item.get("expires"))
         expires = int(exp_num) if exp_num is not None and exp_num > 0 else None
-        name = (text(item.get("name")) or "").replace("\r", "").replace("\n", "")
         value = (text(item.get("value")) or "").replace("\r", "").replace("\n", "")
         jar.set_cookie(
             http.cookiejar.Cookie(
@@ -496,8 +499,8 @@ def build_memory_cookiejar(raw_cookies: object) -> CookieJar | None:
                 port=None,
                 port_specified=False,
                 domain=domain,
-                domain_specified=bool(domain),
-                domain_initial_dot=domain.startswith("."),
+                domain_specified=subdomains,
+                domain_initial_dot=subdomains,
                 path=path,
                 path_specified=True,
                 secure=secure,
@@ -508,7 +511,8 @@ def build_memory_cookiejar(raw_cookies: object) -> CookieJar | None:
                 rest={},
             )
         )
-    return cast("CookieJar", jar)
+        added += 1
+    return cast("CookieJar", jar) if added > 0 else None
 
 
 def parse_browser_setting(raw_setting: object, url: str) -> tuple[str, str | None] | None:

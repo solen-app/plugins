@@ -3186,7 +3186,7 @@ class TelegramService:
                     reason="forbidden",
                     account_id=ctx.account_id,
                 )
-            if mapped.kind == "unavailable":
+            if mapped.kind == "unavailable" or "CHAT NOT FOUND" in err.message.upper():
                 return solen_plugin.PluginError("unavailable", _pick_locale_message("topic_unavailable", locale))
         return mapped
 
@@ -3236,6 +3236,8 @@ class TelegramService:
             if link.comment_id is not None:
                 solen_plugin.fail("unavailable", _pick_locale_message("comment_unavailable", locale))
             solen_plugin.fail("changed", "返回的会话或消息编号不匹配，请重新选择媒体")
+        if link.comment_id is not None and message.get("is_channel_post") is True:
+            solen_plugin.fail("unavailable", _pick_locale_message("comment_unavailable", locale))
         if link.topic_id is not None and link.comment_id is None:
             topic_obj = _as_dict(message.get("topic_id"))
             if topic_obj.get("@type") == "messageTopicForum":

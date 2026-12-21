@@ -760,6 +760,36 @@ def test_request_cookies_use_memory_jar_and_skip_browser_fallback(
         jar = ytdlp_plugin.build_memory_cookiejar(cookies)
         assert jar is not None
         assert getattr(jar, "filename", "sentinel") is None
+        # 空域名、非法域名与清洗后为空的名称必须全部被过滤，绝不构造跨站 Cookie 或屏蔽回退
+        assert (
+            ytdlp_plugin.build_memory_cookiejar(
+                [
+                    {
+                        "domain": "",
+                        "include_subdomains": False,
+                        "path": "/",
+                        "secure": False,
+                        "name": "sid",
+                        "value": "x",
+                    },
+                    {
+                        "domain": ".",
+                        "include_subdomains": False,
+                        "path": "/",
+                        "secure": False,
+                        "name": "sid",
+                        "value": "x",
+                    },
+                    {"domain": "example.com", "include_subdomains": True, "path": "/", "name": "\r\n", "value": "x"},
+                ]
+            )
+            is None
+        )
+        norm_jar = ytdlp_plugin.build_memory_cookiejar(
+            [{"domain": "..example.com", "include_subdomains": True, "path": "/", "name": "sid", "value": "ok"}]
+        )
+        assert norm_jar is not None
+        assert norm_jar.get_cookie_header("https://sub.example.com/v") == "sid=ok"
 
         lines = run_session(
             [
