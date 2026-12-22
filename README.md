@@ -53,6 +53,15 @@ plugins/
 
 完整配置示例与 `index.json` 字段定义见主仓库 `PLUGINS.md` 第 7 节。
 
+## 本地开发工具链与 Agent Skill
+
+本仓库内置免宿主改动的本地插件开发工具链（`scripts/plugin_dev.py` 与 `scripts/plugin_ui_preview.py`）以及配套 Agent Skill（[solen-plugin-dev](skills/solen-plugin-dev/SKILL.md)）：
+
+- **一键脚手架**：`uv run python scripts/plugin_dev.py init <id> --dir plugins --host <domain>` 生成符合协议第 2 版、`ui.version = 2` 与三语规范的最小插件骨架。
+- **隔离热重载与脱敏日志**：`uv run python scripts/plugin_dev.py dev plugins/<id>` 在隔离临时目录运行插件，源码变更时自动热重载新代进程且不中断旧代在途传输，所有凭据与令牌字段自动脱敏。
+- **原生视图校验与预览**：`uv run python scripts/plugin_dev.py preview plugins/<id> --locale zh-Hans --html-out dist/preview.html` 对 `ui.version = 1/2` 声明式视图执行严格白名单校验并输出终端/静态 HTML 预览。
+- **确定性打包与上架自检**：`uv run python scripts/plugin_dev.py pack plugins/<id>` 校验源码树并双打确定性 `.zip`，提交 PR 前运行 `SOLEN_CORE_DIR=<solen路径> bash scripts/check.sh`。
+
 ## 许可证
 
 本仓库代码与构建脚本按 [MIT License](LICENSE) 授权；各插件运行时从 PyPI 安装的第三方依赖库遵循其各自的上游开源许可证。
