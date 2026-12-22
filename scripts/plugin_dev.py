@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import zipfile
 from dataclasses import dataclass
@@ -32,6 +36,7 @@ from registry_pack import (
     RegistryError,
     as_dict,
     as_list,
+    assert_no_binaries_or_symlinks,
     build_deterministic_zip_bytes,
     load_manifest,
     validate_manifest_compat,
@@ -44,6 +49,8 @@ if TYPE_CHECKING:
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 DEFAULT_MIN_SOLEN_VERSION = "0.7.2"
 DEFAULT_POLL_INTERVAL = 0.5
+MAX_STDERR_BYTES = 16 * 1024
+PROTOCOL_V2 = 2
 
 
 class DevToolsError(RegistryError):
@@ -441,65 +448,106 @@ class IsolatedPluginProcess:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._next_id = 1
         self._proc: subprocess.Popen[str] | None = None
+        self._stderr_chunks: list[str] = []
+        self._stderr_bytes = 0
+        self._stderr_thread: threading.Thread | None = None
         self.hello_ack: dict[str, object] = {}
         self.redacted_logs: list[str] = []
         self.active_downloads = 0
         self.draining = False
 
+    def _drain_stderr(self, pipe: io.TextIOBase) -> None:
+        while True:
+            chunk = pipe.read(1024)
+            if not chunk:
+                break
+            if self._stderr_bytes < MAX_STDERR_BYTES:
+                remain = MAX_STDERR_BYTES - self._stderr_bytes
+                piece = chunk[:remain]
+                self._stderr_chunks.append(piece)
+                self._stderr_bytes += len(piece)
+
+    def _resolve_entry_path(self, manifest: Mapping[str, object]) -> Path:
+        entry_path = (self.plugin_dir / str(manifest["entry"])).resolve()
+        if not entry_path.is_relative_to(self.plugin_dir) or not entry_path.is_file():
+            msg = f"插件入口文件路径非法或不存在：{entry_path}"
+            raise DevToolsError(msg)
+        return entry_path
+
     def start(self) -> dict[str, object]:
         """拉起隔离插件子进程并完成协议 `hello` 握手。"""
-        manifest = load_manifest(self.plugin_dir)
-        protocol, _, ui_version, _ = validate_manifest_compat(manifest)
-        entry_path = self.plugin_dir / str(manifest["entry"])
-        if not entry_path.is_file():
-            msg = f"插件入口文件不存在：{entry_path}"
-            raise DevToolsError(msg)
-
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(self.data_dir.parent),
-            "PYTHONNOUSERSITE": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": os.pathsep.join([str(self.sdk_dir), str(self.plugin_dir)]),
-        }
-        self._proc = subprocess.Popen(
-            [str(self.python_bin), "-X", "utf8", str(entry_path), "serve"],
-            cwd=self.plugin_dir,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-        )
-        hello_req: dict[str, object] = {
-            "id": 0,
-            "op": "hello",
-            "protocol": protocol,
-            "data_dir": str(self.data_dir),
-            "cache_dir": str(self.cache_dir),
-        }
         try:
-            return self._finish_start(hello_req, protocol=protocol, ui_version=ui_version)
+            manifest = load_manifest(self.plugin_dir)
+            protocol, _, ui_version, _ = validate_manifest_compat(manifest)
+            entry_path = self._resolve_entry_path(manifest)
+
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(self.data_dir.parent),
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join([str(self.sdk_dir), str(self.plugin_dir)]),
+            }
+            self._proc = subprocess.Popen(
+                [str(self.python_bin), "-X", "utf8", str(entry_path), "serve"],
+                cwd=self.plugin_dir,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                start_new_session=True,
+            )
+            if self._proc.stderr is not None:
+                self._stderr_thread = threading.Thread(
+                    target=self._drain_stderr,
+                    args=(self._proc.stderr,),
+                    daemon=True,
+                )
+                self._stderr_thread.start()
+            hello_req: dict[str, object] = {
+                "id": 0,
+                "op": "hello",
+                "protocol": protocol,
+                "data_dir": str(self.data_dir),
+                "cache_dir": str(self.cache_dir),
+            }
+            return self._finish_start(hello_req, manifest=manifest, protocol=protocol, ui_version=ui_version)
         except Exception:
             self.stop()
             raise
 
     def _finish_start(
-        self, hello_req: dict[str, object], *, protocol: int, ui_version: int | None
+        self,
+        hello_req: dict[str, object],
+        *,
+        manifest: Mapping[str, object],
+        protocol: int,
+        ui_version: int | None,
     ) -> dict[str, object]:
-        min_proto_v2 = 2
-        if protocol >= min_proto_v2:
+        if protocol >= PROTOCOL_V2:
             hello_req["ui_versions"] = [1, 2]
-            hello_req["session"] = {"mode": "stateless", "role": "default"}
+            session_cfg = as_dict(manifest.get("session")) or {}
+            mode = str(session_cfg.get("mode") or "stateless")
+            hello_req["session"] = {"mode": mode, "role": "default"}
         resp = self._send_raw(hello_req)
         ok_body = as_dict(resp.get("ok"))
         if ok_body is None:
-            self.stop()
             msg = f"插件 hello 握手失败：{redact_log_text(json.dumps(resp, ensure_ascii=False))}"
             raise DevToolsError(msg)
+        if ok_body.get("id") != manifest.get("id") or ok_body.get("version") != manifest.get("version"):
+            msg = (
+                f"hello 响应 id/version ({ok_body.get('id')!r}, {ok_body.get('version')!r}) "
+                f"与清单 ({manifest.get('id')!r}, {manifest.get('version')!r}) 不一致"
+            )
+            raise DevToolsError(msg)
+        ack_ops = {str(x) for x in as_list(ok_body.get("ops")) if isinstance(x, str)}
+        manifest_ops = {str(x) for x in as_list(manifest.get("ops")) if isinstance(x, str)}
+        if not manifest_ops.issubset(ack_ops):
+            msg = f"hello 响应 ops 未覆盖清单声明：{sorted(manifest_ops - ack_ops)}"
+            raise DevToolsError(msg)
         if ui_version is not None and ok_body.get("ui_version") != ui_version:
-            self.stop()
             msg = f"hello 返回的 ui_version={ok_body.get('ui_version')!r} 与清单 {ui_version!r} 不一致"
             raise DevToolsError(msg)
         self.hello_ack = ok_body
@@ -517,6 +565,7 @@ class IsolatedPluginProcess:
         if proc is None or proc.stdin is None or proc.stdout is None:
             msg = "插件子进程尚未启动或已关闭"
             raise DevToolsError(msg)
+        is_login = req.get("op") == "login"
         self._record_log("tx", req)
         line = json.dumps(req, ensure_ascii=True, separators=(",", ":")) + "\n"
         proc.stdin.write(line)
@@ -525,8 +574,13 @@ class IsolatedPluginProcess:
         while True:
             raw_line = proc.stdout.readline()
             if not raw_line:
-                stderr_out = proc.stderr.read() if proc.stderr is not None else ""
-                msg = f"插件子进程意外退出（退出码 {proc.poll()}）：{redact_log_text(stderr_out.strip())}"
+                if is_login:
+                    msg = f"login 会话子进程异常退出（退出码 {proc.poll()}），已按安全策略隐藏 stderr"
+                    raise DevToolsError(msg)
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=1.0)
+                stderr_out = "".join(self._stderr_chunks).strip()
+                msg = f"插件子进程意外退出（退出码 {proc.poll()}）：{redact_log_text(stderr_out)}"
                 raise DevToolsError(msg)
             msg_obj = as_dict(json.loads(raw_line))
             if msg_obj is None:
@@ -541,24 +595,51 @@ class IsolatedPluginProcess:
         serialized = redact_log_text(json.dumps(safe, ensure_ascii=False))
         self.redacted_logs.append(f"[gen={self.generation} {direction}] {serialized}")
 
+    def _terminate_proc(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+        if proc.stdin is not None:
+            try:
+                shutdown_msg = json.dumps({"id": self._next_id, "op": "shutdown"}) + "\n"
+                proc.stdin.write(shutdown_msg)
+                proc.stdin.flush()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                self._kill_process_group(proc)
+        else:
+            self._kill_process_group(proc)
+
+    @staticmethod
+    def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=3)
+
     def stop(self) -> None:
-        """优雅发送 `shutdown` 并在超时后终止进程组、清理隔离临时目录。"""
+        """优雅发送 `shutdown` 并在超时后终止进程组、关闭全部管道并清理隔离临时目录。"""
         proc = self._proc
         self._proc = None
-        if proc is not None:
-            if proc.poll() is None and proc.stdin is not None:
+        try:
+            if proc is not None:
                 try:
-                    shutdown_msg = json.dumps({"id": self._next_id, "op": "shutdown"}) + "\n"
-                    proc.stdin.write(shutdown_msg)
-                    proc.stdin.flush()
-                    proc.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired):
-                    proc.kill()
-                    proc.wait(timeout=3)
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
-        self._tmp.cleanup()
+                    self._terminate_proc(proc)
+                finally:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+                    if self._stderr_thread is not None:
+                        self._stderr_thread.join(timeout=1.0)
+                        self._stderr_thread = None
+        finally:
+            self._tmp.cleanup()
 
 
 class HotReloadSupervisor:
@@ -571,6 +652,7 @@ class HotReloadSupervisor:
         self.python_bin = python_bin
         self._generation = 0
         self._fingerprint = ""
+        self._failed_fingerprint: str | None = None
         self.active: IsolatedPluginProcess | None = None
         self.draining: list[IsolatedPluginProcess] = []
         self.events: list[str] = []
@@ -604,9 +686,9 @@ class HotReloadSupervisor:
         self._reap_drained()
 
     def poll_reload(self) -> bool:
-        """检测源码变化并尝试热重载：成功切换新代（保留在途旧代直到排干），失败保留旧代。"""
+        """检测源码变化并尝试热重载：成功切换新代（保留在途旧代直到排干），失败保留旧代且不重复空转。"""
         current_fp = compute_plugin_fingerprint(self.plugin_dir)
-        if current_fp == self._fingerprint:
+        if current_fp in (self._fingerprint, self._failed_fingerprint):
             self._reap_drained()
             return False
 
@@ -621,6 +703,7 @@ class HotReloadSupervisor:
             candidate.start()
         except (RegistryError, OSError, json.JSONDecodeError) as err:
             candidate.stop()
+            self._failed_fingerprint = current_fp
             self.events.append(f"热重载 gen={next_gen} 失败，保留当前健康代：{redact_log_text(str(err))}")
             return False
 
@@ -628,6 +711,7 @@ class HotReloadSupervisor:
         self.active = candidate
         self._generation = next_gen
         self._fingerprint = current_fp
+        self._failed_fingerprint = None
         if old is not None:
             old.draining = True
             if old.active_downloads > 0:
@@ -696,20 +780,50 @@ def pack_plugin_local(plugin_dir: Path, out_dir: Path, *, channel: str = "stable
     return zip_path, digest
 
 
+def _validate_plugin_id_path(install_root: Path, plugin_id: str) -> Path:
+    if not PLUGIN_ID_RE.match(plugin_id):
+        msg = f"非法的插件编号：{plugin_id!r}"
+        raise DevToolsError(msg)
+    root_resolved = install_root.resolve()
+    plugin_root = (root_resolved / plugin_id).resolve()
+    if not plugin_root.is_relative_to(root_resolved) or plugin_root == root_resolved:
+        msg = f"插件目录越出隔离根目录：{plugin_id!r}"
+        raise DevToolsError(msg)
+    return plugin_root
+
+
 def _extract_zip_safely(zip_bytes: bytes, dest_dir: Path) -> dict[str, object]:
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
     with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
         for member in zf.infolist():
+            mode = member.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                msg = f"插件包禁止包含符号链接条目：{member.filename!r}"
+                raise DevToolsError(msg)
             name = member.filename
-            parts = name.split("/")
-            if name.startswith("/") or "\\" in name or any(seg in ("", ".", "..") for seg in parts):
+            if member.is_dir():
+                clean = name.rstrip("/")
+                parts = clean.split("/") if clean else []
+                if not parts:
+                    continue
+            else:
+                parts = name.split("/")
+            if name.startswith("/") or "\\" in name or any(seg in ("", ".", "..") or ":" in seg for seg in parts):
                 msg = f"插件包包含非法路径条目：{name!r}"
                 raise DevToolsError(msg)
-            target = dest_dir.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(member))
+            target = dest_dir.joinpath(*parts).resolve()
+            if not target.is_relative_to(dest_resolved) or target == dest_resolved:
+                msg = f"插件包条目越出解压目录：{name!r}"
+                raise DevToolsError(msg)
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(member))
+    assert_no_binaries_or_symlinks(dest_dir)
     return load_manifest(dest_dir)
 
 
@@ -722,51 +836,63 @@ def install_or_upgrade_local(zip_path: Path, install_root: Path) -> LocalInstall
     digest = hashlib.sha256(zip_bytes).hexdigest()
 
     staging = install_root / ".staging"
-    manifest = _extract_zip_safely(zip_bytes, staging)
-    validate_manifest_compat(manifest)
-    plugin_id = str(manifest["id"])
-    version = str(manifest["version"])
+    try:
+        manifest = _extract_zip_safely(zip_bytes, staging)
+        validate_manifest_compat(manifest)
+        plugin_id = str(manifest.get("id") or "")
+        version = str(manifest.get("version") or "")
+        plugin_root = _validate_plugin_id_path(install_root, plugin_id)
 
-    plugin_root = install_root / plugin_id
-    current_dir = plugin_root / "current"
-    backup_dir = plugin_root / "previous"
-    state_file = plugin_root / "state.json"
+        current_dir = plugin_root / "current"
+        backup_dir = plugin_root / "previous"
+        state_file = plugin_root / "state.json"
 
-    previous_version: str | None = None
-    if current_dir.is_dir():
-        old_manifest = load_manifest(current_dir)
-        previous_version = str(old_manifest.get("version") or "")
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        current_dir.rename(backup_dir)
-        (plugin_root / "previous.meta.json").write_text(
-            state_file.read_text(encoding="utf-8")
-            if state_file.is_file()
-            else json.dumps({"version": previous_version}),
-            encoding="utf-8",
+        previous_version: str | None = None
+        moved_current = False
+        plugin_root.mkdir(parents=True, exist_ok=True)
+        try:
+            if current_dir.is_dir():
+                old_manifest = load_manifest(current_dir)
+                previous_version = str(old_manifest.get("version") or "")
+                prev_meta_text = (
+                    state_file.read_text(encoding="utf-8")
+                    if state_file.is_file()
+                    else json.dumps({"version": previous_version})
+                )
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                current_dir.rename(backup_dir)
+                moved_current = True
+                (plugin_root / "previous.meta.json").write_text(prev_meta_text, encoding="utf-8")
+
+            staging.rename(current_dir)
+        except Exception:
+            if moved_current and backup_dir.is_dir() and not current_dir.exists():
+                backup_dir.rename(current_dir)
+            raise
+
+        state_payload = {
+            "plugin_id": plugin_id,
+            "version": version,
+            "sha256": digest,
+            "previous_version": previous_version,
+        }
+        state_file.write_text(json.dumps(state_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return LocalInstallRecord(
+            plugin_id=plugin_id,
+            version=version,
+            sha256=digest,
+            install_dir=current_dir,
+            previous_version=previous_version,
         )
-
-    plugin_root.mkdir(parents=True, exist_ok=True)
-    staging.rename(current_dir)
-    state_payload = {
-        "plugin_id": plugin_id,
-        "version": version,
-        "sha256": digest,
-        "previous_version": previous_version,
-    }
-    state_file.write_text(json.dumps(state_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return LocalInstallRecord(
-        plugin_id=plugin_id,
-        version=version,
-        sha256=digest,
-        install_dir=current_dir,
-        previous_version=previous_version,
-    )
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def rollback_local_install(install_root: Path, plugin_id: str) -> LocalInstallRecord:
     """将隔离安装目录中的插件原子回退至升级前保留的上一版本快照。"""
-    plugin_root = install_root / plugin_id
+    plugin_root = _validate_plugin_id_path(install_root, plugin_id)
     current_dir = plugin_root / "current"
     backup_dir = plugin_root / "previous"
     prev_meta_path = plugin_root / "previous.meta.json"
@@ -774,16 +900,26 @@ def rollback_local_install(install_root: Path, plugin_id: str) -> LocalInstallRe
         msg = f"插件 {plugin_id} 没有可回退的上一版本快照"
         raise DevToolsError(msg)
 
+    # 先校验快照清单合法，防止切入损坏快照
+    restored_manifest = load_manifest(backup_dir)
+    validate_manifest_compat(restored_manifest)
+    restored_ver = str(restored_manifest["version"])
+
     rolled_back_dir = plugin_root / ".rolled_back"
     if rolled_back_dir.exists():
         shutil.rmtree(rolled_back_dir)
-    if current_dir.is_dir():
-        current_dir.rename(rolled_back_dir)
-    backup_dir.rename(current_dir)
+    moved_current = False
+    try:
+        if current_dir.is_dir():
+            current_dir.rename(rolled_back_dir)
+            moved_current = True
+        backup_dir.rename(current_dir)
+    except Exception:
+        if moved_current and rolled_back_dir.is_dir() and not current_dir.exists():
+            rolled_back_dir.rename(current_dir)
+        raise
     shutil.rmtree(rolled_back_dir, ignore_errors=True)
 
-    restored_manifest = load_manifest(current_dir)
-    restored_ver = str(restored_manifest["version"])
     prev_meta = as_dict(json.loads(prev_meta_path.read_text(encoding="utf-8"))) if prev_meta_path.is_file() else {}
     restored_sha = str((prev_meta or {}).get("sha256") or "")
     prev_meta_path.unlink(missing_ok=True)

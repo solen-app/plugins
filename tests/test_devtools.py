@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
 
 from plugin_dev import (
+    DevToolsError,
     HotReloadSupervisor,
     IsolatedPluginProcess,
     ScaffoldOptions,
@@ -247,7 +249,7 @@ def test_ui_v2_validator_rejects_protocol_violations_and_redacts_secrets() -> No
         validate_ui_view(nav_with_more, op="browse", ui_version=2)
 
     # 3. 动作 send 引用不存在的键被拒绝
-    with pytest.raises(UiValidationError, match="不存在的输入键"):
+    with pytest.raises(UiValidationError, match="不存在或不可由按钮提交的输入键"):
         validate_ui_view(
             {
                 "rev": 1,
@@ -289,3 +291,88 @@ def test_devtools_cli_smoke(tmp_path: Path) -> None:
     assert rc_dev == 0
     rc_pack = devtools_main(["pack", str(pdir), "--out-dir", str(tmp_path / "out")])
     assert rc_pack == 0
+
+
+def test_security_boundaries_path_traversal_login_redaction_and_strict_ui(tmp_path: Path) -> None:
+    # 1. 恶意 plugin.json id 路径穿越与非法 rollback 参数必须硬拒绝
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr(
+            "plugin.json",
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "id": "../../victim",
+                    "name": "Evil",
+                    "version": "1.0.0",
+                    "entry": "main.py",
+                    "ops": ["resolve"],
+                }
+            ),
+        )
+        zf.writestr("main.py", "print('x')\n")
+    with pytest.raises(DevToolsError, match="非法的插件编号"):
+        install_or_upgrade_local(evil_zip, tmp_path / "install")
+    assert not (tmp_path / "install" / ".staging").exists()
+
+    with pytest.raises(DevToolsError, match="非法的插件编号"):
+        rollback_local_install(tmp_path / "install", "../victim")
+
+    # 2. login 任意自定义字段名（如 two_fa / pwd）与非字符串敏感值、转义引号均彻底脱敏
+    login_payload = {"op": "login", "event": "submit", "values": {"two_fa": "998877", "pwd": "MySecret123"}}
+    safe_login = json.dumps(redact_payload(login_payload))
+    assert "998877" not in safe_login
+    assert "MySecret123" not in safe_login
+    assert "123456" not in json.dumps(redact_payload({"otp": [123456]}))
+    assert "cd" not in redact_log_text(r'{"password":"ab\"cd"}')
+
+    # 3. ui.version=2 严格白名单：拒绝 login 返回 navigation、空 blocks、navigation 非开头
+    with pytest.raises(UiValidationError, match="仅在 browse 操作"):
+        validate_ui_view(
+            {
+                "rev": 1,
+                "title": "非法导航",
+                "blocks": [
+                    {
+                        "type": "navigation",
+                        "key": "nav",
+                        "label": "栏",
+                        "action": "pick",
+                        "items": [{"id": "a", "title": "A"}],
+                        "value": "a",
+                    }
+                ],
+                "actions": [],
+            },
+            op="login",
+            ui_version=2,
+        )
+    empty_blocks_view: dict[str, object] = {
+        "rev": 1,
+        "title": "空块",
+        "blocks": [],
+        "actions": [{"id": "go", "label": "确定", "send": []}],
+    }
+    with pytest.raises(UiValidationError, match=r"1\.\.=16"):
+        validate_ui_view(empty_blocks_view, op="browse", ui_version=2)
+    with pytest.raises(UiValidationError, match="连续位于 blocks 开头"):
+        validate_ui_view(
+            {
+                "rev": 1,
+                "title": "顺序错",
+                "blocks": [
+                    {"type": "note", "text": "先放说明"},
+                    {
+                        "type": "navigation",
+                        "key": "nav",
+                        "label": "栏",
+                        "action": "pick",
+                        "items": [{"id": "a", "title": "A"}],
+                        "value": "a",
+                    },
+                ],
+                "actions": [],
+            },
+            op="browse",
+            ui_version=2,
+        )

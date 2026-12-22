@@ -41,13 +41,27 @@ _NAV_ALLOWED_KEYS: frozenset[str] = frozenset(
 )
 _MULTI_LIST_ALLOWED_KEYS: frozenset[str] = frozenset({"type", "key", "label", "label_i18n", "items", "value", "more"})
 _QR_ALLOWED_KEYS: frozenset[str] = frozenset({"type", "payload", "expires_in", "poll_ms", "caption", "caption_i18n"})
+_LIST_ITEM_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"id", "title", "title_i18n", "detail", "detail_i18n", "avatar_jpeg", "avatar_pending", "caption"}
+)
+_ENUM_OPTION_ALLOWED_KEYS: frozenset[str] = frozenset({"value", "label", "label_i18n"})
+_FIELD_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "text": frozenset({"type", "key", "label", "label_i18n", "placeholder", "placeholder_i18n", "value", "required"}),
+    "bool": frozenset({"type", "key", "label", "label_i18n", "value", "required"}),
+    "enum": frozenset({"type", "key", "label", "label_i18n", "options", "value", "required", "on_change"}),
+    "otp": frozenset({"type", "key", "label", "label_i18n", "length", "required"}),
+    "password": frozenset({"type", "key", "label", "label_i18n", "placeholder", "placeholder_i18n", "required"}),
+}
 
 _SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
     {
         "password",
         "passwd",
+        "pwd",
         "otp",
         "code",
+        "pin",
+        "two_fa",
         "token",
         "access_token",
         "refresh_token",
@@ -69,8 +83,17 @@ _SENSITIVE_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s\"',;]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
     (
-        re.compile(r'(?i)("(?:password|otp|token|access_token|refresh_token|secret|api_key|cookie)"\s*:\s*")[^"]*(")'),
+        re.compile(
+            r'(?i)("(?:password|passwd|pwd|otp|token|access_token|refresh_token|secret|client_secret|api_key|private_key|session_id|cookie)"\s*:\s*")'
+            r'(?:\\.|[^"\\])*(")'
+        ),
         r"\1[REDACTED]\2",
+    ),
+    (
+        re.compile(
+            r"(?i)\b((?:password|passwd|pwd|otp|token|access_token|refresh_token|secret|client_secret|api_key|session_id)\s*=\s*)[^\s&;\"']+"
+        ),
+        r"\1[REDACTED]",
     ),
     (re.compile(r"(?i)\b(ghp_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|hf_[A-Za-z0-9]{12,})\b"), "[REDACTED]"),
 )
@@ -102,6 +125,12 @@ def _require_list(raw: object, what: str) -> list[object]:
     return items
 
 
+def _check_optional_bool(mapping: Mapping[str, object], key: str, what: str) -> None:
+    if key in mapping and not isinstance(mapping[key], bool):
+        msg = f"{what}.{key} 须为布尔值，实得 {mapping[key]!r}"
+        raise UiValidationError(msg)
+
+
 def redact_log_text(text: str) -> str:
     """对调试控制台输出文本中的凭据、令牌、Cookie 与密码字段执行自动脱敏。"""
     redacted = text
@@ -110,32 +139,37 @@ def redact_log_text(text: str) -> str:
     return redacted
 
 
+def _redact_all_values(value: object) -> object:
+    """将对象下全部叶子标量替换为 `[REDACTED]`（用于 `login` 提交值整体脱敏）。"""
+    mapping = as_dict(value)
+    if mapping is not None:
+        return {k: _redact_all_values(v) for k, v in mapping.items()}
+    items = as_list(value)
+    if isinstance(value, list):
+        return [_redact_all_values(item) for item in items]
+    return "[REDACTED]"
+
+
 def redact_payload(value: object, *, parent_key: str = "") -> object:
-    """递归脱敏 JSON 协议消息中的敏感字段（密码、验证码、Token、Cookie、二维码 payload）。"""
+    """递归脱敏 JSON 协议消息中的敏感字段（密码、验证码、Token、Cookie、二维码 payload 与 login 提交值）。"""
     lower_parent = parent_key.strip().lower()
-    if lower_parent in _SENSITIVE_FIELD_KEYS and isinstance(value, str):
-        return "[REDACTED]"
     mapping = as_dict(value)
     if mapping is not None:
         is_qr_block = mapping.get("type") == "qr"
+        is_login_msg = mapping.get("op") == "login"
         out: dict[str, object] = {}
         for k, v in mapping.items():
             lk = k.strip().lower()
-            if lk in _SENSITIVE_FIELD_KEYS and (lk != "payload" or is_qr_block):
-                nested_list = as_list(v)
-                nested_dict = as_dict(v)
-                if nested_dict is not None:
-                    out[k] = redact_payload(nested_dict, parent_key=k)
-                elif isinstance(v, list):
-                    out[k] = redact_payload(nested_list, parent_key=k)
-                else:
-                    out[k] = "[REDACTED]"
+            if (is_login_msg and lk == "values") or (lk in _SENSITIVE_FIELD_KEYS and (lk != "payload" or is_qr_block)):
+                out[k] = _redact_all_values(v)
             else:
                 out[k] = redact_payload(v, parent_key=k)
         return out
     items = as_list(value)
     if isinstance(value, list):
         return [redact_payload(item, parent_key=parent_key) for item in items]
+    if lower_parent in _SENSITIVE_FIELD_KEYS:
+        return "[REDACTED]"
     if isinstance(value, str):
         return redact_log_text(value)
     return value
@@ -205,6 +239,10 @@ def _check_list_items(raw_items: object, what: str, *, allow_empty: bool) -> set
         if item is None:
             msg = f"{what}[{idx}] 须为 JSON 对象"
             raise UiValidationError(msg)
+        unknown = set(item) - _LIST_ITEM_ALLOWED_KEYS
+        if unknown:
+            msg = f"{what}[{idx}] 包含未知字段：{sorted(unknown)}"
+            raise UiValidationError(msg)
         item_id = _check_single_line(item.get("id"), f"{what}[{idx}].id", max_len=MAX_LIST_ITEM_ID_LEN)
         if item_id in ids:
             msg = f"{what} 中条目 id 重复：{item_id!r}"
@@ -215,10 +253,18 @@ def _check_list_items(raw_items: object, what: str, *, allow_empty: bool) -> set
         if "detail" in item and item["detail"] is not None:
             _check_single_line(item["detail"], f"{what}[{idx}].detail")
         _check_i18n_map(item.get("detail_i18n"), f"{what}[{idx}].detail_i18n")
+        _check_optional_bool(item, "avatar_pending", f"{what}[{idx}]")
     return ids
 
 
-def _validate_action(raw: object, what: str, known_inputs: set[str], seen_ids: set[str]) -> str:
+def _validate_action(
+    raw: object,
+    what: str,
+    sendable_inputs: set[str],
+    seen_ids: set[str],
+    *,
+    require_empty_send: bool = False,
+) -> str:
     action = as_dict(raw)
     if action is None:
         msg = f"{what} 须为 JSON 对象"
@@ -235,6 +281,9 @@ def _validate_action(raw: object, what: str, known_inputs: set[str], seen_ids: s
     _check_single_line(action.get("label"), f"{what}.label")
     _check_i18n_map(action.get("label_i18n"), f"{what}.label_i18n")
     send_items = _require_list(action.get("send"), f"{what}.send")
+    if require_empty_send and send_items:
+        msg = f"{what}.send 必须为空数组"
+        raise UiValidationError(msg)
     seen_send: set[str] = set()
     for field_key in send_items:
         if not isinstance(field_key, str):
@@ -243,8 +292,8 @@ def _validate_action(raw: object, what: str, known_inputs: set[str], seen_ids: s
         if field_key in seen_send:
             msg = f"{what}.send 包含重复键：{field_key!r}"
             raise UiValidationError(msg)
-        if field_key not in known_inputs:
-            msg = f"{what}.send 引用了当前视图不存在的输入键：{field_key!r}"
+        if field_key not in sendable_inputs:
+            msg = f"{what}.send 引用了当前视图不存在或不可由按钮提交的输入键：{field_key!r}"
             raise UiValidationError(msg)
         seen_send.add(field_key)
     return act_id
@@ -256,13 +305,21 @@ def _validate_enum_field(field: Mapping[str, object], fkey: str) -> None:
         msg = f"enum 字段 {fkey} 的 options 数量须在 1..={MAX_CHOICE_ITEMS}"
         raise UiValidationError(msg)
     valid_vals: set[str] = set()
-    for opt_raw in opts:
+    for idx, opt_raw in enumerate(opts):
         opt = as_dict(opt_raw)
         if opt is None:
             msg = f"enum 字段 {fkey} 的选项须为 JSON 对象"
             raise UiValidationError(msg)
-        val = _check_single_line(opt.get("value"), f"enum[{fkey}].options[].value")
-        _check_single_line(opt.get("label"), f"enum[{fkey}].options[].label")
+        unknown = set(opt) - _ENUM_OPTION_ALLOWED_KEYS
+        if unknown:
+            msg = f"enum[{fkey}].options[{idx}] 包含未知字段：{sorted(unknown)}"
+            raise UiValidationError(msg)
+        val = _check_single_line(opt.get("value"), f"enum[{fkey}].options[{idx}].value")
+        if val in valid_vals:
+            msg = f"enum 字段 {fkey} 的 options 包含重复 value：{val!r}"
+            raise UiValidationError(msg)
+        _check_single_line(opt.get("label"), f"enum[{fkey}].options[{idx}].label")
+        _check_i18n_map(opt.get("label_i18n"), f"enum[{fkey}].options[{idx}].label_i18n")
         valid_vals.add(val)
     cur_val = field.get("value")
     if not isinstance(cur_val, str) or cur_val not in valid_vals:
@@ -270,22 +327,10 @@ def _validate_enum_field(field: Mapping[str, object], fkey: str) -> None:
         raise UiValidationError(msg)
 
 
-def _validate_form_field(raw: object, idx: int, state: _BlockScanState) -> None:
-    field = as_dict(raw)
-    if field is None:
-        msg = f"form.fields[{idx}] 须为 JSON 对象"
-        raise UiValidationError(msg)
-    ftype = field.get("type")
-    fkey = _register_input_key(field.get("key"), f"form.fields[{idx}].key", state)
-    _check_single_line(field.get("label"), f"form.fields[{idx}].label")
-    _check_i18n_map(field.get("label_i18n"), f"form.fields[{idx}].label_i18n")
-
+def _validate_field_value(field: Mapping[str, object], ftype: str, fkey: str, idx: int, op: str) -> None:
     if ftype in ("otp", "password"):
-        if state.op != "login":
-            msg = f"仅 login 操作允许使用 {ftype} 控件，当前操作为 {state.op!r}"
-            raise UiValidationError(msg)
-        if "value" in field:
-            msg = f"敏感控件 {ftype}（{fkey}）禁止携带初值 value"
+        if op != "login":
+            msg = f"仅 login 操作允许使用 {ftype} 控件，当前操作为 {op!r}"
             raise UiValidationError(msg)
     elif ftype == "text":
         _check_single_line(field.get("value"), f"form.fields[{idx}].value", allow_empty=True, max_len=MAX_MULTILINE_LEN)
@@ -295,9 +340,29 @@ def _validate_form_field(raw: object, idx: int, state: _BlockScanState) -> None:
             raise UiValidationError(msg)
     elif ftype == "enum":
         _validate_enum_field(field, fkey)
-    else:
+
+
+def _validate_form_field(raw: object, idx: int, state: _BlockScanState) -> None:
+    field = as_dict(raw)
+    if field is None:
+        msg = f"form.fields[{idx}] 须为 JSON 对象"
+        raise UiValidationError(msg)
+    ftype = field.get("type")
+    if not isinstance(ftype, str) or ftype not in _FIELD_ALLOWED_KEYS:
         msg = f"未知表单控件类型：{ftype!r}"
         raise UiValidationError(msg)
+    if ftype in ("otp", "password") and "value" in field:
+        msg = f"敏感控件 {ftype} 禁止携带初值 value"
+        raise UiValidationError(msg)
+    unknown = set(field) - _FIELD_ALLOWED_KEYS[ftype]
+    if unknown:
+        msg = f"form.fields[{idx}]（{ftype}）包含未知字段：{sorted(unknown)}"
+        raise UiValidationError(msg)
+    _check_optional_bool(field, "required", f"form.fields[{idx}]")
+    fkey = _register_input_key(field.get("key"), f"form.fields[{idx}].key", state, sendable=True)
+    _check_single_line(field.get("label"), f"form.fields[{idx}].label")
+    _check_i18n_map(field.get("label_i18n"), f"form.fields[{idx}].label_i18n")
+    _validate_field_value(field, ftype, fkey, idx, state.op)
 
 
 @dataclass
@@ -306,17 +371,22 @@ class _BlockScanState:
     ui_version: int
     input_keys: list[str]
     seen_inputs: set[str]
+    sendable_inputs: set[str]
+    nav_action_ids: set[str]
     nav_count: int = 0
+    seen_non_nav: bool = False
     qr_count: int = 0
 
 
-def _register_input_key(raw_key: object, what: str, state: _BlockScanState) -> str:
+def _register_input_key(raw_key: object, what: str, state: _BlockScanState, *, sendable: bool) -> str:
     key = _check_ui_key(raw_key, what)
     if key in state.seen_inputs:
         msg = f"输入键重复：{key!r}"
         raise UiValidationError(msg)
     state.seen_inputs.add(key)
     state.input_keys.append(key)
+    if sendable:
+        state.sendable_inputs.add(key)
     return key
 
 
@@ -350,8 +420,9 @@ def _validate_list_block(block: Mapping[str, object], state: _BlockScanState) ->
     if unknown:
         msg = f"list 块包含未知字段：{sorted(unknown)}"
         raise UiValidationError(msg)
-    key = _register_input_key(block.get("key"), "list.key", state)
+    key = _register_input_key(block.get("key"), "list.key", state, sendable=True)
     _check_single_line(block.get("label"), "list.label")
+    _check_i18n_map(block.get("label_i18n"), "list.label_i18n")
     item_ids = _check_list_items(block.get("items"), f"list[{key}].items", allow_empty=False)
     val = block.get("value")
     if not isinstance(val, str) or val not in item_ids:
@@ -359,9 +430,23 @@ def _validate_list_block(block: Mapping[str, object], state: _BlockScanState) ->
         raise UiValidationError(msg)
 
 
+def _check_navigation_flags(block: Mapping[str, object], key: str, nav_index: int) -> None:
+    for flag in ("pending", "more", "reuse"):
+        _check_optional_bool(block, flag, f"navigation[{key}]")
+    if nav_index == 0 and ("more" in block or "reuse" in block):
+        msg = "第一栏 navigation 禁止声明 more 或 reuse"
+        raise UiValidationError(msg)
+    if nav_index > 0 and "pending" in block:
+        msg = "仅第一栏 navigation 允许声明 pending"
+        raise UiValidationError(msg)
+
+
 def _validate_navigation_block(block: Mapping[str, object], state: _BlockScanState) -> None:
-    if state.ui_version < UI_VERSION_2:
-        msg = "navigation 块仅在 ui.version >= 2 中可用"
+    if state.op != "browse" or state.ui_version < UI_VERSION_2:
+        msg = "navigation 块仅在 browse 操作且 ui.version >= 2 中可用"
+        raise UiValidationError(msg)
+    if state.seen_non_nav:
+        msg = "navigation 块必须连续位于 blocks 开头"
         raise UiValidationError(msg)
     unknown = set(block) - _NAV_ALLOWED_KEYS
     if unknown:
@@ -372,18 +457,18 @@ def _validate_navigation_block(block: Mapping[str, object], state: _BlockScanSta
     if state.nav_count > MAX_NAVIGATION_BLOCKS:
         msg = f"navigation 块最多允许 {MAX_NAVIGATION_BLOCKS} 栏"
         raise UiValidationError(msg)
-    key = _register_input_key(block.get("key"), "navigation.key", state)
+    key = _register_input_key(block.get("key"), "navigation.key", state, sendable=False)
     _check_single_line(block.get("label"), "navigation.label")
-    _check_ui_key(block.get("action"), "navigation.action")
-    if nav_index == 0 and ("more" in block or "reuse" in block):
-        msg = "第一栏 navigation 禁止声明 more 或 reuse"
+    _check_i18n_map(block.get("label_i18n"), "navigation.label_i18n")
+    nav_action = _check_ui_key(block.get("action"), "navigation.action")
+    if nav_action in state.nav_action_ids:
+        msg = f"navigation.action 重复：{nav_action!r}"
         raise UiValidationError(msg)
-    if nav_index > 0 and "pending" in block:
-        msg = "仅第一栏 navigation 允许声明 pending"
-        raise UiValidationError(msg)
+    state.nav_action_ids.add(nav_action)
+    _check_navigation_flags(block, key, nav_index)
     item_ids = _check_list_items(block.get("items"), f"navigation[{key}].items", allow_empty=True)
     val = block.get("value")
-    if val is not None and (not isinstance(val, str) or (item_ids and val not in item_ids)):
+    if val is not None and (not isinstance(val, str) or val not in item_ids):
         msg = f"navigation[{key}].value {val!r} 未命中 items"
         raise UiValidationError(msg)
     tools = _require_list(block.get("tools", []), f"navigation[{key}].tools")
@@ -393,21 +478,29 @@ def _validate_navigation_block(block: Mapping[str, object], state: _BlockScanSta
 
 
 def _validate_multi_list_block(block: Mapping[str, object], state: _BlockScanState) -> None:
-    if state.ui_version < UI_VERSION_2:
-        msg = "multi_list 块仅在 ui.version >= 2 中可用"
+    if state.op != "browse" or state.ui_version < UI_VERSION_2:
+        msg = "multi_list 块仅在 browse 操作且 ui.version >= 2 中可用"
         raise UiValidationError(msg)
     unknown = set(block) - _MULTI_LIST_ALLOWED_KEYS
     if unknown:
         msg = f"multi_list 块包含未知字段：{sorted(unknown)}"
         raise UiValidationError(msg)
-    key = _register_input_key(block.get("key"), "multi_list.key", state)
+    key = _register_input_key(block.get("key"), "multi_list.key", state, sendable=True)
     _check_single_line(block.get("label"), "multi_list.label")
-    item_ids = _check_list_items(block.get("items"), f"multi_list[{key}].items", allow_empty=True)
+    _check_i18n_map(block.get("label_i18n"), "multi_list.label_i18n")
+    _check_optional_bool(block, "more", f"multi_list[{key}]")
+    allow_empty = "more" in block
+    item_ids = _check_list_items(block.get("items"), f"multi_list[{key}].items", allow_empty=allow_empty)
     selected_items = _require_list(block.get("value"), f"multi_list[{key}].value")
+    seen_selected: set[str] = set()
     for selected in selected_items:
         if not isinstance(selected, str) or selected not in item_ids:
             msg = f"multi_list[{key}].value 包含未命中 items 的条目：{selected!r}"
             raise UiValidationError(msg)
+        if selected in seen_selected:
+            msg = f"multi_list[{key}].value 包含重复条目：{selected!r}"
+            raise UiValidationError(msg)
+        seen_selected.add(selected)
 
 
 def _validate_qr_block(block: Mapping[str, object], state: _BlockScanState) -> None:
@@ -422,10 +515,10 @@ def _validate_qr_block(block: Mapping[str, object], state: _BlockScanState) -> N
     if state.qr_count > 1:
         msg = "同一视图最多包含 1 个 qr 块"
         raise UiValidationError(msg)
-    payload = block.get("payload")
-    if not isinstance(payload, str) or not payload or len(payload.encode("utf-8")) > MAX_QR_PAYLOAD_BYTES:
-        msg = f"qr.payload 须为 1..={MAX_QR_PAYLOAD_BYTES} 字节非空字符串"
-        raise UiValidationError(msg)
+    _check_single_line(block.get("payload"), "qr.payload", max_len=MAX_QR_PAYLOAD_BYTES)
+    if "caption" in block and block["caption"] is not None:
+        _check_multiline(block["caption"], "qr.caption")
+    _check_i18n_map(block.get("caption_i18n"), "qr.caption_i18n")
     exp = block.get("expires_in")
     if isinstance(exp, bool) or not isinstance(exp, int) or not (MIN_QR_EXPIRES_SECS <= exp <= MAX_QR_EXPIRES_SECS):
         msg = f"qr.expires_in 须为 {MIN_QR_EXPIRES_SECS}..={MAX_QR_EXPIRES_SECS} 的整数"
@@ -442,14 +535,16 @@ def _validate_single_block(raw_block: object, idx: int, state: _BlockScanState) 
         msg = f"blocks[{idx}] 须为 JSON 对象"
         raise UiValidationError(msg)
     btype = block.get("type")
+    if btype == "navigation":
+        _validate_navigation_block(block, state)
+        return
+    state.seen_non_nav = True
     if btype == "note":
         _validate_note_block(block, idx)
     elif btype == "form":
         _validate_form_block(block, idx, state)
     elif btype == "list":
         _validate_list_block(block, state)
-    elif btype == "navigation":
-        _validate_navigation_block(block, state)
     elif btype == "multi_list":
         _validate_multi_list_block(block, state)
     elif btype == "qr":
@@ -467,16 +562,22 @@ def _validate_all_actions(
     if not actions and state.qr_count == 0 and state.nav_count == 0:
         msg = "不含 qr 或 navigation 的视图至少须提供 1 个动作按钮"
         raise UiValidationError(msg)
-    seen_action_ids: set[str] = set()
+    seen_action_ids: set[str] = set(state.nav_action_ids)
     action_ids = [
-        _validate_action(raw_act, f"actions[{idx}]", state.seen_inputs, seen_action_ids)
+        _validate_action(raw_act, f"actions[{idx}]", state.sendable_inputs, seen_action_ids)
         for idx, raw_act in enumerate(actions)
     ]
     for raw_block in blocks:
         block = as_dict(raw_block)
         if block is not None and block.get("type") == "navigation":
             for t_idx, raw_tool in enumerate(as_list(block.get("tools"))):
-                _validate_action(raw_tool, f"navigation.tools[{t_idx}]", state.seen_inputs, seen_action_ids)
+                _validate_action(
+                    raw_tool,
+                    f"navigation.tools[{t_idx}]",
+                    state.sendable_inputs,
+                    seen_action_ids,
+                    require_empty_send=True,
+                )
     return action_ids
 
 
@@ -512,11 +613,18 @@ def validate_ui_view(
     _check_i18n_map(raw_view.get("title_i18n"), "view.title_i18n")
 
     blocks = _require_list(raw_view.get("blocks"), "view.blocks")
-    if len(blocks) > MAX_VIEW_BLOCKS:
-        msg = f"view.blocks 长度 {len(blocks)} 超过上限 {MAX_VIEW_BLOCKS}"
+    if not blocks or len(blocks) > MAX_VIEW_BLOCKS:
+        msg = f"view.blocks 长度须在 1..={MAX_VIEW_BLOCKS}，实得 {len(blocks)}"
         raise UiValidationError(msg)
 
-    state = _BlockScanState(op=op, ui_version=ui_version, input_keys=[], seen_inputs=set())
+    state = _BlockScanState(
+        op=op,
+        ui_version=ui_version,
+        input_keys=[],
+        seen_inputs=set(),
+        sendable_inputs=set(),
+        nav_action_ids=set(),
+    )
     for idx, raw_block in enumerate(blocks):
         _validate_single_block(raw_block, idx, state)
     if len(state.input_keys) > MAX_VIEW_INPUTS:
