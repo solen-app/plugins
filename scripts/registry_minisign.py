@@ -61,7 +61,10 @@ KNOWN_OPS: frozenset[str] = frozenset(
         "cleanup",
     }
 )
-KNOWN_PERMISSIONS: frozenset[str] = frozenset({"any-host", "browser-cookies", "network"})
+KNOWN_PERMISSIONS: frozenset[str] = frozenset({"any-host", "browser-cookies"})
+_REPO_PARTS = 2
+_ASCII_CTRL_LIMIT = 0x20
+_ASCII_DEL = 0x7F
 
 
 class MinisignError(RegistryError):
@@ -118,14 +121,41 @@ class PermissionDelta:
         return bool(self.added_permissions or self.added_hosts or self.escalated_any_host)
 
 
+def _has_control_or_space(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < _ASCII_CTRL_LIMIT or ord(ch) == _ASCII_DEL for ch in value)
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    """仅按 LF/CRLF 拆分文本行，拒绝 Unicode 行分隔符混入签名或公钥。"""
+    normalized = text.removesuffix("\n")
+    return [line.removesuffix("\r") for line in normalized.split("\n")]
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int, label: str) -> bytes:
+    """最多读取 `max_bytes + 1` 字节，防止超大文件在校验前耗尽内存。"""
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        msg = f"{label}超过大小上限（{max_bytes} 字节）"
+        raise MinisignError(msg)
+    return raw
+
+
 def index_trusted_comment(repository: str, filename: str) -> str:
     """生成插件仓库索引的规范 minisign 可信注释：`solen-plugins <repository> <filename>`。"""
-    repo = repository.strip()
+    parts = repository.split("/")
     name = Path(filename).name
-    if not repo or "/" not in repo or not name:
+    if (
+        not repository
+        or len(parts) != _REPO_PARTS
+        or any(not seg or _has_control_or_space(seg) for seg in parts)
+        or not name
+        or name != filename
+        or _has_control_or_space(name)
+    ):
         msg = f"无效的索引可信注释参数：repository={repository!r}, filename={filename!r}"
         raise MinisignError(msg)
-    return f"solen-plugins {repo} {name}"
+    return f"solen-plugins {repository} {name}"
 
 
 # --- 纯 Python RFC 8032 Ed25519 实现 ---
@@ -205,6 +235,11 @@ def _ed_points_equal(
     return (x1 * z2 - x2 * z1) % _P == 0 and (y1 * z2 - y2 * z1) % _P == 0
 
 
+def _ed_is_small_order(point: tuple[int, int, int, int]) -> bool:
+    """判断曲线点是否属于 8 阶挠子群（包含单位元与全零坐标对应的 4 阶挠点）。"""
+    return _ed_points_equal(_ed_scalar_mul(point, 8), _IDENTITY_POINT)
+
+
 def _ed25519_public_from_seed(seed: bytes) -> bytes:
     if len(seed) != MINISIGN_ED25519_PUB_LEN:
         msg = "Ed25519 私钥种子长度必须为 32 字节"
@@ -241,6 +276,8 @@ def _ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool
     r_point = _ed_decode_point(signature[:32])
     if a_point is None or r_point is None:
         return False
+    if _ed_is_small_order(a_point) or _ed_is_small_order(r_point):
+        return False
     s = int.from_bytes(signature[32:], "little")
     if s >= _L:
         return False
@@ -264,12 +301,25 @@ def _strict_b64decode(raw: str, *, label: str) -> bytes:
         raise MinisignError(msg) from err
 
 
+def parse_public_key_bytes(raw_bytes: bytes) -> MinisignPublicKey:
+    """从原始字节安全解析 minisign 公钥，拒绝超长与非法 UTF-8。"""
+    if len(raw_bytes) > MINISIGN_MAX_PUB_BYTES:
+        msg = f"minisign 公钥超过大小上限（{MINISIGN_MAX_PUB_BYTES} 字节）"
+        raise MinisignError(msg)
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as err:
+        msg = "minisign 公钥文件不是有效的 UTF-8 文本"
+        raise MinisignError(msg) from err
+    return parse_public_key(text)
+
+
 def parse_public_key(text: str) -> MinisignPublicKey:
     """解析标准两行 `.pub` 文本或单行 Base64 minisign 公钥。"""
     if len(text.encode("utf-8")) > MINISIGN_MAX_PUB_BYTES:
         msg = f"minisign 公钥超过大小上限（{MINISIGN_MAX_PUB_BYTES} 字节）"
         raise MinisignError(msg)
-    lines = text.strip().splitlines()
+    lines = _split_lf_lines(text)
     if len(lines) == 1:
         b64_line = lines[0].strip()
     elif len(lines) == MINISIGN_PUB_LINES and lines[0].startswith(MINISIGN_UNTRUSTED_PREFIX):
@@ -285,7 +335,12 @@ def parse_public_key(text: str) -> MinisignPublicKey:
     if alg != MINISIGN_PUBKEY_ALG:
         msg = f"不支持的 minisign 公钥算法标识：{alg!r}"
         raise MinisignError(msg)
-    return MinisignPublicKey(key_id=raw[2:10], public_key=raw[10:42])
+    pub_bytes = raw[10:42]
+    pub_point = _ed_decode_point(pub_bytes)
+    if pub_point is None or _ed_is_small_order(pub_point):
+        msg = "minisign 公钥不是合法的 Ed25519 非低阶点"
+        raise MinisignError(msg)
+    return MinisignPublicKey(key_id=raw[2:10], public_key=pub_bytes)
 
 
 def parse_signature(raw_bytes: bytes) -> MinisignSignature:
@@ -298,7 +353,7 @@ def parse_signature(raw_bytes: bytes) -> MinisignSignature:
     except UnicodeDecodeError as err:
         msg = "minisign 签名文件不是有效的 UTF-8 文本"
         raise MinisignError(msg) from err
-    lines = text.splitlines()
+    lines = _split_lf_lines(text)
     if len(lines) != MINISIGN_SIG_LINES:
         msg = f"minisign 签名须为 {MINISIGN_SIG_LINES} 行，实得 {len(lines)} 行"
         raise MinisignError(msg)
@@ -383,10 +438,11 @@ def verify_minisign_file(
     if not pub_key_path.is_file():
         msg = f"公钥文件不存在：{pub_key_path}"
         raise MinisignError(msg)
-    pub = parse_public_key(pub_key_path.read_text(encoding="utf-8"))
+    pub = parse_public_key_bytes(_read_bounded_bytes(pub_key_path, MINISIGN_MAX_PUB_BYTES, "minisign 公钥"))
+    sig_bytes = _read_bounded_bytes(sig_path, MINISIGN_MAX_SIG_BYTES, "minisign 签名文件")
     return verify_minisign_bytes(
         file_path.read_bytes(),
-        sig_path.read_bytes(),
+        sig_bytes,
         pub,
         expected_trusted_comment=expected_trusted_comment,
     )
@@ -461,6 +517,9 @@ def sign_file_with_cli(
         raise MinisignError(msg)
     if not secret_key_path.is_file():
         msg = f"minisign 私钥文件不存在：{secret_key_path}"
+        raise MinisignError(msg)
+    if "\n" in trusted_comment or "\r" in trusted_comment:
+        msg = "trusted_comment 不能包含换行符"
         raise MinisignError(msg)
     out_path = sig_out or Path(f"{file_path}.minisig")
     untrusted_comment = f"signature for {file_path.name}"
@@ -538,7 +597,7 @@ def sign_and_verify_index_files(
             minisign_bin=minisign_bin,
         )
         # 先核对签名结构与可信注释合法
-        parsed_sig = parse_signature(sig_path.read_bytes())
+        parsed_sig = parse_signature(_read_bounded_bytes(sig_path, MINISIGN_MAX_SIG_BYTES, "minisign 签名文件"))
         if parsed_sig.trusted_comment != trusted:
             msg = f"刚签出的 {sig_path.name} 可信注释异常：{parsed_sig.trusted_comment!r} != {trusted!r}"
             raise MinisignError(msg)
@@ -557,7 +616,7 @@ def _extract_claim_scope(claims: Sequence[object]) -> tuple[set[str], bool]:
     any_host = False
     for raw_rule in claims:
         rule = as_dict(raw_rule)
-        if rule is None:
+        if rule is None or rule.get("refuse") is not None:
             continue
         if bool(rule.get("any_host", False)):
             any_host = True
@@ -597,6 +656,22 @@ def _min_version_ok(raw_min: object, host_ver: tuple[int, int, int]) -> bool:
         return False
 
 
+def _strict_str_list(raw: object, *, allow_empty: bool) -> list[str] | None:
+    if raw is None:
+        return [] if allow_empty else None
+    items = as_list(raw)
+    if not isinstance(raw, list):
+        return None
+    if not allow_empty and not items:
+        return None
+    result: list[str] = []
+    for elem in items:
+        if not isinstance(elem, str):
+            return None
+        result.append(elem)
+    return result
+
+
 def _is_release_compatible(
     rel: Mapping[str, object],
     host_ver: tuple[int, int, int],
@@ -608,13 +683,16 @@ def _is_release_compatible(
     ui_ok = raw_ui is None or (
         not isinstance(raw_ui, bool) and isinstance(raw_ui, int) and raw_ui in profile.supported_ui_versions
     )
-    runtimes = [str(r) for r in as_list(rel.get("runtimes")) if isinstance(r, str)]
-    ops = [str(op) for op in as_list(rel.get("ops")) if isinstance(op, str)]
-    perms = [str(p) for p in as_list(rel.get("permissions")) if isinstance(p, str)]
+    runtimes = _strict_str_list(rel.get("runtimes", ["python"]), allow_empty=False)
+    ops = _strict_str_list(rel.get("ops"), allow_empty=True)
+    perms = _strict_str_list(rel.get("permissions"), allow_empty=True)
     return (
         _min_version_ok(rel.get("min_solen_version"), host_ver)
         and proto_ok
         and ui_ok
+        and runtimes is not None
+        and ops is not None
+        and perms is not None
         and all(rt in profile.supported_runtimes for rt in runtimes)
         and all(op in KNOWN_OPS for op in ops)
         and all(perm in KNOWN_PERMISSIONS for perm in perms)

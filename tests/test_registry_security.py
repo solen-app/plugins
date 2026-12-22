@@ -17,6 +17,7 @@ from registry_minisign import (
     MINISIGN_MAX_SIG_BYTES,
     HostCompatProfile,
     MinisignError,
+    MinisignPublicKey,
     diff_plugin_permissions,
     find_minisign_cli,
     generate_test_keypair,
@@ -197,13 +198,65 @@ def test_minisign_tamper_and_forgery_hard_rejected() -> None:
     with pytest.raises(MinisignError, match="全局签名校验失败"):
         verify_minisign_bytes(payload, (tampered_comment + "\n").encode("utf-8"), pub)
 
-    # 6. 畸形签名（截断、非法 UTF-8、超长）被拒绝
+    # 6. 畸形签名（截断、非法 UTF-8、Unicode 行分隔符、超长）被拒绝
     with pytest.raises(MinisignError, match="须为 4 行"):
         parse_signature(b"untrusted comment: short\n")
     with pytest.raises(MinisignError, match="不是有效的 UTF-8"):
         parse_signature(b"\xff\xfe\xfd\n")
+    with pytest.raises(MinisignError, match="须为 4 行"):
+        parse_signature(sig_bytes.decode("utf-8").replace("\n", "\u2028").encode("utf-8"))
     with pytest.raises(MinisignError, match="大小上限"):
         parse_signature(b"a" * (MINISIGN_MAX_SIG_BYTES + 1))
+
+
+def test_minisign_rejects_low_order_keys_and_bad_comment_params() -> None:
+    payload = b'{"version":2}\n'
+    trusted = index_trusted_comment("solen-app/plugins", "index-v2.json")
+
+    # 低阶点公钥（单位元公钥与全零公钥）和低阶 R 签名必须被硬拒绝
+    key_id = b"\x01" * 8
+    identity_bytes = b"\x01" + b"\x00" * 31
+    zero_bytes = b"\x00" * 32
+    for weak_key_bytes in (identity_bytes, zero_bytes):
+        weak_b64 = base64.b64encode(b"Ed" + key_id + weak_key_bytes).decode("ascii")
+        with pytest.raises(MinisignError, match="非低阶点"):
+            parse_public_key(weak_b64)
+        weak_pub = MinisignPublicKey(key_id=key_id, public_key=weak_key_bytes)
+        forged_low_order_sig = identity_bytes + b"\x00" * 32
+        forged_doc = (
+            "untrusted comment: forged\n"
+            + base64.b64encode(b"ED" + key_id + forged_low_order_sig).decode("ascii")
+            + f"\ntrusted comment: {trusted}\n"
+            + base64.b64encode(forged_low_order_sig).decode("ascii")
+            + "\n"
+        ).encode("utf-8")
+        with pytest.raises(MinisignError, match="签名校验失败"):
+            verify_minisign_bytes(payload, forged_doc, weak_pub, expected_trusted_comment=trusted)
+
+    # 非法仓库名或含换行/空格的索引可信注释参数必须被拒绝
+    for bad_repo, bad_name in (
+        ("solen-app/plugins\nevil", "index.json"),
+        ("solen-app/plugins extra", "index.json"),
+        ("solen-app/plugins", "../index.json"),
+    ):
+        with pytest.raises(MinisignError, match="无效的索引可信注释参数"):
+            index_trusted_comment(bad_repo, bad_name)
+
+
+def test_verify_minisign_file_rejects_non_utf8_and_oversized_pub(tmp_path: Path) -> None:
+    idx = tmp_path / "index.json"
+    sig = tmp_path / "index.json.minisig"
+    pub = tmp_path / "bad.pub"
+    idx.write_bytes(b"{}\n")
+    sig.write_bytes(b"untrusted comment: x\nAAAA\ntrusted comment: y\nAAAA\n")
+
+    pub.write_bytes(b"\xff\xfe\xfd\n")
+    with pytest.raises(MinisignError, match="不是有效的 UTF-8"):
+        verify_minisign_file(idx, sig, pub)
+
+    pub.write_bytes(b"a" * 2048)
+    with pytest.raises(MinisignError, match="大小上限"):
+        verify_minisign_file(idx, sig, pub)
 
 
 def test_minisign_cli_interop_and_publish_integration(tmp_path: Path) -> None:
@@ -352,6 +405,24 @@ def test_permission_delta_detection_and_pr_summary_warning(tmp_path: Path) -> No
     assert escalated.added_hosts == ("b.test",)
     assert escalated.escalated_any_host is True
 
+    # refuse 规则不计入有效认领范围：移除 refuse 视为放宽，新增 refuse 不误报增权
+    unblocked = diff_plugin_permissions(
+        [],
+        [],
+        [{"hosts": ["drm.test"], "refuse": "drm"}],
+        [{"hosts": ["drm.test"]}],
+    )
+    assert unblocked.requires_confirmation
+    assert unblocked.added_hosts == ("drm.test",)
+
+    added_refuse = diff_plugin_permissions(
+        [],
+        [],
+        [{"hosts": ["ok.test"]}],
+        [{"hosts": ["ok.test"]}, {"hosts": ["drm.test"], "refuse": "drm"}],
+    )
+    assert not added_refuse.requires_confirmation
+
     # 验证 format_verify_summary 对权限增量输出醒目告警
     media_spec = _PluginSpec(
         version="1.1.0",
@@ -468,8 +539,21 @@ def test_multi_version_rollback_and_forward_compat_selection(tmp_path: Path) -> 
     )
     v2_doc = json.loads(out_v2.read_text(encoding="utf-8"))
 
-    # 注入面向未来宿主 0.9.0 的未知能力候选（不应破坏当前宿主解析与选包）
+    # 注入面向未来宿主 0.9.0 的未知能力候选与结构化能力字段（不应破坏当前宿主解析与选包）
     v2_doc["future_field"] = "ignored-by-older-hosts"
+    v2_doc["plugins"][0]["channels"]["stable"].insert(
+        0,
+        {
+            "version": "2.9.0",
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "ui_version": 2,
+            "ops": ["resolve"],
+            "runtimes": [{"type": "wasm"}],
+            "permissions": [{"kind": "fs-write"}],
+            "sha256": "e" * 64,
+        },
+    )
     v2_doc["plugins"][0]["channels"]["stable"].insert(
         0,
         {
@@ -516,4 +600,4 @@ def test_multi_version_rollback_and_forward_compat_selection(tmp_path: Path) -> 
     assert delta.requires_confirmation
     assert delta.added_permissions == ("browser-cookies",)
     versions_in_v2 = [r["version"] for r in v2_doc["plugins"][0]["channels"]["stable"]]
-    assert versions_in_v2 == ["3.0.0", "2.0.0", "1.1.0", "1.0.0"]
+    assert versions_in_v2 == ["3.0.0", "2.9.0", "2.0.0", "1.1.0", "1.0.0"]
