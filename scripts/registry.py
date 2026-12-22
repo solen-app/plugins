@@ -16,6 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from registry_minisign import (
+    PermissionDelta,
+    diff_plugin_permissions,
+    index_trusted_comment,
+    sign_and_verify_index_files,
+    verify_minisign_file,
+)
 from registry_pack import (
     SHA256_HEX_LEN,
     BuiltChannel,
@@ -81,6 +88,8 @@ class PublishOptions:
     now_ts: int
     out_index_v2: Path | None = None
     prev_index_v2: Mapping[str, object] | None = None
+    minisign_key_file: Path | None = None
+    minisign_pub_file: Path | None = None
 
 
 def discover_plugin_dirs(repo_dir: Path) -> list[Path]:
@@ -310,6 +319,39 @@ def _download_verified_prev_zip(prev_ch: Mapping[str, object] | None) -> bytes |
     return raw
 
 
+def _format_permission_delta(plugin_id: str, channel: str, delta: PermissionDelta) -> str:
+    parts: list[str] = []
+    if delta.added_permissions:
+        perms = ", ".join(f"`{p}`" for p in delta.added_permissions)
+        parts.append(f"新增权限：{perms}")
+    if delta.escalated_any_host:
+        parts.append("放宽认领范围至全网（`any_host: true`）")
+    if delta.added_hosts:
+        hosts = ", ".join(f"`{h}`" for h in delta.added_hosts)
+        parts.append(f"新增认领域名：{hosts}")
+    return f"插件 `{plugin_id}`（`{channel}`）升级存在权限增量（{'；'.join(parts)}），宿主升级时须二次确认。"
+
+
+def _prev_permissions_and_claims(
+    prev_index: Mapping[str, object] | None,
+    prev_index_v2: Mapping[str, object] | None,
+    plugin_id: str,
+    channel: str,
+) -> tuple[list[str], list[object]] | None:
+    prev_v2 = _prev_v2_channel_releases(prev_index_v2, plugin_id, channel)
+    if prev_v2:
+        latest = prev_v2[0]
+        perms = [str(p) for p in as_list(latest.get("permissions")) if isinstance(p, str)]
+        claims = as_list(latest.get("claims"))
+        return perms, claims
+    prev_v1_plugin = _prev_plugin_entry(prev_index, plugin_id)
+    if prev_v1_plugin is None:
+        return None
+    perms = [str(p) for p in as_list(prev_v1_plugin.get("permissions")) if isinstance(p, str)]
+    claims = as_list(prev_v1_plugin.get("claims"))
+    return perms, claims
+
+
 def format_verify_summary(
     built_items: Sequence[BuiltChannel],
     notices: Mapping[str, PrChangeNotice],
@@ -319,6 +361,15 @@ def format_verify_summary(
     """生成用于 GitHub Step Summary 或 PR 评论的校验与包差异报告。"""
     lines: list[str] = ["## 插件构建与一致性检查报告", ""]
     warnings = [n.follow_warning for n in notices.values() if n.follow_warning]
+    perm_deltas: dict[tuple[str, str], PermissionDelta] = {}
+    for item in built_items:
+        prev_scope = _prev_permissions_and_claims(prev_index, prev_index_v2, item.plugin_id, item.channel)
+        if prev_scope is None:
+            continue
+        delta = diff_plugin_permissions(prev_scope[0], item.permissions, prev_scope[1], item.claims)
+        if delta.requires_confirmation:
+            perm_deltas[(item.plugin_id, item.channel)] = delta
+            warnings.append(_format_permission_delta(item.plugin_id, item.channel, delta))
     if warnings:
         lines.append("> [!WARNING]")
         lines.extend(f"> - {w}" for w in warnings)
@@ -345,6 +396,9 @@ def format_verify_summary(
         prev_ver = str(prev_ch.get("version")) if prev_ch else None
         title_suffix = f"（对比上一版 `{prev_ver}`）" if prev_ver else "（首次上架）"
         lines.append(f"### `{item.plugin_id}` · `{item.channel}` → `{item.published_version}`{title_suffix}")
+        item_delta = perm_deltas.get((item.plugin_id, item.channel))
+        if item_delta is not None:
+            lines.append(f"- **权限增量提示**：{_format_permission_delta(item.plugin_id, item.channel, item_delta)}")
         prev_zip = _download_verified_prev_zip(prev_ch)
         lines.extend(diff_zip_packages(prev_zip, item.zip_path.read_bytes()))
         lines.append("")
@@ -983,8 +1037,17 @@ def build_and_publish_index(opts: PublishOptions) -> dict[str, object]:
     opts.out_index.write_text(json.dumps(index_v1_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     out_index_v2.parent.mkdir(parents=True, exist_ok=True)
     out_index_v2.write_text(json.dumps(index_v2_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    upload_assets: list[Path] = [opts.out_index, out_index_v2]
+    if opts.minisign_key_file is not None:
+        sig_files = sign_and_verify_index_files(
+            upload_assets,
+            repository=opts.repository,
+            secret_key_path=opts.minisign_key_file,
+            pub_key_path=opts.minisign_pub_file,
+        )
+        upload_assets.extend(sig_files)
     if opts.upload:
-        _upload_index_release(opts.repository, opts.commit, [opts.out_index, out_index_v2])
+        _upload_index_release(opts.repository, opts.commit, upload_assets)
     return index_v1_doc
 
 
@@ -1222,12 +1285,26 @@ def _cmd_publish(args: argparse.Namespace) -> int:
             prev_index_v2=prev_index_v2,
             upload=bool(args.upload),
             now_ts=int(time.time()),
+            minisign_key_file=Path(args.minisign_key_file).resolve() if args.minisign_key_file else None,
+            minisign_pub_file=Path(args.minisign_pub_file).resolve() if args.minisign_pub_file else None,
         )
     )
     plugins_count = len(as_list(index_doc.get("plugins")))
+    sig_note = "（已同步生成并自检 .minisig 签名）" if args.minisign_key_file else ""
     sys.stdout.write(
-        f"已生成 index.json（{plugins_count} 个旧版兼容插件）与 index-v2.json：{out_index} / {out_index_v2}\n"
+        f"已生成 index.json（{plugins_count} 个旧版兼容插件）与 index-v2.json{sig_note}：{out_index} / {out_index_v2}\n"
     )
+    return 0
+
+
+def _cmd_verify_index(args: argparse.Namespace) -> int:
+    pub_path = Path(args.pub).resolve()
+    targets: list[Path] = [Path(p).resolve() for p in args.files]
+    for target in targets:
+        sig_path = Path(f"{target}.minisig")
+        expected = index_trusted_comment(args.repository, target.name) if args.repository else None
+        sig = verify_minisign_file(target, sig_path, pub_path, expected_trusted_comment=expected)
+        sys.stdout.write(f"[验签通过] {target.name} (trusted_comment={sig.trusted_comment!r})\n")
     return 0
 
 
@@ -1314,6 +1391,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pub.add_argument("--prev-index-v2-file", default=None, help="本地上一版 index-v2.json 路径")
     p_pub.add_argument("--prev-index-v2-url", default=None, help="远程上一版 index-v2.json 地址")
     p_pub.add_argument("--upload", action="store_true", help="调用 gh 上传版本 Release 与 index Release")
+    p_pub.add_argument("--minisign-key-file", default=None, help="minisign 无口令私钥路径（传入时自动签名并自检）")
+    p_pub.add_argument("--minisign-pub-file", default=None, help="minisign 公钥 .pub 路径（与私钥配对自检）")
+
+    p_verify_idx = sub.add_parser("verify-index", help="离线校验 index.json / index-v2.json 与对应的 .minisig 签名")
+    p_verify_idx.add_argument("--pub", required=True, help="minisign 公钥 .pub 文件路径")
+    p_verify_idx.add_argument("--repository", default=None, help="仓库标识（用于逐字核对可信注释）")
+    p_verify_idx.add_argument("files", nargs="+", help="待验签的索引文件路径列表")
 
     p_follow = sub.add_parser("follow", help="定时跟进声明了 follow 的插件上游 PyPI 版本")
     _add_runtime_args(p_follow)
@@ -1336,6 +1420,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_verify(parsed)
         case "publish":
             return _cmd_publish(parsed)
+        case "verify-index":
+            return _cmd_verify_index(parsed)
         case "follow":
             return _cmd_follow(parsed)
         case _:

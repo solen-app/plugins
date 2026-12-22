@@ -75,11 +75,37 @@ jobs:
           path: artifacts
 
       - name: 上传新增版本 Release 并更新固定 index Release 的 index.json 与 index-v2.json
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           tools_dir="repo"
           if [ ! -f "$tools_dir/scripts/registry.py" ]; then
             tools_dir="registry-tools"
           fi
+          sign_args=()
+          key_file=""
+          cleanup_key() {
+            if [ -n "$key_file" ]; then
+              rm -f "$key_file"
+            fi
+          }
+          trap cleanup_key EXIT
+
+          if [ -n "$MINISIGN_SECRET_KEY" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+            key_file="$RUNNER_TEMP/minisign.key"
+            (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file")
+            sign_args+=(--minisign-key-file "$key_file")
+            if [ -f "$GITHUB_WORKSPACE/repo/registry.pub" ]; then
+              sign_args+=(--minisign-pub-file "$GITHUB_WORKSPACE/repo/registry.pub")
+            else
+              echo "::warning::仓库根目录未找到 registry.pub，已生成 .minisig 签名但跳过公钥配对复验；请提交对应公钥文件以启用完整自检。"
+            fi
+          else
+            echo "::warning::未配置 MINISIGN_SECRET_KEY Secret，本次安全跳过 index.json / index-v2.json 的 minisign 签名发布。"
+          fi
+
           uv sync --locked --directory "$tools_dir"
           uv run --no-sync --directory "$tools_dir" python scripts/registry.py publish \
             --repo-dir "$GITHUB_WORKSPACE/repo" \
@@ -88,4 +114,5 @@ jobs:
             --artifacts-dir "$GITHUB_WORKSPACE/artifacts" \
             --out-index "$RUNNER_TEMP/index.json" \
             --out-index-v2 "$RUNNER_TEMP/index-v2.json" \
-            --upload
+            --upload \
+            "${sign_args[@]}"
