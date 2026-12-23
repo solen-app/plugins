@@ -1,9 +1,20 @@
 {
   "protocol": 1,
   "id": "yt-dlp",
+  "min_solen_version": "0.7.0",
   "name": "yt-dlp",
-  "version": "1.0.1",
-  "description": "解析视频与音频网站的多档格式、直播流与登录状态",
+  "name_i18n": {
+    "zh-Hans": "yt-dlp",
+    "zh-Hant": "yt-dlp",
+    "en": "yt-dlp"
+  },
+  "version": "1.0.2",
+  "description": "解析视频与音频网站的多档格式、字幕、直播流，支持读取浏览器登录状态。",
+  "description_i18n": {
+    "zh-Hans": "解析视频与音频网站的多档格式、字幕、直播流，支持读取浏览器登录状态。",
+    "zh-Hant": "解析視訊與音訊網站的多檔格式、字幕、直播串流，支援讀取瀏覽器登入狀態。",
+    "en": "Resolve formats, subtitles, and livestreams from video and audio sites with browser cookies."
+  },
   "author": "solen",
   "entry": "main.py",
   "ops": ["resolve", "download", "claim", "options"],
@@ -21,6 +32,11 @@
     {
       "key": "browser",
       "title": "从浏览器读取登录信息",
+      "title_i18n": {
+        "zh-Hans": "从浏览器读取登录信息",
+        "zh-Hant": "從瀏覽器讀取登入資訊",
+        "en": "Read login cookies from browser"
+      },
       "type": "choice",
       "default": ""
     }

@@ -8,12 +8,12 @@
     "zh-Hant": "圖文與播客合集",
     "en": "Galleries & Podcasts"
   },
-  "version": "0.1.0",
-  "description": "纯标准库解析 Wikimedia Commons 公开分类图集、标准 Podcast RSS 2.0 / Atom 与 JSON Feed 1.1 媒体合集，支持筛选核对、分页与跨批多选批量下载。",
+  "version": "0.1.1",
+  "description": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed，支持筛选与批量下载。",
   "description_i18n": {
-    "zh-Hans": "纯标准库解析 Wikimedia Commons 公开分类图集、标准 Podcast RSS 2.0 / Atom 与 JSON Feed 1.1 媒体合集，支持筛选核对、分页与跨批多选批量下载。",
-    "zh-Hant": "純標準庫解析 Wikimedia Commons 公開分類圖集、標準 Podcast RSS 2.0 / Atom 與 JSON Feed 1.1 媒體合集，支援篩選核對、分頁與跨批多選批次下載。",
-    "en": "Zero-dependency connector for Wikimedia Commons public categories, standard Podcast RSS 2.0 / Atom feeds, and JSON Feed 1.1 media collections with stable-ID filtering, pagination, and multi-batch selection."
+    "zh-Hans": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed，支持筛选与批量下载。",
+    "zh-Hant": "解析 Wikimedia 圖集、播客 RSS 與 JSON Feed，支援篩選與批次下載。",
+    "en": "Browse Wikimedia Commons, Podcast RSS, Atom, and JSON Feed collections with batch download."
   },
   "author": "solen",
   "entry": "main.py",

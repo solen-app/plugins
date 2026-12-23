@@ -8,12 +8,12 @@
     "zh-Hant": "Hugging Face",
     "en": "Hugging Face"
   },
-  "version": "0.1.0",
-  "description": "浏览与高速续传开源模型和数据集，按 GGUF 量化精度筛选多选，锁定提交版本并自动校验 LFS SHA-256。",
+  "version": "0.1.1",
+  "description": "浏览与高速续传模型和数据集，按 GGUF 量化筛选，锁定版本并校验 LFS。",
   "description_i18n": {
-    "zh-Hans": "浏览与高速续传开源模型和数据集，按 GGUF 量化精度筛选多选，锁定提交版本并自动校验 LFS SHA-256。",
-    "zh-Hant": "瀏覽與高速續傳開源模型和資料集，按 GGUF 量化精度篩選多選，鎖定提交版本並自動校驗 LFS SHA-256。",
-    "en": "Browse and resume models and datasets at full speed, filter GGUF quantizations, pin commit revisions, and verify LFS SHA-256 automatically."
+    "zh-Hans": "浏览与高速续传模型和数据集，按 GGUF 量化筛选，锁定版本并校验 LFS。",
+    "zh-Hant": "瀏覽與高速續傳模型和資料集，按 GGUF 量化篩選，鎖定版本並校驗 LFS。",
+    "en": "Browse and resume models and datasets, filter GGUF quantizations, and verify LFS SHA-256."
   },
   "author": "solen",
   "entry": "main.py",

@@ -8,12 +8,12 @@
     "zh-Hant": "WebDAV / OpenList",
     "en": "WebDAV / OpenList"
   },
-  "version": "0.1.0",
-  "description": "只读直连 OpenList、AList、Nextcloud、群晖与标准 WebDAV 服务，支持多账号隔离、目录浏览、跨目录多选与短期直链自动刷新续传。",
+  "version": "0.1.1",
+  "description": "直连 OpenList、Nextcloud 与标准 WebDAV，支持多账号、目录多选与续传。",
   "description_i18n": {
-    "zh-Hans": "只读直连 OpenList、AList、Nextcloud、群晖与标准 WebDAV 服务，支持多账号隔离、目录浏览、跨目录多选与短期直链自动刷新续传。",
-    "zh-Hant": "唯讀直連 OpenList、AList、Nextcloud、群暉與標準 WebDAV 服務，支援多帳號隔離、目錄瀏覽、跨目錄多選與短期直連自動重新整理續傳。",
-    "en": "Read-only connector for OpenList, AList, Nextcloud, Synology, and standard RFC 4918 WebDAV servers with isolated multi-account credentials, folder browsing, cross-folder multi-select, and automatic link refresh."
+    "zh-Hans": "直连 OpenList、Nextcloud 与标准 WebDAV，支持多账号、目录多选与续传。",
+    "zh-Hant": "直連 OpenList、Nextcloud 與標準 WebDAV，支援多帳號、目錄多選與續傳。",
+    "en": "Read-only OpenList, Nextcloud, and WebDAV client with multi-account browse and link refresh."
   },
   "author": "solen",
   "entry": "main.py",

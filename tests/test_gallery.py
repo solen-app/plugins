@@ -198,7 +198,7 @@ def test_manifest_xxe_and_ssrf_protection() -> None:
     manifest = _obj(json.loads(Path(gal_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
     assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
     assert manifest["id"] == "gallery"
-    assert manifest["version"] == "0.1.0"
+    assert manifest["version"] == "0.1.1"
     assert manifest["min_solen_version"] == "0.7.2"
     assert "requires" not in manifest
     assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
