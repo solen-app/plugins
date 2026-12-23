@@ -8,12 +8,12 @@
     "zh-Hant": "GitHub",
     "en": "GitHub"
   },
-  "version": "0.1.0",
-  "description": "浏览仓库发行版、分支与标签源码，按系统与架构筛选安装包，支持仓库文件与 LFS 直下及自动 SHA-256 校验。",
+  "version": "0.1.1",
+  "description": "浏览仓库发行版、源码与 LFS 文件，按系统架构筛选安装包并自动校验。",
   "description_i18n": {
-    "zh-Hans": "浏览仓库发行版、分支与标签源码，按系统与架构筛选安装包，支持仓库文件与 LFS 直下及自动 SHA-256 校验。",
-    "zh-Hant": "瀏覽儲存庫發行版、分支與標籤原始碼，按系統與架構篩選安裝套件，支援儲存庫檔案與 LFS 直下及自動 SHA-256 校驗。",
-    "en": "Browse repository releases, branches, and tags; filter assets by OS and architecture; download source archives, raw/LFS files, and verify SHA-256 checksums automatically."
+    "zh-Hans": "浏览仓库发行版、源码与 LFS 文件，按系统架构筛选安装包并自动校验。",
+    "zh-Hant": "瀏覽儲存庫發行版、原始碼與 LFS 檔案，按系統架構篩選安裝套件並自動校驗。",
+    "en": "Browse releases, source, and LFS files; filter by OS/arch and verify SHA-256 checksums."
   },
   "author": "solen",
   "entry": "main.py",

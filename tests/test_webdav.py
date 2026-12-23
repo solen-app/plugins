@@ -287,7 +287,7 @@ def test_manifest_and_xxe_rejection() -> None:
     assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
     assert manifest["id"] == "webdav"
     assert manifest["name"] == "WebDAV / OpenList"
-    assert manifest["version"] == "0.1.0"
+    assert manifest["version"] == "0.1.1"
     assert manifest["min_solen_version"] == "0.7.2"
     assert "requires" not in manifest
     assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
