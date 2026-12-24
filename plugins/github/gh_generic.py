@@ -594,7 +594,8 @@ def build_repo_page(
         solen_plugin.fail("unsupported", f"无效的 GitHub 仓库目标：{target}")
     owner, repo = repo_slug.split("/", 1)
     section = tab_override or (parts[1] if len(parts) >= REPO_PARTS_LEN and parts[1] else "releases")
-    detail = parts[2] if len(parts) > REPO_PARTS_LEN else ""
+    switched_section = bool(tab_override and len(parts) >= REPO_PARTS_LEN and tab_override != parts[1])
+    detail = "" if switched_section else (parts[2] if len(parts) > REPO_PARTS_LEN else "")
 
     q_owner, q_repo = quote_seg(owner), quote_seg(repo)
     raw_meta, _ = hooks.api_json(f"/repos/{q_owner}/{q_repo}")
