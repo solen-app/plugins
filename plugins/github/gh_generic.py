@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import re
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
@@ -143,6 +145,25 @@ def _repo_to_generic_item(repo: Mapping[str, object]) -> dict[str, object]:
     return item
 
 
+_EXACT_REPO_QUERY_RE = re.compile(r"^(?:https?://github\.com/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+
+
+def _try_fetch_exact_repo(hooks: GenericRepoHooks, query: str) -> dict[str, object] | None:
+    """当输入形如 `owner/repo` 时先调 `/repos/{owner}/{repo}`（走核心配额桶，避免打爆 10 次/分钟的匿名搜索配额）。"""
+    matched = _EXACT_REPO_QUERY_RE.fullmatch(query.strip())
+    if matched is None:
+        return None
+    owner, repo_name = matched.group(1), matched.group(2)
+    if owner in {".", ".."} or repo_name in {".", ".."}:
+        return None
+    with contextlib.suppress(solen_plugin.PluginError):
+        raw_repo, _ = hooks.api_json(f"/repos/{quote_seg(owner)}/{quote_seg(repo_name)}")
+        mapped = _as_dict(raw_repo)
+        if _as_str(mapped.get("full_name")).strip():
+            return mapped
+    return None
+
+
 def build_search_page(
     hooks: GenericRepoHooks,
     query: str,
@@ -162,11 +183,33 @@ def build_search_page(
     sort_val = _as_str(filters.get("sort")).strip() or "stars"
     if sort_val not in {"stars", "updated"}:
         sort_val = "stars"
-    params = urllib.parse.urlencode({"q": q, "sort": sort_val, "per_page": PAGE_SIZE, "page": page_num})
-    raw_data, resp_headers = hooks.api_json(f"/search/repositories?{params}")
-    payload = _as_dict(raw_data)
-    repos = _as_dict_list(payload.get("items"))
-    total = _as_int(payload.get("total_count"), len(repos))
+
+    exact_repo = _try_fetch_exact_repo(hooks, q) if page_num == 1 else None
+    repos: list[dict[str, object]] = []
+    resp_headers: Mapping[str, str] = {}
+    total = 0
+
+    if exact_repo is not None and not hooks.has_token():
+        # 未鉴权时 `/search/repositories` 每分钟仅 10 次：已精确命中 `owner/repo` 时直接返回，零消耗匿名搜索配额
+        repos = [exact_repo]
+        total = 1
+    else:
+        params = urllib.parse.urlencode({"q": q, "sort": sort_val, "per_page": PAGE_SIZE, "page": page_num})
+        try:
+            raw_data, resp_headers = hooks.api_json(f"/search/repositories?{params}")
+            payload = _as_dict(raw_data)
+            repos = _as_dict_list(payload.get("items"))
+            total = _as_int(payload.get("total_count"), len(repos))
+            if exact_repo is not None:
+                exact_full = _as_str(exact_repo.get("full_name")).strip().lower()
+                deduped = [r for r in repos if _as_str(r.get("full_name")).strip().lower() != exact_full]
+                repos = [exact_repo, *deduped]
+                total = max(total, len(repos))
+        except solen_plugin.PluginError:
+            if exact_repo is None:
+                raise
+            repos = [exact_repo]
+            total = 1
     page: dict[str, object] = {
         "title": single_line(f"搜索：{q}", 256),
         "view": "rows",

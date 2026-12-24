@@ -1125,3 +1125,52 @@ def test_real_loopback_range_resume_over_socks5_and_sha256_check(tmp_path: Path)
         socks_srv.shutdown()
         http_srv.server_close()
         socks_srv.server_close()
+
+
+def test_exact_owner_repo_search_bypasses_anonymous_search_rate_limit() -> None:
+    calls: list[str] = []
+
+    class _Hooks:
+        def api_json(self, path_or_url: str) -> tuple[object, Mapping[str, str]]:
+            calls.append(path_or_url)
+            if path_or_url == "/repos/solen-app/solen":
+                return (
+                    {
+                        "full_name": "solen-app/solen",
+                        "description": "Native desktop downloader",
+                        "stargazers_count": 128,
+                        "updated_at": "2026-12-24T10:00:00Z",
+                        "license": {"spdx_id": "MIT"},
+                        "owner": {"login": "solen-app", "avatar_url": "https://avatars.githubusercontent.com/u/1"},
+                    },
+                    {},
+                )
+            if path_or_url.startswith("/search/repositories"):
+                kind, msg = "other", "API rate limit exceeded"
+                raise gh_main.solen_plugin.PluginError(kind, msg)
+            kind, msg = "unavailable", "404"
+            raise gh_main.solen_plugin.PluginError(kind, msg)
+
+        def require_account_token(self) -> None:
+            pytest.fail("anonymous search must not require token")
+
+        def lookup_release_checksum(
+            self,
+            full_repo: str,
+            release_id: int,
+            raw_assets: object,
+            asset_name: str,
+        ) -> str | None:
+            del full_repo, release_id, raw_assets, asset_name
+            return None
+
+        def has_token(self) -> bool:
+            return False
+
+    page = gh_main.build_search_page(_Hooks(), "solen-app/solen", {}, None)
+    validate_generic_page(page)
+    assert calls == ["/repos/solen-app/solen"]
+    sections = _list_objs(page.get("sections"))
+    items = _list_objs(sections[0].get("items"))
+    assert len(items) == 1
+    assert items[0]["title"] == "solen-app/solen"
