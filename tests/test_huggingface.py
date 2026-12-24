@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 import pytest
 
 from plugin_loader import load_plugin_module
-from registry_pack import as_dict, as_list
+from plugin_ui_preview import validate_claims_resolve_url, validate_generic_page
+from registry_pack import as_dict, as_list, validate_manifest_compat
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -45,7 +46,7 @@ SIZE_Q4KM = 4_683_073_952
 SIZE_Q8 = 8_098_123_776
 SIZE_SAFE = 2_147_483_648
 SIZE_PARQUET = 512_000_000
-EXPECTED_PROTOCOL_V2 = 2
+EXPECTED_PROTOCOL_V3 = 3
 EXPECTED_UI_V2 = 2
 EXPECTED_REV_TWO = 2
 EXPECTED_AUTH_MODE = 0o600
@@ -732,21 +733,15 @@ def _make_long_repo_browse_responder(long_owner: str, long_repo_id: str) -> Call
     return responder
 
 
-def _assert_imported_v1_entry(entry: Mapping[str, object], long_repo_id: str) -> None:
-    assert entry["path"] == "gguf/model-v1-q4_k_m.gguf"
-    assert entry["title"] == "gguf/model-v1-q4_k_m.gguf"
-    assert entry["size"] == SIZE_Q4KM
-    assert entry["expected_checksum"] == f"sha256:{SHA_Q4KM}"
-    assert entry["url"] == f"https://huggingface.co/{long_repo_id}/resolve/{COMMIT_V1}/gguf/model-v1-q4_k_m.gguf"
-
-
 def _send_hello_account_u1(sess: _DuplexSession, acc_dir: Path, cache_dir: Path) -> None:
+    manifest = _obj(json.loads(hf_main.MANIFEST_PATH.read_text(encoding="utf-8")))
+    assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.7.12", EXPECTED_UI_V2, False)
     hello_ack = _obj(
         sess.call(
             {
                 "id": 1,
                 "op": "hello",
-                "protocol": 2,
+                "protocol": 3,
                 "ui_versions": [1, 2],
                 "runtimes": {"python": "python3"},
                 "data_dir": str(acc_dir),
@@ -758,7 +753,7 @@ def _send_hello_account_u1(sess: _DuplexSession, acc_dir: Path, cache_dir: Path)
         )["ok"]
     )
     assert hello_ack["id"] == "huggingface"
-    assert hello_ack["protocol"] == EXPECTED_PROTOCOL_V2
+    assert hello_ack["protocol"] == EXPECTED_PROTOCOL_V3
     assert hello_ack["ui_version"] == EXPECTED_UI_V2
 
 
@@ -775,134 +770,76 @@ def test_browse_v2_my_repos_revisions_folders_and_quant_filter_over_duplex_wire(
         encoding="utf-8",
     )
 
-    transport = FakeHfTransport(_make_long_repo_browse_responder(long_owner, long_repo_id))
+    base_responder = _make_long_repo_browse_responder(long_owner, long_repo_id)
+
+    def v3_responder(req: _ReqLike) -> object:
+        if "/api/models?search=qwen" in req.url:
+            return _json_resp(req.url, [{"id": long_repo_id, "downloads": 5000, "likes": 120}])
+        if f"/api/models/{long_repo_id}/tree/{COMMIT_V2}/gguf" in req.url:
+            return _json_resp(
+                req.url,
+                [
+                    {
+                        "type": "file",
+                        "path": "gguf/model-q4_k_m.gguf",
+                        "size": SIZE_Q4KM,
+                        "lfs": {"oid": SHA_Q4KM, "size": SIZE_Q4KM},
+                    },
+                    {
+                        "type": "file",
+                        "path": "gguf/model-q8_0.gguf",
+                        "size": SIZE_Q4KM * 2,
+                        "lfs": {"oid": "f" * 64, "size": SIZE_Q4KM * 2},
+                    },
+                ],
+            )
+        return base_responder(req)
+
+    transport = FakeHfTransport(v3_responder)
     app, _ = hf_main.create_plugin(lambda: transport)
     sess = _DuplexSession(app)
     try:
         _send_hello_account_u1(sess, acc_dir, tmp_path / "cache")
 
-        # 1) 打开 my_repos：首栏 navigation 不含 more/reuse，次栏短 ID <= 128 字节
-        v_my = _obj(
-            _obj(
-                sess.call(
-                    {"id": 2, "op": "browse", "flow": "f1", "event": "open", "entry": "my_repos", "account_id": "u1"}
-                )["ok"]
-            )["view"]
-        )
-        my_blocks = _list_objs(v_my["blocks"])
-        assert "more" not in my_blocks[0]
-        assert "reuse" not in my_blocks[0]
-        repo_nav_item = _list_objs(my_blocks[1]["items"])[0]
-        short_repo_id = str(repo_nav_item["id"])
-        assert len(short_repo_id.encode("utf-8")) <= MAX_LIST_ITEM_ID_BYTES
-        assert short_repo_id == "m1"
+        # 1) generic.search 搜索模型
+        search_req = {"id": 2, "op": "generic.search", "q": "qwen", "filters": {"type": "model"}}
+        search_page = _obj(sess.call(search_req)["ok"])
+        validate_generic_page(search_page)
+        assert _list_objs(_list_objs(search_page["sections"])[0]["items"])[0]["title"] == long_repo_id
 
-        # 2) 点选该超长名仓库进入文件树（默认锁定 main -> COMMIT_V2）
-        v_repo = _obj(
-            _obj(
-                sess.call(
-                    {
-                        "id": 3,
-                        "op": "browse",
-                        "flow": "f1",
-                        "event": "submit",
-                        "rev": 1,
-                        "action": "pick_my_repo",
-                        "values": {"my_repo": "m1"},
-                        "account_id": "u1",
-                    }
-                )["ok"]
-            )["view"]
-        )
-        repo_blocks = _list_objs(v_repo["blocks"])
-        assert repo_blocks[0]["key"] == "revision"
-        assert "more" not in repo_blocks[0]
-        assert repo_blocks[1]["key"] == "folder"
-        folder_items = _list_objs(repo_blocks[1]["items"])
-        gguf_folder_id = next(str(it["id"]) for it in folder_items if it.get("title") == "gguf")
+        # 2) generic.list("my_models") 账户列表
+        my_page = _obj(sess.call({"id": 3, "op": "generic.list", "target": "my_models", "account_id": "u1"})["ok"])
+        validate_generic_page(my_page)
+        my_items = _list_objs(_list_objs(my_page["sections"])[0]["items"])
+        assert my_items[0]["title"] == long_repo_id
 
-        # 3) 选中 gguf 目录（次栏 folder 复用 reuse: True）
-        v_folder = _obj(
-            _obj(
-                sess.call(
-                    {
-                        "id": 4,
-                        "op": "browse",
-                        "flow": "f1",
-                        "event": "submit",
-                        "rev": 2,
-                        "action": "select_folder",
-                        "values": {"folder": gguf_folder_id},
-                        "account_id": "u1",
-                    }
-                )["ok"]
-            )["view"]
+        # 3) generic.list 仓库文件树 + Q4_K_M 量化筛选（锁定 40 位 COMMIT_V2 与 LFS SHA-256）
+        tree_page = _obj(
+            sess.call(
+                {
+                    "id": 4,
+                    "op": "generic.list",
+                    "target": f"repo:model:{long_repo_id}:main:gguf",
+                    "filters": {"quant": "q4_k_m"},
+                    "account_id": "u1",
+                }
+            )["ok"]
         )
-        assert _list_objs(v_folder["blocks"])[1].get("reuse") is True
-
-        # 4) 按 Q4_K_M 量化精度即时筛选：仅保留 gguf/model-q4_k_m.gguf
-        v_quant = _obj(
-            _obj(
-                sess.call(
-                    {
-                        "id": 5,
-                        "op": "browse",
-                        "flow": "f1",
-                        "event": "submit",
-                        "rev": 3,
-                        "action": "apply_filter",
-                        "values": {"quant": "q4_k_m", "keyword": ""},
-                        "account_id": "u1",
-                    }
-                )["ok"]
-            )["view"]
-        )
-        file_items = _list_objs(_list_objs(v_quant["blocks"])[-1]["items"])
+        validate_generic_page(tree_page)
+        file_items = _list_objs(_list_objs(tree_page["sections"])[0]["items"])
         assert len(file_items) == 1
-        q4_id = str(file_items[0]["id"])
         assert file_items[0]["title"] == "model-q4_k_m.gguf"
-        assert "Q4_K_M" in str(file_items[0]["detail"])
+        assert _obj(file_items[0]["open"])["expected_checksum"] == f"sha256:{SHA_Q4KM}"
+        assert COMMIT_V2 in str(_obj(file_items[0]["open"])["url"])
 
-        # 5) 切换至标签 v1.0（锁定 COMMIT_V1），导入选定权重验证 40 位 SHA 固化与子目录相对路径保留
-        rev_items = _list_objs(repo_blocks[0]["items"])
-        v1_rev_id = next(str(it["id"]) for it in rev_items if it.get("title") == "v1.0")
-        v_tag = _obj(
-            _obj(
-                sess.call(
-                    {
-                        "id": 6,
-                        "op": "browse",
-                        "flow": "f1",
-                        "event": "submit",
-                        "rev": 4,
-                        "action": "select_revision",
-                        "values": {"revision": v1_rev_id},
-                        "account_id": "u1",
-                    }
-                )["ok"]
-            )["view"]
+        # 4) claims.resolve_url：仓库主页与 /tree/ 返回 open.generic
+        claim_repo = _obj(
+            sess.call(
+                {"id": 5, "op": "claims.resolve_url", "url": f"https://huggingface.co/{long_repo_id}/tree/main/gguf"}
+            )["ok"]
         )
-        v1_file_id = str(_list_objs(_list_objs(v_tag["blocks"])[-1]["items"])[0]["id"])
-        assert q4_id != ""
-
-        imported = _list_objs(
-            _obj(
-                sess.call(
-                    {
-                        "id": 7,
-                        "op": "browse",
-                        "flow": "f1",
-                        "event": "submit",
-                        "rev": 5,
-                        "action": "import_files",
-                        "values": {"files": [v1_file_id]},
-                        "account_id": "u1",
-                    }
-                )["ok"]
-            )["entries"]
-        )
-        assert len(imported) == 1
-        _assert_imported_v1_entry(imported[0], long_repo_id)
+        validate_claims_resolve_url(claim_repo)
+        assert _obj(_obj(claim_repo["open"])["generic"])["target"] == f"repo:model:{long_repo_id}:main:gguf"
 
         assert _obj(sess.call({"id": 8, "op": "shutdown"})["ok"]) == {}
     finally:

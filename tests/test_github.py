@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 import pytest
 
 from plugin_loader import load_plugin_module
-from registry_pack import as_dict, as_list
+from plugin_ui_preview import validate_claims_resolve_url, validate_generic_page
+from registry_pack import as_dict, as_list, validate_manifest_compat
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -42,7 +43,7 @@ SHA_LFS_HEX = "e" * 64
 LFS_ACTUAL_SIZE = 987_654_321
 TEST_PAT = "ghp_TestSecretTokenValue1234567890"
 POLL_STEP_SLOW_DOWN = 2
-EXPECTED_PROTOCOL_V2 = 2
+EXPECTED_PROTOCOL_V3 = 3
 EXPECTED_UI_V2 = 2
 EXPECTED_INITIAL_RELEASE_ITEMS = 4
 SOCKS5_VER_BYTE = 5
@@ -850,12 +851,21 @@ def test_browse_v2_three_tabs_releases_branches_tags_over_duplex_wire(tmp_path: 
 
     def responder(req: _ReqLike) -> object:
         url = req.url
-        if url == "https://api.github.com/repos/solen-app/solen":
-            return _json_resp(url, {"full_name": "solen-app/solen", "default_branch": "dev"})
+        routes: dict[str, object] = {
+            "https://api.github.com/repos/solen-app/solen": {
+                "full_name": "solen-app/solen",
+                "default_branch": "dev",
+                "description": "Solen",
+                "private": False,
+                "stargazers_count": 1200,
+                "pushed_at": "2026-12-20T10:00:00Z",
+            },
+            "https://api.github.com/repos/solen-app/solen/releases/tags/v0.7.5": releases_page1[0],
+        }
+        if url in routes:
+            return _json_resp(url, routes[url])
         if "/releases?per_page=30&page=1" in url:
             return _json_resp(url, releases_page1)
-        if url == "https://api.github.com/repos/solen-app/solen/branches/dev":
-            return _json_resp(url, {"name": "dev", "protected": True, "commit": {"sha": "77e01a0111222"}})
         if "/branches?per_page=30&page=1" in url:
             return _json_resp(
                 url,
@@ -864,9 +874,40 @@ def test_browse_v2_three_tabs_releases_branches_tags_over_duplex_wire(tmp_path: 
                     {"name": "dev", "protected": True, "commit": {"sha": "77e01a0111222"}},
                 ],
             )
-        if "/tags?per_page=30&page=1" in url:
-            return _json_resp(url, [{"name": "v0.7.5", "commit": {"sha": "99aabbccddeeff"}}])
-        return pytest.fail(f"unexpected URL: {url}")
+        if "/search/repositories?" in url:
+            return _json_resp(
+                url,
+                {
+                    "total_count": 1,
+                    "items": [
+                        {
+                            "full_name": "solen-app/solen",
+                            "description": "Fast downloader",
+                            "stargazers_count": 1200,
+                            "language": "Rust",
+                            "pushed_at": "2026-12-20T10:00:00Z",
+                            "license": {"spdx_id": "MIT"},
+                            "owner": {"login": "solen-app", "avatar_url": "https://avatars.githubusercontent.com/u/1"},
+                        }
+                    ],
+                },
+            )
+        if "/repos/solen-app/solen/contents?ref=dev" in url:
+            return _json_resp(
+                url,
+                [
+                    {"name": "crates", "path": "crates", "type": "dir"},
+                    {"name": "Cargo.toml", "path": "Cargo.toml", "type": "file", "size": 512},
+                ],
+            )
+        return _json_resp(url, [{"name": "v0.7.5", "commit": {"sha": "99aabbccddeeff"}}])
+
+    _assert_github_v3_duplex_flow(tmp_path, responder)
+
+
+def _assert_github_v3_duplex_flow(tmp_path: Path, responder: Callable[[_ReqLike], object]) -> None:
+    manifest = _obj(json.loads(gh_main.MANIFEST_PATH.read_text(encoding="utf-8")))
+    assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.7.12", EXPECTED_UI_V2, False)
 
     fake = FakeGhTransport(responder)
     app_plugin, _ = gh_main.create_plugin(lambda: fake)
@@ -876,7 +917,7 @@ def test_browse_v2_three_tabs_releases_branches_tags_over_duplex_wire(tmp_path: 
             {
                 "id": 1,
                 "op": "hello",
-                "protocol": 2,
+                "protocol": 3,
                 "ui_versions": [1, 2],
                 "session": {"mode": "multiplex", "scope": "account", "role": "worker"},
                 "runtimes": {"python": "python3"},
@@ -886,83 +927,60 @@ def test_browse_v2_three_tabs_releases_branches_tags_over_duplex_wire(tmp_path: 
             }
         )
         assert _obj(r1["ok"])["id"] == "github"
-        assert _obj(r1["ok"])["protocol"] == EXPECTED_PROTOCOL_V2
+        assert _obj(r1["ok"])["protocol"] == EXPECTED_PROTOCOL_V3
         assert _obj(r1["ok"])["ui_version"] == EXPECTED_UI_V2
 
-        sess.call({"id": 2, "op": "browse", "flow": "b1", "event": "open", "entry": "browse_repo"})
-        r3 = sess.call(
+        r_search = sess.call({"id": 2, "op": "generic.search", "q": "solen", "filters": {"sort": "stars"}})
+        search_page = _obj(r_search["ok"])
+        validate_generic_page(search_page)
+        assert _list_objs(_list_objs(search_page["sections"])[0]["items"])[0]["title"] == "solen-app/solen"
+
+        r_rel = sess.call(
             {
                 "id": 3,
-                "op": "browse",
-                "flow": "b1",
-                "event": "submit",
-                "rev": 1,
-                "action": "open_repo",
-                "values": {"repo": "solen-app/solen", "include_prereleases": False},
+                "op": "generic.list",
+                "target": "repo:solen-app/solen:releases",
+                "filters": {"os": "macos", "arch": "arm64"},
             }
         )
-        v3_blocks = _list_objs(_obj(_obj(r3["ok"])["view"])["blocks"])
-        assert "more" not in v3_blocks[0]
-        assert "reuse" not in v3_blocks[0]
-        assert len(as_list(v3_blocks[-1]["items"])) == EXPECTED_INITIAL_RELEASE_ITEMS
+        rel_page = _obj(r_rel["ok"])
+        validate_generic_page(rel_page)
+        rel_items = _list_objs(_list_objs(rel_page["sections"])[0]["items"])
+        assert len(rel_items) == 1
+        assert rel_items[0]["title"] == "Solen-0.7.5-aarch64.dmg"
+        assert _obj(rel_items[0]["open"])["expected_checksum"] == f"sha256:{SHA_DMG_HEX}"
 
-        r4 = sess.call(
-            {
-                "id": 4,
-                "op": "browse",
-                "flow": "b1",
-                "event": "submit",
-                "rev": 2,
-                "action": "apply_filter",
-                "values": {"os": "macos", "arch": "arm64", "kind": "with_source", "keyword": ""},
-            }
-        )
-        v4_blocks = _list_objs(_obj(_obj(r4["ok"])["view"])["blocks"])
-        assert v4_blocks[1].get("reuse") is True
-        assert [_obj(i)["id"] for i in as_list(v4_blocks[-1]["items"])] == ["11"]
+        r_br = sess.call({"id": 4, "op": "generic.list", "target": "repo:solen-app/solen:branches"})
+        br_page = _obj(r_br["ok"])
+        validate_generic_page(br_page)
+        assert _obj(br_page["tabs"])["value"] == "branches"
 
-        r5 = sess.call(
-            {
-                "id": 5,
-                "op": "browse",
-                "flow": "b1",
-                "event": "submit",
-                "rev": 3,
-                "action": "switch_tab",
-                "values": {"tab": "branches"},
-            }
-        )
-        v5_blocks = _list_objs(_obj(_obj(r5["ok"])["view"])["blocks"])
-        assert v5_blocks[0]["value"] == "branches"
-        br_items = _list_objs(v5_blocks[-1]["items"])
-        assert br_items[0]["title"] == "dev (ZIP)"
-        assert "default" in str(br_items[0]["detail"])
+        r_tree = sess.call({"id": 5, "op": "generic.list", "target": "repo:solen-app/solen:tree:dev"})
+        tree_page = _obj(r_tree["ok"])
+        validate_generic_page(tree_page)
+        tree_items = _list_objs(_list_objs(tree_page["sections"])[0]["items"])
+        assert tree_items[0]["title"] == "crates"
+        assert _obj(tree_items[0]["open"]) == {"kind": "page", "target": "repo:solen-app/solen:tree:dev:crates"}
 
-        sess.call(
-            {
-                "id": 6,
-                "op": "browse",
-                "flow": "b1",
-                "event": "submit",
-                "rev": 4,
-                "action": "apply_ref_filter",
-                "values": {"archive_fmt": "all", "keyword": ""},
-            }
+        r_claim_repo = sess.call(
+            {"id": 6, "op": "claims.resolve_url", "url": "https://github.com/solen-app/solen/releases"}
         )
-        r7 = sess.call(
+        claim_repo_ok = _obj(r_claim_repo["ok"])
+        validate_claims_resolve_url(claim_repo_ok)
+        assert _obj(_obj(claim_repo_ok["open"])["generic"])["target"] == "repo:solen-app/solen:releases"
+
+        r_claim_file = sess.call(
             {
                 "id": 7,
-                "op": "browse",
-                "flow": "b1",
-                "event": "submit",
-                "rev": 5,
-                "action": "import_refs",
-                "values": {"ref_archives": ["r1", "r4"]},
+                "op": "claims.resolve_url",
+                "url": "https://github.com/solen-app/solen/releases/download/v0.7.5/Solen-0.7.5-aarch64.dmg",
             }
         )
-        exported = _list_objs(_obj(r7["ok"])["entries"])
-        assert [e["title"] for e in exported] == ["solen-dev.zip", "solen-feature-ui-v2.tar.gz"]
-        assert exported[1]["url"] == "https://github.com/solen-app/solen/archive/refs/heads/feature/ui-v2.tar.gz"
+        claim_file_ok = _obj(r_claim_file["ok"])
+        validate_claims_resolve_url(claim_file_ok)
+        dl_items = _list_objs(claim_file_ok["download"])
+        assert dl_items[0]["expected_checksum"] == f"sha256:{SHA_DMG_HEX}"
+        assert "Authorization" not in json.dumps(claim_file_ok)
 
         sess.call({"id": 8, "op": "shutdown"})
     finally:

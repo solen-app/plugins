@@ -297,7 +297,7 @@ def _hello_frame(tmp_path: Path, opts: _HelloOpts | None = None) -> dict[str, ob
     return {
         "id": 0,
         "op": "hello",
-        "protocol": 2,
+        "protocol": 3,
         "ui_versions": [1, 2],
         "session": {
             "mode": "multiplex",
@@ -367,7 +367,13 @@ def _open_pipe(
     fake: FakeTdTransport, tmp_path: Path, opts: _HelloOpts | None = None
 ) -> tuple[_LivePipe, dict[str, object]]:
     app: solen_plugin.Plugin
-    app, _ = tg_mod.create_plugin(lambda: fake)
+    app, svc = tg_mod.create_plugin(lambda: fake)
+
+    def _legacy_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        with svc.route(ctx, req):
+            return _obj(svc.handle_browse(ctx, req))
+
+    app.register("browse", _legacy_browse)
     pipe = _LivePipe(app)
     pipe.send(_hello_frame(tmp_path, opts))
     ack, _ = pipe.recv_terminal(0)
@@ -376,10 +382,12 @@ def _open_pipe(
 
 def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
     manifest = _obj(json.loads(Path(tg_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
-    assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
-    assert manifest["min_solen_version"] == "0.7.2"
+    expected_v3 = 3
+    assert manifest["protocol"] == expected_v3
+    assert manifest["min_solen_version"] == "0.7.12"
     assert manifest["session"] == {"mode": "multiplex", "scope": "account"}
     assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
+    assert _obj(manifest["provides"])["storage"] == {"version": 1, "accounts": True}
     assert manifest["name"] == "Telegram"
     assert _obj(manifest["name_i18n"]) == {"zh-Hans": "Telegram", "zh-Hant": "Telegram", "en": "Telegram"}
     settings_by_key = {str(item["key"]): item for item in _items(manifest["settings"])}
@@ -397,7 +405,7 @@ def test_manifest_compliance_and_quick_slot_zero_lock(tmp_path: Path) -> None:
     try:
         ack_ok = _obj(ack["ok"])
         assert ack_ok["id"] == "telegram"
-        assert ack_ok["protocol"] == EXPECTED_PROTOCOL_V2
+        assert ack_ok["protocol"] == expected_v3
         assert ack_ok["ui_version"] == EXPECTED_UI_V2
         assert ack_ok["session"] == "multiplex"
         assert ack_ok["package_version"] == "1.8.72"

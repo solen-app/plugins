@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "gallery"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-Gallery-Plugin/0.1.0 (+https://solenapp.org)"
+USER_AGENT = "Solen-Gallery-Plugin/0.2.0 (+https://solenapp.org)"
 BROWSE_HOST = "gallery.solen.invalid"
 BROWSE_PREFIX = f"https://{BROWSE_HOST}/"
 COMMONS_API_DEFAULT = "https://commons.wikimedia.org/w/api.php"
@@ -398,6 +398,47 @@ class GalleryService:
             solen_plugin.fail("unavailable", "该订阅源中未找到可下载的媒体附件")
         return {"entries": _record_items(ctx.data_dir, page.items[:MAX_EXPORT_ENTRIES])}
 
+    # --- 协议第 3 版：claims.resolve_url ---
+
+    @staticmethod
+    def _to_contract_download_item(item: MediaItem, *, formatted_title: bool) -> dict[str, object]:
+        out: dict[str, object] = {
+            "id": item.item_id,
+            "title": _format_entry_title(item) if formatted_title else single_line(item.title, MAX_LABEL_BYTES),
+            "url": item.media_url,
+            "headers": {"User-Agent": USER_AGENT},
+        }
+        if item.size is not None and item.size >= 0:
+            out["size"] = item.size
+        return out
+
+    def handle_claims_resolve_url(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """解析图集/播客链接，返回协议第 3 版 `{ download: Item[] }` 批次下载项。"""
+        raw_url = _as_str(req.get("url")).strip()
+        if not raw_url:
+            solen_plugin.fail("unsupported", "claims.resolve_url 请求缺少 url")
+        if raw_url.startswith(BROWSE_PREFIX):
+            cached = _lookup_cached_item(ctx.data_dir, raw_url)
+            if cached is None:
+                solen_plugin.fail("unavailable", "本机没有这条合集条目记录")
+            return {"download": [self._to_contract_download_item(cached, formatted_title=False)]}
+        commons = parse_commons_target(raw_url)
+        if commons is not None:
+            kind, name = commons
+            if kind == "file":
+                single = self._fetch_commons_single_file(name, ctx)
+                return {"download": [self._to_contract_download_item(single, formatted_title=False)]}
+            items = self._resolve_commons_category(name, ctx)
+            return {"download": [self._to_contract_download_item(it, formatted_title=True) for it in items]}
+        page = self._fetch_feed_collection(raw_url, ctx)
+        if not page.items:
+            solen_plugin.fail("unavailable", "该订阅源中未找到可下载的媒体附件")
+        return {
+            "download": [
+                self._to_contract_download_item(it, formatted_title=True) for it in page.items[:MAX_EXPORT_ENTRIES]
+            ]
+        }
+
     # --- browse ---
 
     def handle_browse(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
@@ -638,26 +679,16 @@ def create_plugin(
     commons_api_url: str = COMMONS_API_DEFAULT,
     allow_loopback_http: bool = False,
 ) -> tuple[solen_plugin.Plugin, GalleryService]:
-    """装配并返回 Gallery 协议 2 插件与服务对象。"""
+    """装配并返回 Gallery 协议 3 插件与服务对象。"""
     app = solen_plugin.Plugin.from_manifest(MANIFEST_PATH)
     svc = GalleryService(
         transport_factory,
         commons_api_url=commons_api_url,
         allow_loopback_http=allow_loopback_http,
     )
-
-    @app.on_hello
-    def on_hello(_ctx: solen_plugin.Context) -> None:
-        return None
-
-    @app.on("resolve")
-    def on_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_resolve(ctx, req)
-
-    @app.on("browse")
-    def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_browse(ctx, req)
-
+    app.on_hello(lambda _ctx: None)
+    app.register("resolve", svc.handle_resolve)
+    app.register("claims.resolve_url", svc.handle_claims_resolve_url)
     return app, svc
 
 

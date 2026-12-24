@@ -47,6 +47,11 @@ from gh_content import (
     resolve_tags_list,
     split_ref_and_path,
 )
+from gh_generic import (
+    build_account_list_page,
+    build_repo_page,
+    build_search_page,
+)
 from gh_http import (
     HTTP_FORBIDDEN,
     HTTP_GONE,
@@ -2715,6 +2720,170 @@ class GitHubService:
                     tmp_file.unlink()
         return {}
 
+    # --- 协议第 3 版：generic / claims ---
+
+    def _make_generic_hooks(self, env: _ReqEnv) -> _GhGenericHooks:
+        def _api_call(path_or_url: str) -> tuple[object, Mapping[str, str]]:
+            data, resp = self._api_json(path_or_url, env.auth, env.proxy, env.ctx)
+            return data, resp.headers
+
+        def _require_account() -> None:
+            if not env.auth.token:
+                fail_account_required("请先登录 GitHub 账号以查看个人列表", reason="missing")
+
+        def _lookup_sum(
+            full_repo: str,
+            release_id: int,
+            raw_assets: Sequence[Mapping[str, object]],
+            asset_name: str,
+        ) -> str | None:
+            return self._lookup_release_checksum(full_repo, release_id, raw_assets, asset_name, env)
+
+        return _GhGenericHooks(_api_call, _require_account, _lookup_sum, has_token=bool(env.auth.token))
+
+    def handle_generic_search(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """执行协议第 3 版 `generic.search`，搜索公开或有权访问的 GitHub 仓库。"""
+        env = self._make_env(ctx, req)
+        return build_search_page(
+            self._make_generic_hooks(env),
+            _as_str(req.get("q")),
+            _as_dict(req.get("filters")),
+            req.get("cursor"),
+        )
+
+    def handle_generic_list(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """执行协议第 3 版 `generic.list`，支持账户列表与仓库逐层页面浏览。"""
+        env = self._make_env(ctx, req)
+        target = _as_str(req.get("target")).strip()
+        if not target:
+            solen_plugin.fail("other", "generic.list 缺少 target")
+        hooks = self._make_generic_hooks(env)
+        if target in {"starred", "repos"}:
+            return build_account_list_page(hooks, target, req.get("cursor"))
+        if target.startswith("repo:"):
+            return build_repo_page(
+                hooks,
+                target,
+                tab_override=_as_str(req.get("tab")).strip(),
+                filters=_as_dict(req.get("filters")),
+                cursor=req.get("cursor"),
+            )
+        return solen_plugin.fail("unsupported", f"不支持的 GitHub generic target：{target}")
+
+    def handle_claims_resolve_url(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """执行协议第 3 版 `claims.resolve_url`：容器链接返回 `open.generic`，单文件返回 `download`。"""
+        raw_url = _as_str(req.get("url")).strip()
+        parsed = parse_github_url(raw_url)
+        env = self._make_env(ctx, req)
+
+        container_target = self._container_target_for_url(parsed, env)
+        if container_target is not None:
+            return {"open": {"generic": {"target": container_target}}}
+
+        resolved = self.handle_resolve(ctx, req)
+        redirect = _as_dict(resolved.get("redirect"))
+        if redirect:
+            return {"download": [self._download_item_from_redirect(redirect, parsed)]}
+        media = _as_dict(resolved.get("media"))
+        formats = _as_dict_list(media.get("formats"))
+        if not formats:
+            solen_plugin.fail("unavailable", "未能解析出可下载的文件")
+        fmt = formats[0]
+        dl_url = _as_str(fmt.get("url")).strip()
+        dl_item: dict[str, object] = {
+            "id": single_line(_as_str(media.get("id")) or parsed.full_repo, 256),
+            "title": single_line(_as_str(media.get("title")) or parsed.asset_name or parsed.repo, 256),
+            "url": dl_url,
+        }
+        size_obj = _as_dict(fmt.get("size"))
+        size_bytes = _as_int(size_obj.get("bytes"), 0)
+        if size_bytes > 0:
+            dl_item["size"] = size_bytes
+        checksum = _as_str(fmt.get("expected_checksum")).strip()
+        if checksum:
+            dl_item["expected_checksum"] = checksum
+        # 绝不将个人 Token 写入宿主直链头
+        safe_headers = {
+            k: v
+            for k, v in (_as_dict(fmt.get("headers"))).items()
+            if isinstance(v, str) and k.lower() != "authorization"
+        }
+        if safe_headers:
+            dl_item["headers"] = safe_headers
+        return {"download": [dl_item]}
+
+    @staticmethod
+    def _download_item_from_redirect(redirect: Mapping[str, object], parsed: ParsedGitHubUrl) -> dict[str, object]:
+        dl_item: dict[str, object] = {
+            "id": single_line(f"{parsed.full_repo}:{parsed.tag}:{parsed.asset_name or parsed.repo}", 256),
+            "title": single_line(_as_str(redirect.get("filename")) or parsed.asset_name or parsed.repo, 256),
+            "url": _as_str(redirect.get("url")).strip(),
+        }
+        size_bytes = _as_int(redirect.get("size"), 0)
+        if size_bytes > 0:
+            dl_item["size"] = size_bytes
+        checksum = _as_str(redirect.get("expected_checksum")).strip()
+        if checksum:
+            dl_item["expected_checksum"] = checksum
+        safe_headers = {
+            k: v
+            for k, v in (_as_dict(redirect.get("headers"))).items()
+            if isinstance(v, str) and k.lower() != "authorization"
+        }
+        if safe_headers:
+            dl_item["headers"] = safe_headers
+        return dl_item
+
+    def _container_target_for_url(self, parsed: ParsedGitHubUrl, env: _ReqEnv) -> str | None:
+        direct_map = {
+            "repo_root": f"repo:{parsed.full_repo}",
+            "release_list": f"repo:{parsed.full_repo}:releases",
+            "release_latest": f"repo:{parsed.full_repo}:releases:latest",
+            "release_tag": f"repo:{parsed.full_repo}:releases:{parsed.tag}",
+            "tags_list": f"repo:{parsed.full_repo}:tags",
+        }
+        if parsed.kind in direct_map:
+            return direct_map[parsed.kind]
+        if parsed.kind == "tree_path":
+            ref, subpath = split_ref_and_path(
+                self._content_hooks(env), parsed.owner, parsed.repo, parsed.raw_segments, require_subpath=False
+            )
+            return f"repo:{parsed.full_repo}:tree:{ref}:{subpath}" if subpath else f"repo:{parsed.full_repo}:tree:{ref}"
+        return None
+
+
+class _GhGenericHooks:
+    def __init__(
+        self,
+        api_call: Callable[[str], tuple[object, Mapping[str, str]]],
+        require_account: Callable[[], None],
+        lookup_sum: Callable[[str, int, Sequence[Mapping[str, object]], str], str | None],
+        *,
+        has_token: bool,
+    ) -> None:
+        self._api_call = api_call
+        self._require_account = require_account
+        self._lookup_sum = lookup_sum
+        self._has_token = has_token
+
+    def api_json(self, path_or_url: str) -> tuple[object, Mapping[str, str]]:
+        return self._api_call(path_or_url)
+
+    def require_account_token(self) -> None:
+        self._require_account()
+
+    def lookup_release_checksum(
+        self,
+        full_repo: str,
+        release_id: int,
+        raw_assets: Sequence[Mapping[str, object]],
+        asset_name: str,
+    ) -> str | None:
+        return self._lookup_sum(full_repo, release_id, raw_assets, asset_name)
+
+    def has_token(self) -> bool:
+        return self._has_token
+
 
 def _plan_checksum_fetches(
     assets: Sequence[Mapping[str, object]],
@@ -2812,42 +2981,19 @@ def _is_rate_limited(resp: HttpResponse, redacted_msg: str) -> bool:
 def create_plugin(
     transport_factory: Callable[[], GhTransport] | None = None,
 ) -> tuple[solen_plugin.Plugin, GitHubService]:
-    """构造绑定到指定传输层工厂的 `github` 插件实例与服务对象。"""
+    """构造绑定到指定传输层工厂的 `github` 协议 3 插件实例与服务对象。"""
     app = solen_plugin.Plugin.from_manifest(MANIFEST_PATH)
     svc = GitHubService(transport_factory)
-
-    @app.on_hello
-    def on_hello(ctx: solen_plugin.Context) -> str | None:
-        return svc.on_hello(ctx)
-
-    @app.on_shutdown
-    def on_shutdown() -> None:
-        svc.on_shutdown()
-
-    @app.on("login")
-    def on_login(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_login(ctx, req)
-
-    @app.on("logout")
-    def on_logout(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_logout(ctx, req)
-
-    @app.on("browse")
-    def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_browse(ctx, req)
-
-    @app.on("resolve")
-    def on_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_resolve(ctx, req)
-
-    @app.on("download")
-    def on_download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_download(ctx, req)
-
-    @app.on("cleanup")
-    def on_cleanup(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_cleanup(ctx, req)
-
+    app.on_hello(svc.on_hello)
+    app.on_shutdown(svc.on_shutdown)
+    app.register("login", svc.handle_login)
+    app.register("logout", svc.handle_logout)
+    app.register("resolve", svc.handle_resolve)
+    app.register("download", svc.handle_download)
+    app.register("cleanup", svc.handle_cleanup)
+    app.register("claims.resolve_url", svc.handle_claims_resolve_url)
+    app.register("generic.search", svc.handle_generic_search)
+    app.register("generic.list", svc.handle_generic_list)
     return app, svc
 
 

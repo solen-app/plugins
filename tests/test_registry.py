@@ -859,3 +859,284 @@ def test_ui_entry_requires_account_validation() -> None:
     }
     with pytest.raises(RegistryError, match="布尔值"):
         validate_manifest_compat(bad_type)
+
+
+def test_manifest_v3_provides_validation_and_version_floor() -> None:
+    storage_v3: dict[str, object] = {
+        "protocol": 3,
+        "id": "dav-v3",
+        "min_solen_version": "0.7.12",
+        "name": "WebDAV V3",
+        "version": "0.2.0",
+        "entry": "main.py",
+        "ops": [
+            "resolve",
+            "download",
+            "login",
+            "logout",
+            "cleanup",
+            "claims.resolve_url",
+            "storage.roots",
+            "storage.list",
+            "storage.resolve",
+        ],
+        "runtimes": ["python"],
+        "session": {"mode": "multiplex", "scope": "account"},
+        "ui": {"version": 2, "entries": []},
+        "provides": {
+            "claims": {"hosts": ["dav.example.test"]},
+            "storage": {"version": 1, "accounts": True},
+        },
+    }
+    assert validate_manifest_compat(storage_v3) == (3, "0.7.12", 2, False)
+
+    # protocol: 3 的 min_solen_version 低于 0.7.12：拒绝
+    with pytest.raises(RegistryError, match=r"不低于 0\.7\.12"):
+        validate_manifest_compat({**storage_v3, "min_solen_version": "0.7.11"})
+
+    # protocol < 3 携带 provides：拒绝
+    with pytest.raises(RegistryError, match=r"protocol < 3.*provides"):
+        validate_manifest_compat({**storage_v3, "protocol": 2, "ops": ["resolve", "login", "logout"]})
+
+    # protocol: 3 缺少 provides：拒绝
+    no_provides = {k: v for k, v in storage_v3.items() if k != "provides"}
+    with pytest.raises(RegistryError, match="必须声明非空 provides"):
+        validate_manifest_compat(no_provides)
+
+    # 未知契约键：拒绝
+    with pytest.raises(RegistryError, match="未知契约"):
+        validate_manifest_compat({**storage_v3, "provides": {"unknown_cap": {"version": 1}}})
+
+    # storage 缺少必需 ops：拒绝
+    with pytest.raises(RegistryError, match=r"storage\.resolve"):
+        validate_manifest_compat(
+            {
+                **storage_v3,
+                "ops": ["login", "logout", "claims.resolve_url", "storage.roots", "storage.list"],
+            }
+        )
+
+    # generic + lists + video + torrent 合法结构
+    generic_v3: dict[str, object] = {
+        "protocol": 3,
+        "id": "gen-v3",
+        "min_solen_version": "0.7.12",
+        "name": "Generic V3",
+        "version": "0.2.0",
+        "entry": "main.py",
+        "ops": ["login", "logout", "claims.resolve_url", "generic.search", "generic.list"],
+        "runtimes": ["python"],
+        "ui": {"version": 2, "entries": []},
+        "provides": {
+            "claims": {"hosts": ["gen.example.test"]},
+            "generic": {
+                "version": 1,
+                "search": {"filters": []},
+                "lists": [
+                    {
+                        "id": "starred",
+                        "title": "我的星标",
+                        "title_i18n": {"zh-Hans": "我的星标", "zh-Hant": "我的星標", "en": "Starred"},
+                        "requires_account": True,
+                    }
+                ],
+            },
+        },
+    }
+    assert validate_manifest_compat(generic_v3) == (3, "0.7.12", 2, False)
+
+    # generic.lists requires_account=True 但缺少 login：拒绝
+    with pytest.raises(RegistryError, match="login"):
+        validate_manifest_compat(
+            {
+                **generic_v3,
+                "ops": ["claims.resolve_url", "generic.search", "generic.list"],
+                "ui": {"version": 2, "entries": []},
+            }
+        )
+
+    # video & torrent 声明校验
+    vt_v3: dict[str, object] = {
+        "protocol": 3,
+        "id": "vt-v3",
+        "min_solen_version": "0.7.12",
+        "name": "VT V3",
+        "version": "0.2.0",
+        "entry": "main.py",
+        "ops": [
+            "video.categories",
+            "video.search",
+            "video.browse",
+            "video.detail",
+            "video.resolve",
+            "video.validate_instance",
+            "torrent.search",
+            "torrent.files",
+        ],
+        "runtimes": ["python"],
+        "provides": {
+            "video": {
+                "version": 1,
+                "search": True,
+                "browse": True,
+                "instances": {
+                    "import": "lines",
+                    "fields": [{"type": "text", "key": "api", "label": "接口地址"}],
+                },
+            },
+            "torrent": {"version": 1, "files": True},
+        },
+    }
+    assert validate_manifest_compat(vt_v3) == (3, "0.7.12", None, False)
+
+
+def _select_compatible_release(
+    releases: list[dict[str, object]],
+    *,
+    host_version: tuple[int, int, int],
+    max_protocol: int,
+) -> dict[str, object] | None:
+    """模拟宿主从 index-v2.json 渠道发布列表按兼容条件挑选最新版本。"""
+    for rel in releases:
+        raw_proto = rel.get("protocol", 1)
+        proto = raw_proto if isinstance(raw_proto, int) and not isinstance(raw_proto, bool) else 1
+        if proto > max_protocol:
+            continue
+        raw_min = rel.get("min_solen_version")
+        if isinstance(raw_min, str) and raw_min:
+            parts = tuple(int(p) for p in raw_min.split("."))
+            if parts > host_version:
+                continue
+        return rel
+    return None
+
+
+def test_index_v2_preserves_v2_release_when_upgrading_to_protocol_v3(tmp_path: Path) -> None:
+    # 1. 先发布 0.1.1（protocol: 2, min_solen_version: "0.7.2"）
+    pdir = _make_sample_plugin(tmp_path, "webdav", version="0.1.1")
+    v2_manifest: dict[str, object] = {
+        "protocol": 2,
+        "id": "webdav",
+        "min_solen_version": "0.7.2",
+        "name": "WebDAV / OpenList",
+        "version": "0.1.1",
+        "description": "v2",
+        "author": "solen",
+        "entry": "main.py",
+        "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+        "runtimes": ["python"],
+        "session": {"mode": "multiplex", "scope": "account"},
+        "ui": {
+            "version": 2,
+            "entries": [{"key": "files", "op": "browse", "label": "浏览文件", "requires_account": True}],
+        },
+        "claims": [{"hosts": ["webdav.solen.invalid"]}],
+    }
+    (pdir / "plugin.json").write_text(json.dumps(v2_manifest, indent=2) + "\n", encoding="utf-8")
+
+    # 同仓库保留一个 0.6.x 兼容的 legacy 插件以核验 index.json 不被破坏
+    legacy_dir = _make_sample_plugin(tmp_path, "legacy-p1", version="1.0.0")
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    _pack_test_meta(legacy_dir, artifacts, "1.0.0", min_solen_version=None, legacy_compatible=True)
+    b_v2 = _pack_test_meta(pdir, artifacts, "0.1.1", min_solen_version="0.7.2", legacy_compatible=False)
+    b_v2 = dataclasses.replace(b_v2, protocol=2, ui_version=2)
+    (artifacts / "webdav-stable.meta.json").write_text(json.dumps(b_v2.to_json_dict()), encoding="utf-8")
+
+    out_v1 = tmp_path / "dist" / "index.json"
+    out_v2 = tmp_path / "dist" / "index-v2.json"
+    v1_first = build_and_publish_index(
+        PublishOptions(
+            repo_dir=tmp_path,
+            repository="solen-app/plugins",
+            commit="a" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=None,
+            prev_index_v2=None,
+            upload=False,
+            now_ts=BASE_TS,
+        )
+    )
+    v2_first = json.loads(out_v2.read_text(encoding="utf-8"))
+
+    # 2. 升级到 0.2.0（protocol: 3, min_solen_version: "0.7.12", provides.storage + provides.claims）
+    v3_provides: dict[str, object] = {
+        "claims": {"hosts": ["webdav.solen.invalid"]},
+        "storage": {"version": 1, "accounts": True},
+    }
+    v3_manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "webdav",
+        "min_solen_version": "0.7.12",
+        "name": "WebDAV / OpenList",
+        "version": "0.2.0",
+        "description": "v3",
+        "author": "solen",
+        "entry": "main.py",
+        "ops": [
+            "resolve",
+            "download",
+            "login",
+            "logout",
+            "cleanup",
+            "claims.resolve_url",
+            "storage.roots",
+            "storage.list",
+            "storage.resolve",
+        ],
+        "runtimes": ["python"],
+        "session": {"mode": "multiplex", "scope": "account"},
+        "ui": {"version": 2, "entries": []},
+        "provides": v3_provides,
+        "claims": [{"hosts": ["webdav.solen.invalid"]}],
+    }
+    (pdir / "plugin.json").write_text(json.dumps(v3_manifest, indent=2) + "\n", encoding="utf-8")
+    b_v3 = _pack_test_meta(pdir, artifacts, "0.2.0", min_solen_version="0.7.12", legacy_compatible=False)
+    b_v3 = dataclasses.replace(b_v3, protocol=3, ui_version=2, provides=v3_provides)
+    (artifacts / "webdav-stable.meta.json").write_text(json.dumps(b_v3.to_json_dict()), encoding="utf-8")
+
+    v1_second = build_and_publish_index(
+        PublishOptions(
+            repo_dir=tmp_path,
+            repository="solen-app/plugins",
+            commit="b" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=v1_first,
+            prev_index_v2=v2_first,
+            upload=False,
+            now_ts=NEXT_TS,
+        )
+    )
+    v2_second = json.loads(out_v2.read_text(encoding="utf-8"))
+
+    # index.json 保持纯净，仅含 0.6.x 兼容的 legacy-p1
+    assert [(as_dict(p) or {})["id"] for p in as_list(v1_second["plugins"])] == ["legacy-p1"]
+
+    # index-v2.json 中 webdav.stable 同时保留 0.2.0（protocol 3）与 0.1.1（protocol 2）
+    v2_plugins = {str((as_dict(p) or {})["id"]): as_dict(p) or {} for p in as_list(v2_second["plugins"])}
+    webdav_channels = as_dict(v2_plugins["webdav"]["channels"]) or {}
+    releases = [as_dict(r) or {} for r in as_list(webdav_channels["stable"])]
+    expected_proto_v3 = 3
+    expected_proto_v2 = 2
+    assert [r["version"] for r in releases] == ["0.2.0", "0.1.1"]
+    assert releases[0]["protocol"] == expected_proto_v3
+    assert releases[0]["min_solen_version"] == "0.7.12"
+    assert releases[0]["provides"] == v3_provides
+    assert releases[1]["protocol"] == expected_proto_v2
+    assert releases[1]["min_solen_version"] == "0.7.2"
+    assert "provides" not in releases[1]
+
+    # 模拟旧宿主 Solen 0.7.11（最高支持 protocol 2）精准选中 0.1.1
+    picked_old = _select_compatible_release(releases, host_version=(0, 7, 11), max_protocol=2)
+    assert picked_old is not None
+    assert picked_old["version"] == "0.1.1"
+
+    # 模拟新宿主 Solen 0.7.12（支持 protocol 3）自动选中 0.2.0
+    picked_new = _select_compatible_release(releases, host_version=(0, 7, 12), max_protocol=3)
+    assert picked_new is not None
+    assert picked_new["version"] == "0.2.0"

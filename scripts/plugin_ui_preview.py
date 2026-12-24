@@ -794,3 +794,278 @@ def render_view_html(
         parts.append(f'<div class="actions">{"".join(action_btns)}</div>')
     parts.append("</div></body></html>\n")
     return "\n".join(parts)
+
+
+# --- 协议第 3 版（provides）契约响应校验 ---
+
+V3_STORAGE_ROOT_KINDS: frozenset[str] = frozenset({"folder", "chat", "group", "topic"})
+V3_GENERIC_VIEWS: frozenset[str] = frozenset({"rows", "grid", "chips"})
+V3_IMAGE_ASPECTS: frozenset[str] = frozenset({"poster", "wide", "square", "icon"})
+V3_OPEN_KINDS: frozenset[str] = frozenset({"download", "page", "expand"})
+V3_ATTR_KEYS: frozenset[str] = frozenset(
+    {
+        "size",
+        "duration",
+        "updated_at",
+        "year",
+        "episodes",
+        "files",
+        "seeders",
+        "leechers",
+        "downloads",
+        "likes",
+        "stars",
+        "resolution",
+        "language",
+        "region",
+        "license",
+    }
+)
+V3_IDENTITY_KEYS: frozenset[str] = frozenset({"infohash", "sha256", "imdb", "tmdb", "douban"})
+V3_MAX_HEADER_DESC_CHARS = 600
+V3_MAX_TABS_OPTIONS = 12
+V3_MAX_FILTERS = 4
+V3_MAX_COLUMNS = 3
+V3_MAX_BADGES = 3
+V3_MAX_BADGE_CHARS = 12
+V3_MAX_CURSOR_BYTES = 256
+
+
+def _validate_v3_image(raw: object, what: str) -> None:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = f"{what} 须为对象"
+        raise UiValidationError(msg)
+    url = obj.get("url")
+    if not isinstance(url, str) or not url.startswith("https://"):
+        msg = f"{what}.url 须为 https:// 地址，收到 {url!r}"
+        raise UiValidationError(msg)
+    aspect = obj.get("aspect")
+    if not isinstance(aspect, str) or aspect not in V3_IMAGE_ASPECTS:
+        msg = f"{what}.aspect 不合法：{aspect!r}"
+        raise UiValidationError(msg)
+
+
+def _validate_v3_attrs(raw: object, what: str) -> None:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = f"{what} 须为对象"
+        raise UiValidationError(msg)
+    unknown = set(obj) - V3_ATTR_KEYS
+    if unknown:
+        msg = f"{what} 包含不在封闭词表中的键：{sorted(unknown)}"
+        raise UiValidationError(msg)
+
+
+def _validate_v3_badges(raw: object, what: str) -> None:
+    badges = _require_list(raw, f"{what}.badges")
+    if len(badges) > V3_MAX_BADGES:
+        msg = f"{what}.badges 最多允许 {V3_MAX_BADGES} 个"
+        raise UiValidationError(msg)
+    for idx, badge in enumerate(badges):
+        if not isinstance(badge, str) or not badge.strip() or len(badge) > V3_MAX_BADGE_CHARS:
+            msg = f"{what}.badges[{idx}] 须为 1..{V3_MAX_BADGE_CHARS} 字符的非空字符串"
+            raise UiValidationError(msg)
+
+
+def _validate_v3_open(raw: object, what: str) -> None:
+    open_obj = as_dict(raw)
+    if open_obj is None:
+        msg = f"{what}.open 须为对象"
+        raise UiValidationError(msg)
+    kind = open_obj.get("kind")
+    if not isinstance(kind, str) or kind not in V3_OPEN_KINDS:
+        msg = f"{what}.open.kind 不合法：{kind!r}"
+        raise UiValidationError(msg)
+    if kind in {"page", "expand"}:
+        target = open_obj.get("target")
+        if not isinstance(target, str) or not target.strip():
+            msg = f"{what}.open.target 须为非空字符串"
+            raise UiValidationError(msg)
+
+
+def _validate_v3_item(raw: object, what: str) -> None:
+    item = as_dict(raw)
+    if item is None:
+        msg = f"{what} 须为对象"
+        raise UiValidationError(msg)
+    for req_key in ("id", "title"):
+        val = item.get(req_key)
+        if not isinstance(val, str) or not val.strip():
+            msg = f"{what}.{req_key} 须为非空字符串"
+            raise UiValidationError(msg)
+    if item.get("image") is not None:
+        _validate_v3_image(item["image"], f"{what}.image")
+    if item.get("badges") is not None:
+        _validate_v3_badges(item["badges"], what)
+    if item.get("attrs") is not None:
+        _validate_v3_attrs(item["attrs"], f"{what}.attrs")
+    if item.get("identities") is not None:
+        ident = as_dict(item["identities"])
+        if ident is None:
+            msg = f"{what}.identities 须为对象"
+            raise UiValidationError(msg)
+        unknown_id = set(ident) - V3_IDENTITY_KEYS
+        if unknown_id:
+            msg = f"{what}.identities 包含未知键：{sorted(unknown_id)}"
+            raise UiValidationError(msg)
+    _validate_v3_open(item.get("open"), what)
+
+
+def _validate_v3_header(raw: object) -> None:
+    header = as_dict(raw)
+    if header is None or not isinstance(header.get("title"), str) or not str(header["title"]).strip():
+        msg = "Page.header.title 须为非空字符串"
+        raise UiValidationError(msg)
+    desc = header.get("description")
+    if desc is not None and (not isinstance(desc, str) or len(desc) > V3_MAX_HEADER_DESC_CHARS):
+        msg = f"Page.header.description 须为不超过 {V3_MAX_HEADER_DESC_CHARS} 字符的字符串"
+        raise UiValidationError(msg)
+    if header.get("image") is not None:
+        _validate_v3_image(header["image"], "Page.header.image")
+    if header.get("attrs") is not None:
+        _validate_v3_attrs(header["attrs"], "Page.header.attrs")
+
+
+def _validate_v3_columns(raw: object) -> None:
+    cols = _require_list(raw, "Page.columns")
+    if len(cols) > V3_MAX_COLUMNS:
+        msg = f"Page.columns 最多允许 {V3_MAX_COLUMNS} 列"
+        raise UiValidationError(msg)
+    for col in cols:
+        if not isinstance(col, str) or col not in V3_ATTR_KEYS:
+            msg = f"Page.columns 包含不在封闭词表中的列：{col!r}"
+            raise UiValidationError(msg)
+
+
+def _validate_v3_page_controls(page: Mapping[str, object]) -> None:
+    if page.get("tabs") is not None:
+        tabs = as_dict(page["tabs"])
+        if tabs is None:
+            msg = "Page.tabs 须为对象"
+            raise UiValidationError(msg)
+        if len(_require_list(tabs.get("options"), "Page.tabs.options")) > V3_MAX_TABS_OPTIONS:
+            msg = f"Page.tabs.options 最多允许 {V3_MAX_TABS_OPTIONS} 项"
+            raise UiValidationError(msg)
+    if page.get("filters") is not None and len(_require_list(page["filters"], "Page.filters")) > V3_MAX_FILTERS:
+        msg = f"Page.filters 最多允许 {V3_MAX_FILTERS} 项"
+        raise UiValidationError(msg)
+    if page.get("columns") is not None:
+        _validate_v3_columns(page["columns"])
+    if page.get("next_cursor") is not None:
+        cursor = page["next_cursor"]
+        if not isinstance(cursor, str) or len(cursor.encode("utf-8")) > V3_MAX_CURSOR_BYTES:
+            msg = f"Page.next_cursor 须为不超过 {V3_MAX_CURSOR_BYTES} 字节的字符串"
+            raise UiValidationError(msg)
+
+
+def validate_generic_page(page: Mapping[str, object]) -> None:
+    """校验协议第 3 版 `generic.list` / `generic.search` 返回的 `Page` 数据契约。"""
+    title = page.get("title")
+    if not isinstance(title, str) or not title.strip():
+        msg = "Page.title 须为非空字符串"
+        raise UiValidationError(msg)
+    view = page.get("view")
+    if not isinstance(view, str) or view not in V3_GENERIC_VIEWS:
+        msg = f"Page.view 不合法：{view!r}"
+        raise UiValidationError(msg)
+    if page.get("header") is not None:
+        _validate_v3_header(page["header"])
+    _validate_v3_page_controls(page)
+    sections = _require_list(page.get("sections"), "Page.sections")
+    for s_idx, raw_sec in enumerate(sections):
+        sec = as_dict(raw_sec)
+        if sec is None:
+            msg = f"Page.sections[{s_idx}] 须为对象"
+            raise UiValidationError(msg)
+        if sec.get("view") is not None:
+            sec_view = sec["view"]
+            if not isinstance(sec_view, str) or sec_view not in V3_GENERIC_VIEWS:
+                msg = f"Page.sections[{s_idx}].view 不合法：{sec_view!r}"
+                raise UiValidationError(msg)
+        for i_idx, raw_item in enumerate(as_list(sec.get("items"))):
+            _validate_v3_item(raw_item, f"Page.sections[{s_idx}].items[{i_idx}]")
+
+
+def validate_storage_roots(resp: Mapping[str, object]) -> None:
+    """校验协议第 3 版 `storage.roots` 响应。"""
+    roots = _require_list(resp.get("roots"), "storage.roots.roots")
+    for idx, raw_root in enumerate(roots):
+        root = as_dict(raw_root)
+        if root is None:
+            msg = f"storage.roots[{idx}] 须为对象"
+            raise UiValidationError(msg)
+        for key in ("id", "name"):
+            val = root.get(key)
+            if not isinstance(val, str) or not val.strip():
+                msg = f"storage.roots[{idx}].{key} 须为非空字符串"
+                raise UiValidationError(msg)
+        kind = root.get("kind")
+        if not isinstance(kind, str) or kind not in V3_STORAGE_ROOT_KINDS:
+            msg = f"storage.roots[{idx}].kind 不合法：{kind!r}"
+            raise UiValidationError(msg)
+
+
+def validate_storage_list(resp: Mapping[str, object]) -> None:
+    """校验协议第 3 版 `storage.list` 响应。"""
+    entries = _require_list(resp.get("entries"), "storage.list.entries")
+    for idx, raw_entry in enumerate(entries):
+        entry = as_dict(raw_entry)
+        if entry is None:
+            msg = f"storage.list.entries[{idx}] 须为对象"
+            raise UiValidationError(msg)
+        if not isinstance(entry.get("name"), str) or not str(entry["name"]).strip():
+            msg = f"storage.list.entries[{idx}].name 须为非空字符串"
+            raise UiValidationError(msg)
+        if not isinstance(entry.get("path"), str):
+            msg = f"storage.list.entries[{idx}].path 须为字符串"
+            raise UiValidationError(msg)
+        if not isinstance(entry.get("dir"), bool):
+            msg = f"storage.list.entries[{idx}].dir 须为布尔值"
+            raise UiValidationError(msg)
+        if "thumb" in entry and entry["thumb"] is not None:
+            thumb = entry["thumb"]
+            if not isinstance(thumb, str) or not thumb.startswith("https://"):
+                msg = f"storage.list.entries[{idx}].thumb 须为 https:// 地址"
+                raise UiValidationError(msg)
+    if "next" in resp and resp["next"] is not None:
+        nxt = resp["next"]
+        if not isinstance(nxt, str) or len(nxt.encode("utf-8")) > V3_MAX_CURSOR_BYTES:
+            msg = f"storage.list.next 须为不超过 {V3_MAX_CURSOR_BYTES} 字节的字符串"
+            raise UiValidationError(msg)
+
+
+def validate_storage_resolve(resp: Mapping[str, object]) -> None:
+    """校验协议第 3 版 `storage.resolve` 响应。"""
+    url = resp.get("url")
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        msg = f"storage.resolve.url 须为 http(s) 地址，收到 {url!r}"
+        raise UiValidationError(msg)
+    if "headers" in resp and resp["headers"] is not None:
+        hdrs = as_dict(resp["headers"])
+        if hdrs is None:
+            msg = "storage.resolve.headers 须为对象"
+            raise UiValidationError(msg)
+
+
+def validate_claims_resolve_url(resp: Mapping[str, object]) -> None:
+    """校验协议第 3 版 `claims.resolve_url` 响应（`download` 与 `open` 互斥）。"""
+    has_download = "download" in resp
+    has_open = "open" in resp
+    if has_download == has_open:
+        msg = "claims.resolve_url 必须且只能返回 download 或 open 之一"
+        raise UiValidationError(msg)
+    if has_download:
+        items = _require_list(resp["download"], "claims.resolve_url.download")
+        if not items:
+            msg = "claims.resolve_url.download 不能为空数组"
+            raise UiValidationError(msg)
+        return
+    open_obj = as_dict(resp["open"])
+    if open_obj is None or len(open_obj) != 1:
+        msg = "claims.resolve_url.open 须为含单个契约目标键的对象"
+        raise UiValidationError(msg)
+    target_kind = next(iter(open_obj))
+    if target_kind not in {"video", "storage", "generic"}:
+        msg = f"claims.resolve_url.open 包含未知目标类型：{target_kind!r}"
+        raise UiValidationError(msg)

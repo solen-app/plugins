@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from plugin_loader import load_plugin_module
-from registry_pack import as_dict, as_list
+from plugin_ui_preview import validate_claims_resolve_url
+from registry_pack import as_dict, as_list, validate_manifest_compat
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -22,13 +23,11 @@ gal_mod: Any = load_plugin_module("gallery", "main")
 gal_feeds: Any = load_plugin_module("gallery", "gallery_feeds")
 gal_http: Any = load_plugin_module("gallery", "gallery_http")
 
-EXPECTED_PROTOCOL_V2 = 2
-EXPECTED_UI_V2 = 2
+EXPECTED_PROTOCOL_V3 = 3
 TOTAL_COMMONS_ITEMS = 120
 FIRST_PAGE_COUNT = 60
 EXPECTED_RSS_COUNT = 2
 EXPECTED_JSON_FEED_COUNT = 2
-EXPECTED_MULTI_BATCH_COUNT = 2
 
 
 def _obj(value: object) -> dict[str, object]:
@@ -53,7 +52,7 @@ def _run_stateless(
     hello: dict[str, object] = {
         "id": 0,
         "op": "hello",
-        "protocol": 2,
+        "protocol": 3,
         "ui_versions": [1, 2],
         "session": {"mode": "stateless"},
         "runtimes": {"python": "python3"},
@@ -196,12 +195,15 @@ def gallery_server() -> Iterator[str]:
 
 def test_manifest_xxe_and_ssrf_protection() -> None:
     manifest = _obj(json.loads(Path(gal_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
-    assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
+    assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.7.12", None, False)
+    assert manifest["protocol"] == EXPECTED_PROTOCOL_V3
     assert manifest["id"] == "gallery"
-    assert manifest["version"] == "0.1.1"
-    assert manifest["min_solen_version"] == "0.7.2"
+    assert manifest["version"] == "0.2.0"
+    assert manifest["min_solen_version"] == "0.7.12"
     assert "requires" not in manifest
-    assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
+    assert "ui" not in manifest
+    provides = _obj(manifest["provides"])
+    assert set(provides) == {"claims"}
 
     # 防 XXE
     xxe = b'<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY a "b">]><rss><channel/></rss>'
@@ -267,7 +269,7 @@ def test_resolve_expands_commons_rss_and_json_feed_with_dedup(gallery_server: st
     assert file_media["title"] == "Nebula.jpg"
 
 
-def test_browse_filter_reconciles_selection_by_stable_id_and_multi_batch_export(
+def test_claims_resolve_url_expands_collections_and_single_file(
     gallery_server: str,
     tmp_path: Path,
 ) -> None:
@@ -275,114 +277,41 @@ def test_browse_filter_reconciles_selection_by_stable_id_and_multi_batch_export(
     data_dir = tmp_path / "data"
     replies = _run_stateless(
         [
-            {"id": 1, "op": "browse", "flow": "g1", "event": "open", "entry": "collections", "proxy": ""},
             {
-                "id": 2,
-                "op": "browse",
-                "flow": "g1",
-                "rev": 1,
-                "event": "submit",
-                "action": "open_source",
-                "values": {"source_url": "Category:Astronomy"},
+                "id": 1,
+                "op": "claims.resolve_url",
+                "url": "https://commons.wikimedia.org/wiki/Category:Astronomy",
+                "proxy": "",
             },
-        ],
-        tmp_path,
-        commons_api_url=api_url,
-        data_dir=data_dir,
-    )
-    view1 = _obj(_obj(replies[1]["ok"])["view"])
-    list1 = next(b for b in _items(view1["blocks"]) if b.get("type") == "multi_list")
-    assert list1["more"] is True
-    first_batch = _items(list1["items"])
-    img_item = next(item for item in first_batch if "JPG" in str(item["detail"]))
-    aud_item = next(item for item in first_batch if "MP3" in str(item["detail"]))
-    img_id = str(img_item["id"])
-    aud_id = str(aud_item["id"])
-
-    # 同一会话内：切换筛选到 audio 时只保留 aud_id（剔除不匹配的 img_id），再暂存、翻页加载第 2 批并跨批导出
-    flow_replies = _run_stateless(
-        [
-            {"id": 1, "op": "browse", "flow": "g2", "event": "open", "entry": "collections", "proxy": ""},
-            {
-                "id": 2,
-                "op": "browse",
-                "flow": "g2",
-                "rev": 1,
-                "event": "submit",
-                "action": "open_source",
-                "values": {"source_url": "Category:Astronomy"},
-            },
-            {
-                "id": 3,
-                "op": "browse",
-                "flow": "g2",
-                "rev": 2,
-                "event": "submit",
-                "action": "apply_filter",
-                "values": {"kind": "audio", "keyword": "", "items": [img_id, aud_id]},
-            },
+            {"id": 2, "op": "claims.resolve_url", "url": f"{gallery_server}/podcast.xml", "proxy": ""},
+            {"id": 3, "op": "claims.resolve_url", "url": f"{gallery_server}/feed.json", "proxy": ""},
             {
                 "id": 4,
-                "op": "browse",
-                "flow": "g2",
-                "rev": 3,
-                "event": "submit",
-                "action": "stage_items",
-                "values": {"items": [aud_id]},
-            },
-            {"id": 5, "op": "browse", "flow": "g2", "rev": 4, "event": "extend", "key": "items"},
-        ],
-        tmp_path,
-        commons_api_url=api_url,
-        data_dir=data_dir,
-    )
-    filtered_view = _obj(_obj(flow_replies[2]["ok"])["view"])
-    filtered_list = next(b for b in _items(filtered_view["blocks"]) if b.get("type") == "multi_list")
-    # 切换筛选后按稳定 ID 核对：仅保留 aud_id，不按序号误选 img_id
-    assert filtered_list["value"] == [aud_id]
-
-    appended = _obj(flow_replies[4]["ok"])
-    page2_items = _items(appended["items"])
-    assert len(page2_items) > 0
-    page2_id = str(page2_items[0]["id"])
-
-    # 验证跨批暂存 + 最终导出
-    export_replies = _run_stateless(
-        [
-            {"id": 1, "op": "browse", "flow": "g3", "event": "open", "entry": "collections", "proxy": ""},
-            {
-                "id": 2,
-                "op": "browse",
-                "flow": "g3",
-                "rev": 1,
-                "event": "submit",
-                "action": "open_source",
-                "values": {"source_url": "Category:Astronomy"},
-            },
-            {
-                "id": 3,
-                "op": "browse",
-                "flow": "g3",
-                "rev": 2,
-                "event": "submit",
-                "action": "stage_items",
-                "values": {"items": [aud_id]},
-            },
-            {"id": 4, "op": "browse", "flow": "g3", "rev": 3, "event": "extend", "key": "items"},
-            {
-                "id": 5,
-                "op": "browse",
-                "flow": "g3",
-                "rev": 3,
-                "event": "submit",
-                "action": "import_items",
-                "values": {"items": [page2_id]},
+                "op": "claims.resolve_url",
+                "url": "https://commons.wikimedia.org/wiki/File:Nebula.jpg",
+                "proxy": "",
             },
         ],
         tmp_path,
         commons_api_url=api_url,
         data_dir=data_dir,
     )
-    exported = _items(_obj(export_replies[4]["ok"])["entries"])
-    assert len(exported) == EXPECTED_MULTI_BATCH_COUNT
-    assert {str(e["id"]) for e in exported} == {aud_id, page2_id}
+    for rep in replies:
+        validate_claims_resolve_url(_obj(rep["ok"]))
+
+    commons_dl = _items(_obj(replies[0]["ok"])["download"])
+    assert len(commons_dl) == TOTAL_COMMONS_ITEMS
+    assert len({str(item["id"]) for item in commons_dl}) == TOTAL_COMMONS_ITEMS
+
+    rss_dl = _items(_obj(replies[1]["ok"])["download"])
+    assert len(rss_dl) == EXPECTED_RSS_COUNT
+    assert str(rss_dl[0]["url"]) == f"{gallery_server}/ep1.mp3"
+
+    json_dl = _items(_obj(replies[2]["ok"])["download"])
+    assert len(json_dl) == EXPECTED_JSON_FEED_COUNT
+    assert str(json_dl[0]["url"]) == f"{gallery_server}/poster_a.png"
+
+    single_dl = _items(_obj(replies[3]["ok"])["download"])
+    assert len(single_dl) == 1
+    assert single_dl[0]["title"] == "Nebula.jpg"
+    assert str(single_dl[0]["url"]) == f"{gallery_server}/files/Nebula.jpg"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime as dt
 import hashlib
 import importlib
 import json
@@ -4223,6 +4224,285 @@ class TelegramService:
                 client.call({"@type": "deleteFile", "file_id": extracted.file_id}, timeout=3.0, ctx=ctx)
         return {}
 
+    # --- 协议第 3 版：storage / claims ---
+
+    @staticmethod
+    def _storage_mime_for(media: ExtractedMedia) -> str:
+        ext = (media.ext or "").lower()
+        mime_map = {
+            "mp4": "video/mp4",
+            "mkv": "video/x-matroska",
+            "mov": "video/quicktime",
+            "webm": "video/webm",
+            "mp3": "audio/mpeg",
+            "m4a": "audio/mp4",
+            "ogg": "audio/ogg",
+            "flac": "audio/flac",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "pdf": "application/pdf",
+            "zip": "application/zip",
+        }
+        if ext in mime_map:
+            return mime_map[ext]
+        kind_map = {
+            "video": "video/mp4",
+            "audio": "audio/mpeg",
+            "photo": "image/jpeg",
+            "document": "application/octet-stream",
+        }
+        return kind_map.get(media.kind, "application/octet-stream")
+
+    @staticmethod
+    def _storage_media_entry(chat_id: int, message: Mapping[str, object]) -> dict[str, object] | None:
+        extracted = extract_media_from_message(message)
+        if extracted is None:
+            return None
+        msg_id = _as_int(message.get("id"))
+        if msg_id <= 0:
+            return None
+        base_name = extracted.title
+        if extracted.ext and not base_name.lower().endswith(f".{extracted.ext.lower()}"):
+            base_name = f"{base_name}.{extracted.ext}"
+        entry: dict[str, object] = {
+            "name": _single_line(base_name, 256, fallback=f"media_{msg_id}"),
+            "path": f"msg:{chat_id}:{msg_id}",
+            "dir": False,
+            "mime": TelegramService._storage_mime_for(extracted),
+        }
+        if extracted.size is not None and extracted.size >= 0:
+            entry["size"] = extracted.size
+        msg_date = _as_int(message.get("date"))
+        if msg_date > 0:
+            ts = dt.datetime.fromtimestamp(msg_date, tz=dt.UTC)
+            entry["mtime"] = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if extracted.duration is not None and extracted.duration >= 0:
+            entry["duration"] = int(extracted.duration)
+        if extracted.height is not None and extracted.height > 0:
+            entry["resolution"] = f"{extracted.height}p"
+        return entry
+
+    @staticmethod
+    def _chat_kind_for_storage(chat: Mapping[str, object]) -> str:
+        ctype = _as_str(_as_dict(chat.get("type")).get("@type"))
+        if ctype in {"chatTypeSupergroup", "chatTypeBasicGroup"}:
+            return "group"
+        return "chat"
+
+    def handle_storage_roots(self, ctx: solen_plugin.Context, _req: Mapping[str, object]) -> dict[str, object]:
+        """返回 Telegram 账号的文件夹、已保存消息及顶层频道/群组根节点。"""
+        client = self._require_ready_client(ctx)
+        roots: list[dict[str, object]] = []
+        seen_ids: set[str] = set()
+
+        def _add_root(rid: str, name: str, kind: str) -> None:
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                roots.append({"id": rid, "name": _single_line(name, 256), "kind": kind})
+
+        folders = _chat_folders(client.folder_state(ctx))
+        for fkey, flabel in folders.items():
+            _add_root(f"folder:{fkey}", flabel["zh-Hans"], "folder")
+        _add_root("saved", SAVED_TITLE["zh-Hans"], "chat")
+
+        chat_ids, _ = self._chat_ids(client, ctx, "main", CHAT_BATCH_SIZE)
+        for cid in chat_ids:
+            with contextlib.suppress(TdCallError):
+                chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
+                title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
+                _add_root(f"chat:{cid}", title, self._chat_kind_for_storage(chat))
+        return {"roots": roots}
+
+    def _storage_list_folder_chats(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        folder_key: str,
+        cursor: str,
+    ) -> dict[str, object]:
+        offset = int(cursor) if cursor.isascii() and cursor.isdigit() else 0
+        ids, more = self._chat_ids(client, ctx, folder_key, offset + CHAT_BATCH_SIZE + 1)
+        page_ids = ids[offset : offset + CHAT_BATCH_SIZE]
+        entries: list[dict[str, object]] = []
+        for cid in page_ids:
+            with contextlib.suppress(TdCallError):
+                chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
+                title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
+                entries.append({"name": title, "path": f"chat:{cid}", "dir": True})
+        out: dict[str, object] = {"entries": entries}
+        next_offset = offset + len(page_ids)
+        if next_offset < len(ids) or more:
+            out["next"] = str(next_offset)
+        return out
+
+    def _try_list_forum_topics(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        chat_id: int,
+    ) -> list[dict[str, object]] | None:
+        chat = client.call({"@type": "getChat", "chat_id": chat_id}, ctx=ctx)
+        ctype = _as_dict(chat.get("type"))
+        if _as_str(ctype.get("@type")) != "chatTypeSupergroup" or bool(ctype.get("is_channel", False)):
+            return None
+        sg_id = _as_int(ctype.get("supergroup_id"))
+        if sg_id <= 0:
+            return None
+        sg = _supergroup_info(client, ctx, sg_id, is_channel=False)
+        if not sg["is_forum"]:
+            return None
+        page = forum.topics(client, ctx, chat_id, None)
+        return [
+            {
+                "name": _single_line(t.name, 256),
+                "path": f"chat:{chat_id}/topic:{t.id}",
+                "dir": True,
+            }
+            for t in page.topics
+        ]
+
+    def _storage_list_chat_target(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        target: tuple[int, int | None],
+        cursor: str,
+    ) -> dict[str, object]:
+        chat_id, topic_id = target
+        if topic_id is None and not cursor:
+            topic_entries = self._try_list_forum_topics(client, ctx, chat_id)
+            if topic_entries is not None:
+                return {"entries": topic_entries}
+        from_msg_id = int(cursor) if cursor.isascii() and cursor.isdigit() else 0
+        search = forum.Search(chat_id, topic_id, MEDIA_BATCH_SIZE, "", MEDIA_TYPE_FILTERS["all"])
+        messages, next_id = forum.messages(client, ctx, search, from_msg_id)
+        entries = [entry for msg in messages if (entry := self._storage_media_entry(chat_id, msg)) is not None]
+        out: dict[str, object] = {"entries": entries}
+        if next_id > 0:
+            out["next"] = str(next_id)
+        return out
+
+    @staticmethod
+    def _parse_chat_and_topic_spec(spec: str) -> tuple[int, int | None]:
+        cleaned = spec.strip("/")
+        if "/topic:" in cleaned:
+            chat_part, topic_part = cleaned.split("/topic:", 1)
+            cid = _as_int(chat_part.removeprefix("chat:"))
+            tid = _as_int(topic_part)
+            if cid == 0 or tid <= 0:
+                solen_plugin.fail("other", f"无效的 Telegram 话题路径：{spec}")
+            return cid, tid
+        cid = _as_int(cleaned.removeprefix("chat:"))
+        if cid == 0:
+            solen_plugin.fail("other", f"无效的 Telegram 会话路径：{spec}")
+        return cid, None
+
+    def handle_storage_list(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """按文件夹、频道、群组、话题与消息游标列举 Telegram 存储条目。"""
+        client = self._require_ready_client(ctx)
+        root_id = _as_str(req.get("root")).strip() or "folder:main"
+        rel_path = _as_str(req.get("path")).strip("/")
+        cursor = _as_str(req.get("cursor")).strip()
+
+        if rel_path.startswith("chat:"):
+            return self._storage_list_chat_target(client, ctx, self._parse_chat_and_topic_spec(rel_path), cursor)
+        if root_id == "saved":
+            self_id = _as_int(ctx.account_id)
+            if self_id <= 0:
+                solen_plugin.fail("account_required", "请先登录 Telegram 账号", reason="missing")
+            return self._storage_list_chat_target(client, ctx, (self_id, None), cursor)
+        if root_id.startswith("chat:"):
+            return self._storage_list_chat_target(client, ctx, self._parse_chat_and_topic_spec(root_id), cursor)
+        if root_id.startswith("folder:"):
+            return self._storage_list_folder_chats(client, ctx, root_id.removeprefix("folder:"), cursor)
+        return solen_plugin.fail("unavailable", f"未知的 Telegram 存储根节点：{root_id}")
+
+    def handle_storage_resolve(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """解析 Telegram 媒体消息路径并写入本账号导入索引，返回内部稳定链接交由 `tdjson` 断点续传。"""
+        client = self._require_ready_client(ctx)
+        rel_path = _as_str(req.get("path")).strip("/")
+        parts = rel_path.split(":")
+        expected_msg_parts = 3
+        if len(parts) != expected_msg_parts or parts[0] != "msg":
+            solen_plugin.fail("other", f"无效的 Telegram 媒体路径：{rel_path}")
+        cid = _as_int(parts[1])
+        msg_id = _as_int(parts[2])
+        if cid == 0 or msg_id <= 0 or not ctx.account_id:
+            solen_plugin.fail("other", f"无效的 Telegram 媒体路径：{rel_path}")
+        client.ensure_saved_chat(cid, ctx)
+        msg = client.call({"@type": "getMessage", "chat_id": cid, "message_id": msg_id}, ctx=ctx)
+        extracted = extract_media_from_message(msg)
+        if extracted is None:
+            solen_plugin.fail("unavailable", "该 Telegram 消息不包含可下载的媒体文件")
+        media_id = f"{cid}:{msg_id}"
+        url = _browse_url(ctx.account_id, media_id, extracted.unique_id)
+        with _import_index(ctx) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO imports (url, media_id, file_uid) VALUES (?, ?, ?)",
+                (url, media_id, extracted.unique_id),
+            )
+        return {"url": url, "headers": {}}
+
+    def _try_parse_storage_container_url(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        raw_url: str,
+    ) -> dict[str, object] | None:
+        parsed = urllib.parse.urlsplit(raw_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() not in {"http", "https"} or host not in TELEGRAM_HOSTS:
+            return None
+        path = parsed.path.removesuffix("/")
+        priv = re.fullmatch(r"/c/([0-9]{1,13})", path)
+        if priv:
+            channel_num = int(priv.group(1))
+            if not _is_channel_number(channel_num):
+                solen_plugin.fail("unavailable", "无效的 Telegram 频道编号")
+            cid = -CHANNEL_BASE - channel_num
+            return {"open": {"storage": {"account": ctx.account_id, "root": f"chat:{cid}", "path": ""}}}
+        pub = re.fullmatch(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})", path)
+        if pub:
+            username = pub.group(1)
+            if username.lower() in RESERVED_USERNAMES:
+                return None
+            chat = client.call({"@type": "searchPublicChat", "username": username}, ctx=ctx)
+            cid = _as_int(chat.get("id"))
+            if cid == 0:
+                solen_plugin.fail("unavailable", f"未找到公开频道或群组：@{username}")
+            return {"open": {"storage": {"account": ctx.account_id, "root": f"chat:{cid}", "path": ""}}}
+        return None
+
+    def handle_claims_resolve_url(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """解析 Telegram 链接：频道/群组返回 `open.storage`，单条媒体消息返回 `download`。"""
+        raw_url = _as_str(req.get("url")).strip()
+        if not raw_url:
+            solen_plugin.fail("unsupported", "claims.resolve_url 缺少 url")
+        client = self._require_ready_client(ctx)
+        container = self._try_parse_storage_container_url(client, ctx, raw_url)
+        if container is not None:
+            return container
+        resolved = self.handle_resolve(ctx, req)
+        media = _as_dict(resolved.get("media"))
+        formats = [_as_dict(f) for f in _as_list(media.get("formats"))]
+        if not formats:
+            solen_plugin.fail("unavailable", "该 Telegram 消息不包含可下载的媒体文件")
+        fmt = formats[0]
+        item: dict[str, object] = {
+            "id": _single_line(_as_str(media.get("id")) or raw_url, 256),
+            "title": _single_line(_as_str(media.get("title")) or "Telegram Media", 256),
+            "url": raw_url,
+        }
+        size_bytes = _as_int(_as_dict(fmt.get("size")).get("bytes"))
+        if size_bytes > 0:
+            item["size"] = size_bytes
+        raw_dur = media.get("duration")
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur >= 0:
+            item["duration"] = float(raw_dur)
+        return {"download": [item]}
+
 
 @dataclass
 class _TransferState:
@@ -4368,52 +4648,31 @@ def _filter_form_fields(flow: _BrowseFlowState) -> list[dict[str, object]]:
 def create_plugin(
     transport_factory: Callable[[], TdTransport] | None = None,
 ) -> tuple[solen_plugin.Plugin, TelegramService]:
-    """构造绑定到指定传输工厂的 `Plugin` 与 `TelegramService`（方便单元测试注入 mock）。"""
+    """构造绑定到指定传输工厂的协议第 3 版 `Plugin` 与 `TelegramService`。"""
     app = solen_plugin.Plugin.from_manifest(MANIFEST_PATH)
     svc = TelegramService(transport_factory)
 
-    @app.on_hello
-    def on_hello(ctx: solen_plugin.Context) -> str:
-        return svc.configure_hello(ctx)
+    def _wrap(
+        fn: Callable[[solen_plugin.Context, Mapping[str, object]], Mapping[str, object]],
+    ) -> Callable[[solen_plugin.Context, Mapping[str, object]], Mapping[str, object]]:
+        def _handler(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+            with svc.route(ctx, req):
+                return fn(ctx, req)
 
-    @app.on_control
-    def on_control(update: solen_plugin.ControlUpdate) -> None:
-        svc.handle_control(update)
+        return _handler
 
-    @app.on_shutdown
-    def on_shutdown() -> None:
-        svc.handle_shutdown()
-
-    @app.on("login")
-    def on_login(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        with svc.route(ctx, req):
-            return svc.handle_login(ctx, req)
-
-    @app.on("logout")
-    def on_logout(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        with svc.route(ctx, req):
-            return svc.handle_logout(ctx)
-
-    @app.on("browse")
-    def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        with svc.route(ctx, req):
-            return svc.handle_browse(ctx, req)
-
-    @app.on("resolve")
-    def on_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        with svc.route(ctx, req):
-            return svc.handle_resolve(ctx, req)
-
-    @app.on("download")
-    def on_download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        with svc.route(ctx, req):
-            return svc.handle_download(ctx, req)
-
-    @app.on("cleanup")
-    def on_cleanup(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        with svc.route(ctx, req):
-            return svc.handle_cleanup(ctx, req)
-
+    app.on_hello(svc.configure_hello)
+    app.on_control(svc.handle_control)
+    app.on_shutdown(svc.handle_shutdown)
+    app.register("login", _wrap(svc.handle_login))
+    app.register("logout", _wrap(lambda ctx, _req: svc.handle_logout(ctx)))
+    app.register("resolve", _wrap(svc.handle_resolve))
+    app.register("download", _wrap(svc.handle_download))
+    app.register("cleanup", _wrap(svc.handle_cleanup))
+    app.register("claims.resolve_url", _wrap(svc.handle_claims_resolve_url))
+    app.register("storage.roots", _wrap(svc.handle_storage_roots))
+    app.register("storage.list", _wrap(svc.handle_storage_list))
+    app.register("storage.resolve", _wrap(svc.handle_storage_resolve))
     return app, svc
 
 

@@ -1,23 +1,33 @@
 {
-  "protocol": 2,
+  "protocol": 3,
   "id": "telegram",
-  "min_solen_version": "0.7.2",
+  "min_solen_version": "0.7.12",
   "name": "Telegram",
   "name_i18n": {
     "zh-Hans": "Telegram",
     "zh-Hant": "Telegram",
     "en": "Telegram"
   },
-  "version": "0.1.5",
-  "description": "按文件夹浏览频道、会话与群组话题，支持多选媒体、消息链接与断点续传。",
+  "version": "0.2.0",
+  "description": "在位置中按文件夹浏览频道、会话与群组话题，支持媒体消息直链与断点续传。",
   "description_i18n": {
-    "zh-Hans": "按文件夹浏览频道、会话与群组话题，支持多选媒体、消息链接与断点续传。",
-    "zh-Hant": "按資料夾瀏覽頻道、對話與群組話題，支援多選媒體、訊息連結與續傳。",
-    "en": "Browse chats, channels, and group topics; download media via links with multi-select resume."
+    "zh-Hans": "在位置中按文件夹浏览频道、会话与群组话题，支持媒体消息直链与断点续传。",
+    "zh-Hant": "在位置中按資料夾瀏覽頻道、對話與群組話題，支援媒體訊息直連與續傳。",
+    "en": "Browse chats, channels, and forum topics in Places; download media via links with resume."
   },
   "author": "solen",
   "entry": "main.py",
-  "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+  "ops": [
+    "resolve",
+    "download",
+    "login",
+    "logout",
+    "cleanup",
+    "claims.resolve_url",
+    "storage.roots",
+    "storage.list",
+    "storage.resolve"
+  ],
   "runtimes": ["python"],
   "requires": ["solen-tdjson==1.8.72"],
   "channels": {
@@ -29,30 +39,17 @@
   },
   "ui": {
     "version": 2,
-    "entries": [
-      {
-        "key": "channels",
-        "op": "browse",
-        "label": "浏览频道与会话",
-        "label_i18n": {
-          "zh-Hans": "浏览频道与会话",
-          "zh-Hant": "瀏覽頻道與對話",
-          "en": "Browse chats & channels"
-        },
-        "requires_account": true
-      },
-      {
-        "key": "saved",
-        "op": "browse",
-        "label": "已保存的消息",
-        "label_i18n": {
-          "zh-Hans": "已保存的消息",
-          "zh-Hant": "已儲存的訊息",
-          "en": "Saved Messages"
-        },
-        "requires_account": true
-      }
-    ]
+    "entries": []
+  },
+  "provides": {
+    "claims": {
+      "version": 1,
+      "hosts": ["telegram.solen.invalid", "t.me", "telegram.me", "telegram.dog"]
+    },
+    "storage": {
+      "version": 1,
+      "accounts": true
+    }
   },
   "settings": [
     {
@@ -104,6 +101,14 @@
     {
       "hosts": ["t.me", "telegram.me", "telegram.dog"],
       "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?!(?i:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)/)[A-Za-z][A-Za-z0-9_]{3,31}(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["t.me", "telegram.me", "telegram.dog"],
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+/?(?:[?#].*)?$"
+    },
+    {
+      "hosts": ["t.me", "telegram.me", "telegram.dog"],
+      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?:s/)?(?!(?i:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)(?:/|$))[A-Za-z][A-Za-z0-9_]{3,31}/?(?:[?#].*)?$"
     }
   ]
 }

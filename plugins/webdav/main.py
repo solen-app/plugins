@@ -54,9 +54,11 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "webdav"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-WebDAV-Plugin/0.1.0"
+USER_AGENT = "Solen-WebDAV-Plugin/0.2.0"
 BROWSE_HOST = "webdav.solen.invalid"
 BROWSE_PREFIX = f"https://{BROWSE_HOST}/"
+DEFAULT_STORAGE_ROOT = "root"
+STORAGE_PAGE_SIZE = 100
 
 MAX_EXT_LEN = 16
 MAX_SELECTED_ENTRIES = 500
@@ -321,7 +323,8 @@ def _import_index(data_dir: str) -> Generator[sqlite3.Connection, None, None]:
         solen_plugin.fail("other", f"无法读写 WebDAV 本地导入索引：{err}", cause=err)
 
 
-def _record_imports(data_dir: str, account_id: str, entries: Sequence[DavEntry]) -> list[dict[str, object]]:
+def record_imports(data_dir: str, account_id: str, entries: Sequence[DavEntry]) -> list[dict[str, object]]:
+    """将文件条目写入本地导入索引并返回标准导入记录列表。"""
     out: list[dict[str, object]] = []
     with _import_index(data_dir) as db:
         for entry in entries:
@@ -818,7 +821,7 @@ class WebDavService:
                 ),
                 error_notice=True,
             )
-        entries = _record_imports(ctx.data_dir, cfg.account_id, list(combined.values()))
+        entries = record_imports(ctx.data_dir, cfg.account_id, list(combined.values()))
         with self._lock:
             self._browse_flows.pop(flow_id, None)
         return {"entries": entries}
@@ -981,42 +984,177 @@ class WebDavService:
         """无额外插件内部文件缓存，直接确认清理完成。"""
         return {}
 
+    # --- 协议第 3 版：storage / claims ---
+
+    def _validate_storage_root(self, raw_root: str) -> str:
+        root_id = raw_root.strip() or DEFAULT_STORAGE_ROOT
+        if root_id != DEFAULT_STORAGE_ROOT:
+            solen_plugin.fail("unavailable", f"未知的 WebDAV 存储根节点：{root_id}")
+        return root_id
+
+    @staticmethod
+    def _parse_storage_cursor(raw_cursor: str) -> int:
+        trimmed = raw_cursor.strip()
+        if not trimmed:
+            return 0
+        if not trimmed.isascii() or not trimmed.isdigit():
+            solen_plugin.fail("other", f"无效的分页游标：{raw_cursor!r}")
+        return int(trimmed)
+
+    @staticmethod
+    def _dav_entry_to_storage_entry(entry: DavEntry) -> dict[str, object]:
+        out: dict[str, object] = {
+            "name": single_line(entry.name, 256),
+            "path": entry.rel_path,
+            "dir": entry.is_dir,
+        }
+        if not entry.is_dir and entry.size is not None and entry.size >= 0:
+            out["size"] = entry.size
+        if entry.last_modified:
+            out["mtime"] = single_line(entry.last_modified, 64)
+        if not entry.is_dir and entry.content_type:
+            out["mime"] = single_line(entry.content_type, 128)
+        return out
+
+    def handle_storage_roots(self, ctx: solen_plugin.Context, _req: Mapping[str, object]) -> dict[str, object]:
+        """返回当前 WebDAV 账号的根目录节点。"""
+        cfg = self._require_account(ctx)
+        return {
+            "roots": [
+                {
+                    "id": DEFAULT_STORAGE_ROOT,
+                    "name": single_line(cfg.display_name, 128),
+                    "kind": "folder",
+                }
+            ]
+        }
+
+    def handle_storage_list(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """按相对路径与游标分页列举 WebDAV 目录子项。"""
+        cfg = self._require_account(ctx)
+        self._validate_storage_root(_as_str(req.get("root")))
+        raw_path = _as_str(req.get("path")).strip("/")
+        offset = self._parse_storage_cursor(_as_str(req.get("cursor")))
+        entries = self._propfind(cfg, raw_path, depth="1", ctx=ctx)
+        page_entries = entries[offset : offset + STORAGE_PAGE_SIZE]
+        out: dict[str, object] = {
+            "entries": [self._dav_entry_to_storage_entry(entry) for entry in page_entries],
+        }
+        next_offset = offset + len(page_entries)
+        if next_offset < len(entries):
+            out["next"] = str(next_offset)
+        return out
+
+    def _resolve_direct_url_and_headers(
+        self,
+        cfg: AccountConfig,
+        rel_path: str,
+        ctx: solen_plugin.Context,
+    ) -> tuple[str, dict[str, str], int | None]:
+        clean_rel = rel_path.strip("/")
+        if not clean_rel:
+            solen_plugin.fail("other", "文件路径不能为空")
+        remote_url = build_remote_url(cfg.base_url, clean_rel, is_dir=False)
+        probe_resp, presigned_url = self._probe_file_target(cfg, remote_url, ctx)
+        size = self._resolve_size(probe_resp, None)
+        if presigned_url is not None:
+            return presigned_url, {"User-Agent": USER_AGENT}, size
+        return remote_url, cfg.auth_headers(), size
+
+    def handle_storage_resolve(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """实时解析 WebDAV 文件下载直链与认证头（支持短期预签名直链刷新）。"""
+        cfg = self._require_account(ctx)
+        self._validate_storage_root(_as_str(req.get("root")))
+        rel_path = _as_str(req.get("path")).strip("/")
+        url, headers, _size = self._resolve_direct_url_and_headers(cfg, rel_path, ctx)
+        return {"url": url, "headers": headers}
+
+    def _match_account_webdav_url(self, cfg: AccountConfig, raw_url: str) -> tuple[str, bool] | None:
+        parsed = urllib.parse.urlsplit(raw_url)
+        if not is_same_origin(cfg.base_url, raw_url):
+            return None
+        base_path = (urllib.parse.urlsplit(cfg.base_url).path or "/").rstrip("/")
+        raw_path = urllib.parse.unquote(parsed.path or "/")
+        is_trailing_slash = raw_path.endswith("/")
+        norm_path = "/" + "/".join(seg for seg in raw_path.split("/") if seg and seg != ".")
+        if any(seg == ".." for seg in raw_path.split("/")):
+            solen_plugin.fail("unsupported", "WebDAV 路径不允许包含相对上级段 '..'")
+        if base_path and base_path != "/":
+            if norm_path == base_path:
+                return "", True
+            if not norm_path.startswith(base_path + "/"):
+                return None
+            rel_path = norm_path[len(base_path) + 1 :]
+        else:
+            rel_path = norm_path.lstrip("/")
+        return rel_path, is_trailing_slash or not rel_path
+
+    def handle_claims_resolve_url(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """解析粘贴的 WebDAV 链接：目录返回 `open.storage`，单文件返回 `download`。"""
+        raw_url = _as_str(req.get("url")).strip()
+        if not raw_url:
+            solen_plugin.fail("unsupported", "claims.resolve_url 缺少 url")
+        cfg = self._require_account(ctx)
+        if raw_url.startswith(BROWSE_PREFIX):
+            record = _lookup_import(ctx.data_dir, raw_url)
+            if record is None:
+                solen_plugin.fail("unavailable", "本机没有这条 WebDAV 导入记录")
+            rel_path, name, cached_size, _etag = record
+            dl_url, headers, probed_size = self._resolve_direct_url_and_headers(cfg, rel_path, ctx)
+            item: dict[str, object] = {
+                "id": rel_path,
+                "title": single_line(name, 256),
+                "url": dl_url,
+                "headers": headers,
+            }
+            final_size = probed_size if probed_size is not None else cached_size
+            if final_size is not None and final_size >= 0:
+                item["size"] = final_size
+            return {"download": [item]}
+
+        matched = self._match_account_webdav_url(cfg, raw_url)
+        if matched is None:
+            solen_plugin.fail("unsupported", "该链接不属于当前已连接的 WebDAV 服务器")
+        rel_path, looks_like_dir = matched
+        if looks_like_dir:
+            return {
+                "open": {
+                    "storage": {
+                        "account": cfg.account_id,
+                        "root": DEFAULT_STORAGE_ROOT,
+                        "path": rel_path,
+                    }
+                }
+            }
+        dl_url, headers, size = self._resolve_direct_url_and_headers(cfg, rel_path, ctx)
+        name = rel_path.rsplit("/", 1)[-1]
+        dl_item: dict[str, object] = {
+            "id": rel_path,
+            "title": single_line(name, 256),
+            "url": dl_url,
+            "headers": headers,
+        }
+        if size is not None and size >= 0:
+            dl_item["size"] = size
+        return {"download": [dl_item]}
+
 
 def create_plugin(
     transport_factory: Callable[[], DavTransport] = StdDavTransport,
 ) -> tuple[solen_plugin.Plugin, WebDavService]:
-    """装配并返回 WebDAV 协议 2 插件实例与服务对象。"""
+    """装配并返回 WebDAV 协议 3 插件实例与服务对象。"""
     app = solen_plugin.Plugin.from_manifest(MANIFEST_PATH)
     svc = WebDavService(transport_factory)
-
-    @app.on_hello
-    def on_hello(_ctx: solen_plugin.Context) -> None:
-        return None
-
-    @app.on("login")
-    def on_login(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_login(ctx, req)
-
-    @app.on("logout")
-    def on_logout(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_logout(ctx, req)
-
-    @app.on("browse")
-    def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_browse(ctx, req)
-
-    @app.on("resolve")
-    def on_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_resolve(ctx, req)
-
-    @app.on("download")
-    def on_download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_download(ctx, req)
-
-    @app.on("cleanup")
-    def on_cleanup(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_cleanup(ctx, req)
-
+    app.on_hello(lambda _ctx: None)
+    app.register("login", svc.handle_login)
+    app.register("logout", svc.handle_logout)
+    app.register("resolve", svc.handle_resolve)
+    app.register("download", svc.handle_download)
+    app.register("cleanup", svc.handle_cleanup)
+    app.register("claims.resolve_url", svc.handle_claims_resolve_url)
+    app.register("storage.roots", svc.handle_storage_roots)
+    app.register("storage.list", svc.handle_storage_list)
+    app.register("storage.resolve", svc.handle_storage_resolve)
     return app, svc
 
 

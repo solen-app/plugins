@@ -745,6 +745,9 @@ def _build_v2_release_record(
     desc_i18n = built.description_i18n or (as_dict(manifest.get("description_i18n")) or {})
     if desc_i18n:
         record["description_i18n"] = desc_i18n
+    provides = built.provides or (as_dict(manifest.get("provides")) or {})
+    if provides:
+        record["provides"] = provides
     return record
 
 
