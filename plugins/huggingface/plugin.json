@@ -42,7 +42,15 @@
   "provides": {
     "claims": {
       "version": 1,
-      "hosts": ["huggingface.co", "hf-mirror.com"]
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "patterns": [
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
+      ]
     },
     "generic": {
       "version": 1,
@@ -136,32 +144,6 @@
       },
       "type": "string",
       "default": "https://huggingface.co"
-    }
-  ],
-  "claims": [
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
     }
   ]
 }

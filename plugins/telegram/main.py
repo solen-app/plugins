@@ -4462,7 +4462,10 @@ class TelegramService:
             if not _is_channel_number(channel_num):
                 solen_plugin.fail("unavailable", "无效的 Telegram 频道编号")
             cid = -CHANNEL_BASE - channel_num
-            return {"open": {"storage": {"account": ctx.account_id, "root": f"chat:{cid}", "path": ""}}}
+            target_obj: dict[str, object] = {"root": f"chat:{cid}", "path": ""}
+            if ctx.account_id:
+                target_obj["account"] = ctx.account_id
+            return {"open": {"storage": target_obj}}
         pub = re.fullmatch(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})", path)
         if pub:
             username = pub.group(1)
@@ -4472,7 +4475,10 @@ class TelegramService:
             cid = _as_int(chat.get("id"))
             if cid == 0:
                 solen_plugin.fail("unavailable", f"未找到公开频道或群组：@{username}")
-            return {"open": {"storage": {"account": ctx.account_id, "root": f"chat:{cid}", "path": ""}}}
+            pub_target: dict[str, object] = {"root": f"chat:{cid}", "path": ""}
+            if ctx.account_id:
+                pub_target["account"] = ctx.account_id
+            return {"open": {"storage": pub_target}}
         return None
 
     def handle_claims_resolve_url(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:

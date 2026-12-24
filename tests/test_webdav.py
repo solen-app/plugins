@@ -414,8 +414,10 @@ def test_login_cross_folder_browse_resolve_and_range_resume(
 
     pdf_res_ok = _obj(storage_replies[4]["ok"])
     validate_storage_resolve(pdf_res_ok)
-    assert pdf_res_ok["url"] == f"{dav_base}/readme.pdf"
-    assert _obj(pdf_res_ok["headers"]).get("Authorization") == TEST_AUTH
+    assert str(pdf_res_ok["url"]).startswith("https://webdav.solen.invalid/")
+    assert "Authorization" not in _obj(pdf_res_ok["headers"])
+    assert TEST_CREDENTIAL not in json.dumps(pdf_res_ok)
+    assert TEST_AUTH not in json.dumps(pdf_res_ok)
 
     # claims.resolve_url：目录返回 open.storage，单文件返回 download
     dir_claim_ok = _obj(storage_replies[5]["ok"])

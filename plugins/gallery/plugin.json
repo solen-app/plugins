@@ -34,15 +34,5 @@
         "^https?://commons\\.wikimedia\\.org/wiki/(?:Category|File):[^?#]+(?:[?#].*)?$"
       ]
     }
-  },
-  "claims": [
-    {
-      "hosts": ["gallery.solen.invalid"],
-      "pattern": "^https://gallery\\.solen\\.invalid/[a-f0-9]{64}$"
-    },
-    {
-      "hosts": ["commons.wikimedia.org"],
-      "pattern": "^https?://commons\\.wikimedia\\.org/wiki/(?:Category|File):[^?#]+(?:[?#].*)?$"
-    }
-  ]
+  }
 }

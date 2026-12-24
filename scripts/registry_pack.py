@@ -1370,17 +1370,40 @@ def _run_plugin_check(
     return report
 
 
+def _expand_provides_claims(manifest: Mapping[str, object]) -> list[dict[str, object]]:
+    provides = as_dict(manifest.get("provides"))
+    claims_spec = as_dict(provides.get("claims")) if provides is not None else None
+    if claims_spec is None:
+        return []
+    hosts = [h for h in as_list(claims_spec.get("hosts")) if isinstance(h, str) and h.strip()]
+    patterns = [p for p in as_list(claims_spec.get("patterns")) if isinstance(p, str) and p.strip()]
+    any_host = bool(claims_spec.get("any_host", False))
+    base: dict[str, object] = {}
+    if hosts:
+        base["hosts"] = hosts
+    if any_host:
+        base["any_host"] = True
+    if "refuse" in claims_spec and claims_spec["refuse"] is not None:
+        base["refuse"] = claims_spec["refuse"]
+    if bool(claims_spec.get("ask", False)):
+        base["ask"] = True
+    if not patterns:
+        return [base]
+    return [{**base, "pattern": pat} for pat in patterns]
+
+
 def _read_resolved_claims(staged_dir: Path) -> list[dict[str, object]]:
     manifest = load_manifest(staged_dir)
     raw_claims = manifest.get("claims")
-    if raw_claims is None:
-        return []
+    rules: list[dict[str, object]] = []
     if isinstance(raw_claims, str):
         claims_file = staged_dir / raw_claims
         raw_list = as_list(json.loads(claims_file.read_text(encoding="utf-8")))
-    else:
-        raw_list = as_list(raw_claims)
-    return [item for item in (as_dict(c) for c in raw_list) if item is not None]
+        rules.extend(item for item in (as_dict(c) for c in raw_list) if item is not None)
+    elif raw_claims is not None:
+        rules.extend(item for item in (as_dict(c) for c in as_list(raw_claims)) if item is not None)
+    rules.extend(_expand_provides_claims(manifest))
+    return rules
 
 
 def _should_exclude_from_zip(rel_parts: tuple[str, ...]) -> bool:

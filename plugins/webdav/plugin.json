@@ -50,11 +50,5 @@
       "version": 1,
       "accounts": true
     }
-  },
-  "claims": [
-    {
-      "hosts": ["webdav.solen.invalid"],
-      "pattern": "^https://webdav\\.solen\\.invalid/[a-f0-9]{64}$"
-    }
-  ]
+  }
 }

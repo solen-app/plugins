@@ -1057,9 +1057,30 @@ class WebDavService:
         remote_url = build_remote_url(cfg.base_url, clean_rel, is_dir=False)
         probe_resp, presigned_url = self._probe_file_target(cfg, remote_url, ctx)
         size = self._resolve_size(probe_resp, None)
+        safe_headers = {"User-Agent": USER_AGENT}
         if presigned_url is not None:
-            return presigned_url, {"User-Agent": USER_AGENT}, size
-        return remote_url, cfg.auth_headers(), size
+            return presigned_url, safe_headers, size
+        has_creds = bool(cfg.username or cfg.password)
+        if not has_creds and _is_safe_presigned_url(remote_url, cfg):
+            return remote_url, safe_headers, size
+        # 需鉴权的原生 WebDAV 流绝不向宿主暴露 Basic Auth，写入导入索引后返回虚拟地址走插件 download。
+        name = clean_rel.rsplit("/", 1)[-1]
+        record_imports(
+            ctx.data_dir,
+            cfg.account_id,
+            [
+                DavEntry(
+                    rel_path=clean_rel,
+                    name=name,
+                    is_dir=False,
+                    size=size,
+                    content_type="",
+                    etag="",
+                    last_modified="",
+                )
+            ],
+        )
+        return _entry_url_for(cfg.account_id, clean_rel), safe_headers, size
 
     def handle_storage_resolve(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """实时解析 WebDAV 文件下载直链与认证头（支持短期预签名直链刷新）。"""

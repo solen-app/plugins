@@ -42,7 +42,16 @@
   "provides": {
     "claims": {
       "version": 1,
-      "hosts": ["github.com", "api.github.com"]
+      "hosts": ["github.com", "api.github.com"],
+      "patterns": [
+        "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$",
+        "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases(?:/(?:latest|tag/[^/?#]+(?:/[^/?#]+)*|assets/[0-9]+|download/[^/?#]+(?:/[^/?#]+)*/[^/?#]+))?/?(?:[?#].*)?$",
+        "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:archive/[^?#]+\\.(?:zip|tar\\.gz)|(?:zipball|tarball)/[^/?#]+(?:/[^/?#]+)*|tags)/?(?:[?#].*)?$",
+        "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$",
+        "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$",
+        "^https?://api\\.github\\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases(?:/(?:latest|tags/[^/?#]+(?:/[^/?#]+)*|assets/[0-9]+|[0-9]+))?/?(?:[?#].*)?$",
+        "^https?://api\\.github\\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:zipball|tarball)(?:/[^/?#]+(?:/[^/?#]+)*)?/?(?:[?#].*)?$"
+      ]
     },
     "generic": {
       "version": 1,
@@ -137,36 +146,6 @@
       },
       "type": "string",
       "default": ""
-    }
-  ],
-  "claims": [
-    {
-      "hosts": ["github.com"],
-      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["github.com"],
-      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases(?:/(?:latest|tag/[^/?#]+(?:/[^/?#]+)*|assets/[0-9]+|download/[^/?#]+(?:/[^/?#]+)*/[^/?#]+))?/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["github.com"],
-      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:archive/[^?#]+\\.(?:zip|tar\\.gz)|(?:zipball|tarball)/[^/?#]+(?:/[^/?#]+)*|tags)/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["github.com"],
-      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["github.com"],
-      "pattern": "^https?://github\\.com/(?!(?i:settings|orgs|organizations|users|marketplace|explore|topics|trending|collections|events|sponsors|notifications|login|join|pricing|features|enterprise|about|security|site|search|pulls|issues|codespaces|copilot|gist|gists|new|import|dashboard|apps|advisories|readme|customer-stories|team|mobile|cli|desktop)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["api.github.com"],
-      "pattern": "^https?://api\\.github\\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases(?:/(?:latest|tags/[^/?#]+(?:/[^/?#]+)*|assets/[0-9]+|[0-9]+))?/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["api.github.com"],
-      "pattern": "^https?://api\\.github\\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:zipball|tarball)(?:/[^/?#]+(?:/[^/?#]+)*)?/?(?:[?#].*)?$"
     }
   ]
 }

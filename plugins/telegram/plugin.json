@@ -44,7 +44,15 @@
   "provides": {
     "claims": {
       "version": 1,
-      "hosts": ["telegram.solen.invalid", "t.me", "telegram.me", "telegram.dog"]
+      "hosts": ["telegram.solen.invalid", "t.me", "telegram.me", "telegram.dog"],
+      "patterns": [
+        "^https://telegram\\.solen\\.invalid/[a-f0-9]{64}$",
+        "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$",
+        "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/s/[A-Za-z][A-Za-z0-9_]{3,31}/[0-9]+/?(?:[?#].*)?$",
+        "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?!(?i:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)/)[A-Za-z][A-Za-z0-9_]{3,31}(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$",
+        "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+/?(?:[?#].*)?$",
+        "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?:s/)?(?!(?i:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)(?:/|$))[A-Za-z][A-Za-z0-9_]{3,31}/?(?:[?#].*)?$"
+      ]
     },
     "storage": {
       "version": 1,
@@ -83,32 +91,6 @@
       },
       "type": "bool",
       "default": false
-    }
-  ],
-  "claims": [
-    {
-      "hosts": ["telegram.solen.invalid"],
-      "pattern": "^https://telegram\\.solen\\.invalid/[a-f0-9]{64}$"
-    },
-    {
-      "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/s/[A-Za-z][A-Za-z0-9_]{3,31}/[0-9]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?!(?i:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)/)[A-Za-z][A-Za-z0-9_]{3,31}(?:/[0-9]+)?/[0-9]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/c/[0-9]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["t.me", "telegram.me", "telegram.dog"],
-      "pattern": "^https?://(?:t\\.me|telegram\\.me|telegram\\.dog)/(?:s/)?(?!(?i:c|s|joinchat|addstickers|addemoji|addtheme|addlist|proxy|socks|bg|iv|login|invoice|share|boost|giftcode|nft|m|setlanguage|confirmphone|contact|a|k)(?:/|$))[A-Za-z][A-Za-z0-9_]{3,31}/?(?:[?#].*)?$"
     }
   ]
 }

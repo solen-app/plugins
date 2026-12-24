@@ -234,13 +234,13 @@ def _quant_filters(selected: str) -> list[dict[str, object]]:
 
 def _build_tree_breadcrumbs(coord: HfRepoCoord, pinned_rev: str, subpath: str) -> list[dict[str, str]]:
     base_target = f"repo:{coord.repo_type}:{coord.repo_id}:{pinned_rev}"
-    crumbs = [{"label": coord.display_repo, "target": base_target}]
+    crumbs = [{"label": single_line(coord.display_repo, 128), "target": base_target}]
     if not subpath:
         return crumbs
     acc: list[str] = []
     for seg in subpath.split("/"):
         acc.append(seg)
-        crumbs.append({"label": seg, "target": f"{base_target}:{'/'.join(acc)}"})
+        crumbs.append({"label": single_line(seg, 128), "target": f"{base_target}:{'/'.join(acc)}"})
     return crumbs
 
 
@@ -355,5 +355,5 @@ def build_repo_page(
         "view": "rows",
         "columns": ["size"],
         "select": "multi",
-        "sections": [{"title": subpath or pinned_rev[:12], "items": items}],
+        "sections": [{"title": single_line(subpath or pinned_rev[:12], 256), "items": items}],
     }

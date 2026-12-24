@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
@@ -229,14 +230,25 @@ def build_account_list_page(hooks: GenericRepoHooks, list_id: str, cursor: objec
     return page
 
 
+def _clean_multiline(raw: str, max_chars: int = MAX_HEADER_DESC_CHARS, max_bytes: int = 2400) -> str:
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(ch for ch in normalized if ch in {"\n", "\t"} or unicodedata.category(ch) != "Cc").strip()
+    if not cleaned:
+        return ""
+    clipped = cleaned[:max_chars]
+    while len(clipped.encode("utf-8")) > max_bytes:
+        clipped = clipped[:-1]
+    return clipped.strip()
+
+
 def _build_repo_header(repo_meta: Mapping[str, object], full_repo: str) -> dict[str, object]:
     header: dict[str, object] = {"title": single_line(full_repo, 256)}
     default_branch = _as_str(repo_meta.get("default_branch")).strip()
     if default_branch:
         header["subtitle"] = single_line(f"默认分支：{default_branch}", 256)
-    desc = _as_str(repo_meta.get("description")).strip()
+    desc = _clean_multiline(_as_str(repo_meta.get("description")))
     if desc:
-        header["description"] = desc[:MAX_HEADER_DESC_CHARS]
+        header["description"] = desc
     avatar = _as_str(_as_dict(repo_meta.get("owner")).get("avatar_url")).strip()
     if avatar.startswith("https://"):
         header["image"] = {"url": avatar, "aspect": "icon"}
@@ -461,13 +473,13 @@ def _build_refs_tab(ctx: _RepoContext, *, tab: str, cursor: object) -> dict[str,
 
 
 def _build_tree_breadcrumbs(full_repo: str, ref: str, subpath: str) -> list[dict[str, str]]:
-    crumbs = [{"label": full_repo, "target": f"repo:{full_repo}:tree:{ref}"}]
+    crumbs = [{"label": single_line(full_repo, 128), "target": f"repo:{full_repo}:tree:{ref}"}]
     if not subpath:
         return crumbs
     acc: list[str] = []
     for seg in subpath.split("/"):
         acc.append(seg)
-        crumbs.append({"label": seg, "target": f"repo:{full_repo}:tree:{ref}:{'/'.join(acc)}"})
+        crumbs.append({"label": single_line(seg, 128), "target": f"repo:{full_repo}:tree:{ref}:{'/'.join(acc)}"})
     return crumbs
 
 
@@ -519,7 +531,7 @@ def _build_tree_tab(ctx: _RepoContext, *, ref: str, subpath: str) -> dict[str, o
         "view": "rows",
         "columns": ["size"],
         "select": "multi",
-        "sections": [{"title": clean_sub or effective_ref, "items": items}],
+        "sections": [{"title": single_line(clean_sub or effective_ref, 256), "items": items}],
     }
 
 
