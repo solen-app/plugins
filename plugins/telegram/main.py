@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import copy
 import datetime as dt
@@ -4256,7 +4258,131 @@ class TelegramService:
         return kind_map.get(media.kind, "application/octet-stream")
 
     @staticmethod
-    def _storage_media_entry(chat_id: int, message: Mapping[str, object]) -> dict[str, object] | None:
+    def _write_cache_image(ctx: solen_plugin.Context, subdir: str, stem: str, raw: bytes) -> str | None:
+        max_bytes = 512 * 1024
+        webp_header_bytes = 12
+        if not raw or len(raw) > max_bytes:
+            return None
+        if raw.startswith(b"\xff\xd8\xff"):
+            ext = "jpg"
+        elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            ext = "png"
+        elif len(raw) >= webp_header_bytes and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            ext = "webp"
+        else:
+            return None
+        target_dir = Path(ctx.cache_dir) / subdir
+        with contextlib.suppress(OSError):
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dst = target_dir / f"{stem}.{ext}"
+            if not (dst.is_file() and dst.stat().st_size == len(raw)):
+                tmp = target_dir / f".{stem}.{os.getpid()}.tmp"
+                tmp.write_bytes(raw)
+                tmp.replace(dst)
+            return f"cache://{subdir}/{stem}.{ext}"
+        return None
+
+    @staticmethod
+    def _decode_minithumb_bytes(container: Mapping[str, object]) -> bytes | None:
+        max_b64_chars = 65_536
+        mini = _as_dict(container.get("minithumbnail"))
+        data = mini.get("data")
+        if not isinstance(data, str) or not data or len(data) > max_b64_chars:
+            return None
+        with contextlib.suppress(binascii.Error, ValueError):
+            return base64.b64decode(data, validate=True)
+        return None
+
+    @staticmethod
+    def _read_td_local_thumb_bytes(
+        client: TdClient,
+        file_obj: Mapping[str, object],
+        *,
+        prefetch: bool,
+    ) -> bytes | None:
+        local = _as_dict(file_obj.get("local"))
+        path_str = _as_str(local.get("path"))
+        if bool(local.get("is_downloading_completed")) and path_str:
+            p = Path(path_str)
+            with contextlib.suppress(OSError):
+                if p.is_file() and 0 < p.stat().st_size <= 512 * 1024:
+                    return p.read_bytes()
+        elif prefetch:
+            fid = _as_int(file_obj.get("id"))
+            if fid > 0:
+                with contextlib.suppress(TdCallError):
+                    client.send_nowait(
+                        {
+                            "@type": "downloadFile",
+                            "file_id": fid,
+                            "priority": 4,
+                            "offset": 0,
+                            "limit": 0,
+                            "synchronous": False,
+                        }
+                    )
+        return None
+
+    def _chat_thumb_ref(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        chat_id: int,
+        chat: Mapping[str, object],
+    ) -> str | None:
+        photo = _as_dict(chat.get("photo"))
+        if not photo:
+            return None
+        stem = f"chat_{abs(chat_id)}"
+        raw = self._read_td_local_thumb_bytes(client, _as_dict(photo.get("small")), prefetch=True)
+        if raw is None:
+            raw = self._decode_minithumb_bytes(photo)
+        if raw is None:
+            return None
+        return self._write_cache_image(ctx, "avatars", stem, raw)
+
+    def _message_thumb_ref(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        chat_id: int,
+        message: Mapping[str, object],
+    ) -> str | None:
+        msg_id = _as_int(message.get("id"))
+        if msg_id <= 0:
+            return None
+        content = _as_dict(message.get("content"))
+        ctype = _as_str(content.get("@type"))
+        raw: bytes | None = None
+        if ctype in {"messageVideo", "messageAnimation", "messageDocument"}:
+            media_key = {"messageVideo": "video", "messageAnimation": "animation", "messageDocument": "document"}[ctype]
+            media_obj = _as_dict(content.get(media_key))
+            thumb_obj = _as_dict(media_obj.get("thumbnail"))
+            raw = self._read_td_local_thumb_bytes(client, _as_dict(thumb_obj.get("file")), prefetch=True)
+            if raw is None:
+                raw = self._decode_minithumb_bytes(media_obj)
+        elif ctype == "messagePhoto":
+            photo = _as_dict(content.get("photo"))
+            sizes = [_as_dict(s) for s in _as_list(photo.get("sizes"))]
+            for sz in sizes:
+                cand = self._read_td_local_thumb_bytes(client, _as_dict(sz.get("photo")), prefetch=False)
+                if cand is not None:
+                    raw = cand
+                    break
+            if raw is None and sizes:
+                self._read_td_local_thumb_bytes(client, _as_dict(sizes[0].get("photo")), prefetch=True)
+                raw = self._decode_minithumb_bytes(photo)
+        if raw is None:
+            return None
+        return self._write_cache_image(ctx, "thumbs", f"msg_{abs(chat_id)}_{msg_id}", raw)
+
+    @staticmethod
+    def _storage_media_entry(
+        chat_id: int,
+        message: Mapping[str, object],
+        *,
+        thumb: str | None = None,
+    ) -> dict[str, object] | None:
         extracted = extract_media_from_message(message)
         if extracted is None:
             return None
@@ -4282,6 +4408,8 @@ class TelegramService:
             entry["duration"] = int(extracted.duration)
         if extracted.height is not None and extracted.height > 0:
             entry["resolution"] = f"{extracted.height}p"
+        if thumb:
+            entry["thumb"] = thumb
         return entry
 
     @staticmethod
@@ -4297,10 +4425,13 @@ class TelegramService:
         roots: list[dict[str, object]] = []
         seen_ids: set[str] = set()
 
-        def _add_root(rid: str, name: str, kind: str) -> None:
+        def _add_root(rid: str, name: str, kind: str, thumb: str | None = None) -> None:
             if rid not in seen_ids:
                 seen_ids.add(rid)
-                roots.append({"id": rid, "name": _single_line(name, 256), "kind": kind})
+                item: dict[str, object] = {"id": rid, "name": _single_line(name, 256), "kind": kind}
+                if thumb:
+                    item["thumb"] = thumb
+                roots.append(item)
 
         folders = _chat_folders(client.folder_state(ctx))
         for fkey, flabel in folders.items():
@@ -4312,7 +4443,8 @@ class TelegramService:
             with contextlib.suppress(TdCallError):
                 chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
                 title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
-                _add_root(f"chat:{cid}", title, self._chat_kind_for_storage(chat))
+                thumb = self._chat_thumb_ref(client, ctx, cid, chat)
+                _add_root(f"chat:{cid}", title, self._chat_kind_for_storage(chat), thumb)
         return {"roots": roots}
 
     def _storage_list_folder_chats(
@@ -4330,7 +4462,11 @@ class TelegramService:
             with contextlib.suppress(TdCallError):
                 chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
                 title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
-                entries.append({"name": title, "path": f"chat:{cid}", "dir": True})
+                entry: dict[str, object] = {"name": title, "path": f"chat:{cid}", "dir": True}
+                thumb = self._chat_thumb_ref(client, ctx, cid, chat)
+                if thumb:
+                    entry["thumb"] = thumb
+                entries.append(entry)
         out: dict[str, object] = {"entries": entries}
         next_offset = offset + len(page_ids)
         if next_offset < len(ids) or more:
@@ -4378,7 +4514,18 @@ class TelegramService:
         from_msg_id = int(cursor) if cursor.isascii() and cursor.isdigit() else 0
         search = forum.Search(chat_id, topic_id, MEDIA_BATCH_SIZE, "", MEDIA_TYPE_FILTERS["all"])
         messages, next_id = forum.messages(client, ctx, search, from_msg_id)
-        entries = [entry for msg in messages if (entry := self._storage_media_entry(chat_id, msg)) is not None]
+        entries = [
+            entry
+            for msg in messages
+            if (
+                entry := self._storage_media_entry(
+                    chat_id,
+                    msg,
+                    thumb=self._message_thumb_ref(client, ctx, chat_id, msg),
+                )
+            )
+            is not None
+        ]
         out: dict[str, object] = {"entries": entries}
         if next_id > 0:
             out["next"] = str(next_id)
