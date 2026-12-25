@@ -513,6 +513,7 @@ class _ReqEnv:
     ctx: solen_plugin.Context
     auth: AuthContext
     proxy: str
+    cookie_header: str = ""
 
 
 @dataclass
@@ -706,11 +707,30 @@ class GitHubService:
             return raw
         return ctx.proxy
 
+    @staticmethod
+    def _build_cookie_header(raw_cookies: object) -> str:
+        pairs: list[str] = []
+        for item in _as_dict_list(raw_cookies):
+            domain = _as_str(item.get("domain")).strip().lstrip(".").lower()
+            name = _as_str(item.get("name")).strip()
+            value = _as_str(item.get("value"))
+            if (
+                not name
+                or not domain
+                or any(ord(ch) < ASCII_CONTROL_LIMIT for ch in name)
+                or any(ord(ch) < ASCII_CONTROL_LIMIT for ch in value)
+            ):
+                continue
+            if domain == "github.com" or domain.endswith(".github.com"):
+                pairs.append(f"{name}={value}")
+        return "; ".join(pairs)
+
     def _make_env(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> _ReqEnv:
         return _ReqEnv(
             ctx=ctx,
             auth=self._resolve_auth(ctx),
             proxy=self._effective_proxy(ctx, req),
+            cookie_header=self._build_cookie_header(req.get("cookies")),
         )
 
     def _content_hooks(self, env: _ReqEnv) -> ContentClientHooks:
@@ -2783,7 +2803,9 @@ class GitHubService:
         resolved = self.handle_resolve(ctx, req)
         redirect = _as_dict(resolved.get("redirect"))
         if redirect:
-            return {"download": [self._download_item_from_redirect(redirect, parsed)]}
+            item = self._download_item_from_redirect(redirect, parsed)
+            self._attach_github_browser_cookie(item, env)
+            return {"download": [item]}
         media = _as_dict(resolved.get("media"))
         formats = _as_dict_list(media.get("formats"))
         if not formats:
@@ -2810,7 +2832,18 @@ class GitHubService:
         }
         if safe_headers:
             dl_item["headers"] = safe_headers
+        self._attach_github_browser_cookie(dl_item, env)
         return {"download": [dl_item]}
+
+    @staticmethod
+    def _attach_github_browser_cookie(item: dict[str, object], env: _ReqEnv) -> None:
+        if env.auth.token or not env.cookie_header:
+            return
+        host = (urllib.parse.urlsplit(_as_str(item.get("url"))).hostname or "").lower()
+        if host == "github.com":
+            headers = dict(_as_dict(item.get("headers")))
+            headers["Cookie"] = env.cookie_header
+            item["headers"] = headers
 
     @staticmethod
     def _download_item_from_redirect(redirect: Mapping[str, object], parsed: ParsedGitHubUrl) -> dict[str, object]:

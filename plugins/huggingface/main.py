@@ -320,6 +320,7 @@ class _ReqEnv:
     auth: AuthContext
     endpoint: str
     proxy: str
+    cookie_header: str = ""
 
 
 @dataclass(frozen=True)
@@ -538,6 +539,22 @@ class HuggingFaceService:
             return raw
         return ctx.proxy
 
+    @staticmethod
+    def _build_cookie_header(raw_cookies: object, endpoint: str) -> str:
+        host = (urllib.parse.urlsplit(endpoint).hostname or "").lower()
+        if not host:
+            return ""
+        pairs: list[str] = []
+        for item in _as_dict_list(raw_cookies):
+            domain = _as_str(item.get("domain")).strip().lstrip(".").lower()
+            name = _as_str(item.get("name")).strip()
+            value = _as_str(item.get("value"))
+            if not name or not domain or has_control_char(name) or has_control_char(value):
+                continue
+            if host == domain or host.endswith(f".{domain}"):
+                pairs.append(f"{name}={value}")
+        return "; ".join(pairs)
+
     def _make_env(
         self,
         ctx: solen_plugin.Context,
@@ -545,15 +562,17 @@ class HuggingFaceService:
         *,
         url_hint: str = "",
     ) -> _ReqEnv:
+        endpoint = self._effective_endpoint(ctx, url_hint=url_hint)
         return _ReqEnv(
             ctx=ctx,
             auth=self._resolve_auth(ctx),
-            endpoint=self._effective_endpoint(ctx, url_hint=url_hint),
+            endpoint=endpoint,
             proxy=self._effective_proxy(ctx, req),
+            cookie_header=self._build_cookie_header(req.get("cookies"), endpoint),
         )
 
     @staticmethod
-    def _api_headers(token: str, *, json_body: bool = False) -> dict[str, str]:
+    def _api_headers(token: str, *, json_body: bool = False, cookie_header: str = "") -> dict[str, str]:
         headers = {
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
@@ -562,6 +581,8 @@ class HuggingFaceService:
             headers["Content-Type"] = "application/json"
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        elif cookie_header:
+            headers["Cookie"] = cookie_header
         return headers
 
     def _api_json(
@@ -576,14 +597,19 @@ class HuggingFaceService:
             solen_plugin.fail("other", f"内部 API 路径不合法：{api_path}")
         body = json.dumps(json_payload, ensure_ascii=True).encode("utf-8") if json_payload is not None else None
         transport = self._transport_factory()
+        secrets = tuple(s for s in (env.auth.token, env.cookie_header) if s)
         resp = transport.request(
             HttpRequest(
                 url=f"{env.endpoint}{api_path}",
                 method=method,
-                headers=self._api_headers(env.auth.token, json_body=body is not None),
+                headers=self._api_headers(
+                    env.auth.token,
+                    json_body=body is not None,
+                    cookie_header=env.cookie_header,
+                ),
                 body=body,
                 proxy=env.proxy,
-                secrets=(env.auth.token,) if env.auth.token else (),
+                secrets=secrets,
             ),
             ctx=env.ctx,
         )
@@ -1950,13 +1976,15 @@ class HuggingFaceService:
 
         tail_path = "/".join(parsed.raw_tail[1:]) if len(parsed.raw_tail) > 1 else parsed.repo
         fallback_name = parsed.raw_tail[-1] if parsed.raw_tail else parsed.repo
+        env = self._make_env(ctx, req, url_hint=raw_url)
         resolved = self.handle_resolve(ctx, req)
         redirect = _as_dict(resolved.get("redirect"))
         if redirect:
+            dl_url = _as_str(redirect.get("url")).strip()
             dl_item: dict[str, object] = {
                 "id": single_line(f"{parsed.repo_id}:{tail_path}", 256),
                 "title": single_line(_as_str(redirect.get("filename")) or fallback_name, 256),
-                "url": _as_str(redirect.get("url")).strip(),
+                "url": dl_url,
             }
             size_val = _as_int(redirect.get("size"), 0)
             if size_val > 0:
@@ -1964,6 +1992,7 @@ class HuggingFaceService:
             checksum = _as_str(redirect.get("expected_checksum")).strip()
             if checksum:
                 dl_item["expected_checksum"] = checksum
+            self._attach_hf_browser_cookie(dl_item, env)
             return {"download": [dl_item]}
 
         media = _as_dict(resolved.get("media"))
@@ -1990,6 +2019,15 @@ class HuggingFaceService:
         if safe_headers:
             dl_media["headers"] = safe_headers
         return {"download": [dl_media]}
+
+    @staticmethod
+    def _attach_hf_browser_cookie(item: dict[str, object], env: _ReqEnv) -> None:
+        if env.auth.token or not env.cookie_header:
+            return
+        if is_same_origin(_as_str(item.get("url")), env.endpoint):
+            headers = dict(_as_dict(item.get("headers")))
+            headers["Cookie"] = env.cookie_header
+            item["headers"] = headers
 
 
 class _HfGenericHooks:
