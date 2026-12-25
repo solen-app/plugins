@@ -187,6 +187,22 @@ def needs_plugin_download(fmt: Mapping[str, object], url: str, raw_protocol: str
     return True
 
 
+def dash_manifest_url(fmt: Mapping[str, object], raw_protocol: str, *, hls_extras: bool) -> str | None:
+    """提取可交由宿主 Rust 引擎并发拉取的非 DRM DASH 清单地址。
+
+    仅在协议为 `http_dash_segments`、无 DRM 标记、不要求浏览器 TLS 指纹（`impersonate`）、无额外 HLS 钩子参数，
+    且 `manifest_url` 为 `http(s)://` 地址时返回；其余返回 `None` 交由插件原链路处理。
+    """
+    if raw_protocol != "http_dash_segments":
+        return None
+    if bool(fmt.get("has_drm")) or bool(fmt.get("impersonate")) or hls_extras:
+        return None
+    manifest = text(fmt.get("manifest_url"))
+    if manifest is None or not manifest.startswith(("http://", "https://")):
+        return None
+    return manifest
+
+
 def format_of(fmt: Mapping[str, object], jar: CookieJar, *, video_extras: Mapping[str, object]) -> InfoDict:
     """将 yt-dlp 的单个格式字典转换为协议第 1 版 `Format` 对象。"""
     url = text(fmt.get("url")) or ""
@@ -205,6 +221,8 @@ def format_of(fmt: Mapping[str, object], jar: CookieJar, *, video_extras: Mappin
     seg_query = text(fmt.get("extra_param_to_segment_url")) or text(video_extras.get("extra_param_to_segment_url"))
     key_query = text(fmt.get("extra_param_to_key_url")) or text(video_extras.get("extra_param_to_key_url"))
     by_plugin = needs_plugin_download(fmt, url, raw_protocol, hls_extras=has_extras)
+    manifest_url = dash_manifest_url(fmt, raw_protocol, hls_extras=has_extras)
+    manifest_cookie = text(jar.get_cookie_header(manifest_url)) if manifest_url else None
 
     return {
         "id": text(fmt.get("format_id")) or "",
@@ -224,6 +242,8 @@ def format_of(fmt: Mapping[str, object], jar: CookieJar, *, video_extras: Mappin
         "dynamic_range": text(fmt.get("dynamic_range")),
         "headers": {clean_str(key): clean_str(str(value)) for key, value in headers.items() if key.lower() != "cookie"},
         "cookie": text(jar.get_cookie_header(url)) if url else None,
+        "manifest_url": manifest_url,
+        "manifest_cookie": manifest_cookie,
         "chunk_size": number(options.get("http_chunk_size")),
         "available_at": number(fmt.get("available_at")),
         "download": "plugin" if by_plugin else "auto",

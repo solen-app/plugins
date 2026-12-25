@@ -195,7 +195,7 @@ def test_hello_verifies_environment_and_isolates_yt_dlp_plugins(tmp_path: Path) 
     [ack_env] = [json.loads(line) for line in replies.getvalue().splitlines()]
     ack = _obj(ack_env["ok"])
     assert ack["id"] == "yt-dlp"
-    assert ack["version"] == "1.0.2"
+    assert ack["version"] == "1.0.3"
     assert set(as_list(ack["ops"])) == {"resolve", "download", "claim", "options"}
     assert isinstance(ack.get("package_version"), str)
 
@@ -838,3 +838,72 @@ def test_request_cookies_use_memory_jar_and_skip_browser_fallback(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_dash_format_forwards_non_drm_manifest_url_with_scoped_cookies() -> None:
+    jar = ytdlp_plugin.build_memory_cookiejar(
+        [
+            {
+                "domain": "cdn.example.test",
+                "include_subdomains": False,
+                "path": "/",
+                "secure": True,
+                "expires": None,
+                "name": "media_tok",
+                "value": "m1",
+            },
+            {
+                "domain": "mpd.example.test",
+                "include_subdomains": False,
+                "path": "/",
+                "secure": True,
+                "expires": None,
+                "name": "mpd_tok",
+                "value": "d2",
+            },
+        ]
+    )
+    assert jar is not None
+
+    clean_dash = ytdlp_plugin.format_of(
+        {
+            "format_id": "v1080",
+            "url": "https://cdn.example.test/seg/init.mp4",
+            "manifest_url": "https://mpd.example.test/live/stream.mpd",
+            "protocol": "http_dash_segments",
+            "ext": "mp4",
+            "vcodec": "avc1.640028",
+            "acodec": "none",
+            "height": 1080,
+        },
+        jar,
+        video_extras={},
+    )
+    assert clean_dash["protocol"] == "dash"
+    # 保持 download="plugin" 确保 0.7.x 老宿主零回归，新宿主按 manifest_url 自动接管
+    assert clean_dash["download"] == "plugin"
+    assert clean_dash["manifest_url"] == "https://mpd.example.test/live/stream.mpd"
+    assert clean_dash["cookie"] == "media_tok=m1"
+    assert clean_dash["manifest_cookie"] == "mpd_tok=d2"
+
+    # DRM、impersonate、非 http(s) manifest_url（如 data:）均不透传 manifest_url
+    for blocked in (
+        {"has_drm": True, "manifest_url": "https://mpd.example.test/drm.mpd"},
+        {"has_drm": "maybe", "manifest_url": "https://mpd.example.test/maybe.mpd"},
+        {"impersonate": "chrome", "manifest_url": "https://mpd.example.test/imp.mpd"},
+        {"manifest_url": "data:application/dash+xml;base64,PG1wZC8+"},
+    ):
+        item = ytdlp_plugin.format_of(
+            {
+                "format_id": "v1",
+                "url": "https://cdn.example.test/v.mp4",
+                "protocol": "http_dash_segments",
+                "ext": "mp4",
+                **blocked,
+            },
+            jar,
+            video_extras={},
+        )
+        assert item["manifest_url"] is None
+        assert item["manifest_cookie"] is None
+        assert item["download"] == "plugin"
