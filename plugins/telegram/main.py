@@ -4294,87 +4294,130 @@ class TelegramService:
         return None
 
     @staticmethod
-    def _read_td_local_thumb_bytes(
-        client: TdClient,
-        file_obj: Mapping[str, object],
-        *,
-        prefetch: bool,
-    ) -> bytes | None:
+    def _extract_td_thumb_file(file_obj: Mapping[str, object]) -> tuple[int, Path | None]:
         local = _as_dict(file_obj.get("local"))
         path_str = _as_str(local.get("path"))
         if bool(local.get("is_downloading_completed")) and path_str:
             p = Path(path_str)
             with contextlib.suppress(OSError):
                 if p.is_file() and 0 < p.stat().st_size <= 512 * 1024:
-                    return p.read_bytes()
-        elif prefetch:
-            fid = _as_int(file_obj.get("id"))
-            if fid > 0:
+                    return 0, p
+        fid = _as_int(file_obj.get("id"))
+        return max(0, fid), None
+
+    @staticmethod
+    def _prefetch_td_files(
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        file_ids: list[int],
+        *,
+        budget_sec: float = 1.2,
+    ) -> dict[int, Path]:
+        max_prefetch = 24
+        pending: list[int] = []
+        seen: set[int] = set()
+        for fid in file_ids:
+            if fid > 0 and fid not in seen:
+                seen.add(fid)
+                pending.append(fid)
+                if len(pending) >= max_prefetch:
+                    break
+        if not pending:
+            return {}
+        for fid in pending:
+            with contextlib.suppress(TdCallError):
+                client.send_nowait(
+                    {
+                        "@type": "downloadFile",
+                        "file_id": fid,
+                        "priority": 16,
+                        "offset": 0,
+                        "limit": 0,
+                        "synchronous": False,
+                    }
+                )
+        resolved: dict[int, Path] = {}
+        deadline = time.monotonic() + budget_sec
+        remaining = list(pending)
+        poll_interval = 0.08
+        while remaining and time.monotonic() < deadline:
+            still: list[int] = []
+            for fid in remaining:
                 with contextlib.suppress(TdCallError):
-                    client.send_nowait(
-                        {
-                            "@type": "downloadFile",
-                            "file_id": fid,
-                            "priority": 4,
-                            "offset": 0,
-                            "limit": 0,
-                            "synchronous": False,
-                        }
-                    )
-        return None
+                    finfo = client.call({"@type": "getFile", "file_id": fid}, timeout=1.5, ctx=ctx)
+                    _, path = TelegramService._extract_td_thumb_file(finfo)
+                    if path is not None:
+                        resolved[fid] = path
+                        continue
+                still.append(fid)
+            remaining = still
+            if remaining and time.monotonic() < deadline:
+                time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+        return resolved
 
-    def _chat_thumb_ref(
-        self,
-        client: TdClient,
-        ctx: solen_plugin.Context,
-        chat_id: int,
-        chat: Mapping[str, object],
-    ) -> str | None:
-        photo = _as_dict(chat.get("photo"))
-        if not photo:
-            return None
-        stem = f"chat_{abs(chat_id)}"
-        raw = self._read_td_local_thumb_bytes(client, _as_dict(photo.get("small")), prefetch=True)
-        if raw is None:
-            raw = self._decode_minithumb_bytes(photo)
-        if raw is None:
-            return None
-        return self._write_cache_image(ctx, "avatars", stem, raw)
-
-    def _message_thumb_ref(
-        self,
-        client: TdClient,
-        ctx: solen_plugin.Context,
-        chat_id: int,
-        message: Mapping[str, object],
-    ) -> str | None:
-        msg_id = _as_int(message.get("id"))
-        if msg_id <= 0:
-            return None
+    @staticmethod
+    def _message_thumb_file_obj(message: Mapping[str, object]) -> tuple[Mapping[str, object], Mapping[str, object]]:
         content = _as_dict(message.get("content"))
         ctype = _as_str(content.get("@type"))
-        raw: bytes | None = None
         if ctype in {"messageVideo", "messageAnimation", "messageDocument"}:
             media_key = {"messageVideo": "video", "messageAnimation": "animation", "messageDocument": "document"}[ctype]
             media_obj = _as_dict(content.get(media_key))
             thumb_obj = _as_dict(media_obj.get("thumbnail"))
-            raw = self._read_td_local_thumb_bytes(client, _as_dict(thumb_obj.get("file")), prefetch=True)
-            if raw is None:
-                raw = self._decode_minithumb_bytes(media_obj)
-        elif ctype == "messagePhoto":
+            return _as_dict(thumb_obj.get("file")), media_obj
+        if ctype == "messagePhoto":
             photo = _as_dict(content.get("photo"))
             sizes = [_as_dict(s) for s in _as_list(photo.get("sizes"))]
-            for sz in sizes:
-                cand = self._read_td_local_thumb_bytes(client, _as_dict(sz.get("photo")), prefetch=False)
-                if cand is not None:
-                    raw = cand
-                    break
-            if raw is None and sizes:
-                self._read_td_local_thumb_bytes(client, _as_dict(sizes[0].get("photo")), prefetch=True)
-                raw = self._decode_minithumb_bytes(photo)
+            if sizes:
+                # 优先取中等尺寸（如第 2 档或末档）用于清晰 16:9 预览
+                pick = sizes[min(1, len(sizes) - 1)]
+                return _as_dict(pick.get("photo")), photo
+            return {}, photo
+        return {}, {}
+
+    def _chat_thumb_ref(
+        self,
+        ctx: solen_plugin.Context,
+        chat_id: int,
+        chat: Mapping[str, object],
+        prefetched: Mapping[int, Path],
+    ) -> str | None:
+        photo = _as_dict(chat.get("photo"))
+        if not photo:
+            return None
+        fid, local_path = self._extract_td_thumb_file(_as_dict(photo.get("small")))
+        if local_path is None and fid > 0:
+            local_path = prefetched.get(fid)
+        if local_path is not None:
+            with contextlib.suppress(OSError):
+                return self._write_cache_image(ctx, "avatars", f"chat_{abs(chat_id)}_hd", local_path.read_bytes())
+        raw = self._decode_minithumb_bytes(photo)
         if raw is None:
             return None
-        return self._write_cache_image(ctx, "thumbs", f"msg_{abs(chat_id)}_{msg_id}", raw)
+        return self._write_cache_image(ctx, "avatars", f"chat_{abs(chat_id)}_mini", raw)
+
+    def _message_thumb_ref(
+        self,
+        ctx: solen_plugin.Context,
+        chat_id: int,
+        message: Mapping[str, object],
+        prefetched: Mapping[int, Path],
+    ) -> str | None:
+        msg_id = _as_int(message.get("id"))
+        if msg_id <= 0:
+            return None
+        file_obj, mini_container = self._message_thumb_file_obj(message)
+        fid, local_path = self._extract_td_thumb_file(file_obj)
+        if local_path is None and fid > 0:
+            local_path = prefetched.get(fid)
+        if local_path is not None:
+            with contextlib.suppress(OSError):
+                return self._write_cache_image(
+                    ctx, "thumbs", f"msg_{abs(chat_id)}_{msg_id}_hd", local_path.read_bytes()
+                )
+        raw = self._decode_minithumb_bytes(mini_container)
+        if raw is None:
+            return None
+        return self._write_cache_image(ctx, "thumbs", f"msg_{abs(chat_id)}_{msg_id}_mini", raw)
 
     @staticmethod
     def _storage_media_entry(
@@ -4439,12 +4482,20 @@ class TelegramService:
         _add_root("saved", SAVED_TITLE["zh-Hans"], "chat")
 
         chat_ids, _ = self._chat_ids(client, ctx, "main", CHAT_BATCH_SIZE)
+        chats: list[tuple[int, dict[str, object]]] = []
+        avatar_fids: list[int] = []
         for cid in chat_ids:
             with contextlib.suppress(TdCallError):
                 chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
-                title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
-                thumb = self._chat_thumb_ref(client, ctx, cid, chat)
-                _add_root(f"chat:{cid}", title, self._chat_kind_for_storage(chat), thumb)
+                chats.append((cid, chat))
+                fid, local_path = self._extract_td_thumb_file(_as_dict(_as_dict(chat.get("photo")).get("small")))
+                if local_path is None and fid > 0:
+                    avatar_fids.append(fid)
+        prefetched = self._prefetch_td_files(client, ctx, avatar_fids, budget_sec=0.9)
+        for cid, chat in chats:
+            title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
+            thumb = self._chat_thumb_ref(ctx, cid, chat, prefetched)
+            _add_root(f"chat:{cid}", title, self._chat_kind_for_storage(chat), thumb)
         return {"roots": roots}
 
     def _storage_list_folder_chats(
@@ -4457,16 +4508,24 @@ class TelegramService:
         offset = int(cursor) if cursor.isascii() and cursor.isdigit() else 0
         ids, more = self._chat_ids(client, ctx, folder_key, offset + CHAT_BATCH_SIZE + 1)
         page_ids = ids[offset : offset + CHAT_BATCH_SIZE]
-        entries: list[dict[str, object]] = []
+        chats: list[tuple[int, dict[str, object]]] = []
+        avatar_fids: list[int] = []
         for cid in page_ids:
             with contextlib.suppress(TdCallError):
                 chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
-                title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
-                entry: dict[str, object] = {"name": title, "path": f"chat:{cid}", "dir": True}
-                thumb = self._chat_thumb_ref(client, ctx, cid, chat)
-                if thumb:
-                    entry["thumb"] = thumb
-                entries.append(entry)
+                chats.append((cid, chat))
+                fid, local_path = self._extract_td_thumb_file(_as_dict(_as_dict(chat.get("photo")).get("small")))
+                if local_path is None and fid > 0:
+                    avatar_fids.append(fid)
+        prefetched = self._prefetch_td_files(client, ctx, avatar_fids, budget_sec=0.9)
+        entries: list[dict[str, object]] = []
+        for cid, chat in chats:
+            title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
+            entry: dict[str, object] = {"name": title, "path": f"chat:{cid}", "dir": True}
+            thumb = self._chat_thumb_ref(ctx, cid, chat, prefetched)
+            if thumb:
+                entry["thumb"] = thumb
+            entries.append(entry)
         out: dict[str, object] = {"entries": entries}
         next_offset = offset + len(page_ids)
         if next_offset < len(ids) or more:
@@ -4499,6 +4558,20 @@ class TelegramService:
             for t in page.topics
         ]
 
+    def _prefetch_message_thumbs(
+        self,
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        messages: list[dict[str, object]],
+    ) -> dict[int, Path]:
+        thumb_fids: list[int] = []
+        for msg in messages:
+            file_obj, _ = self._message_thumb_file_obj(msg)
+            fid, local_path = self._extract_td_thumb_file(file_obj)
+            if local_path is None and fid > 0:
+                thumb_fids.append(fid)
+        return self._prefetch_td_files(client, ctx, thumb_fids, budget_sec=1.5)
+
     def _storage_list_chat_target(
         self,
         client: TdClient,
@@ -4512,8 +4585,8 @@ class TelegramService:
             if topic_entries is not None:
                 return {"entries": topic_entries}
         from_msg_id = int(cursor) if cursor.isascii() and cursor.isdigit() else 0
-        entries: list[dict[str, object]] = []
-        seen_paths: set[str] = set()
+        matched_msgs: list[dict[str, object]] = []
+        seen_ids: set[int] = set()
         next_id = from_msg_id
         max_scan_rounds = 8
         scan_batch_size = MEDIA_BATCH_SIZE * 2
@@ -4521,22 +4594,30 @@ class TelegramService:
             search = forum.Search(chat_id, topic_id, scan_batch_size, "", MEDIA_TYPE_FILTERS["all"])
             messages, batch_next_id = forum.messages(client, ctx, search, next_id)
             for msg in messages:
-                entry = self._storage_media_entry(
-                    chat_id,
-                    msg,
-                    thumb=self._message_thumb_ref(client, ctx, chat_id, msg),
-                )
-                if entry is not None:
-                    epath = _as_str(entry.get("path"))
-                    if epath and epath not in seen_paths:
-                        seen_paths.add(epath)
-                        entries.append(entry)
+                mid = _as_int(msg.get("id"))
+                if mid > 0 and mid not in seen_ids and extract_media_from_message(msg) is not None:
+                    seen_ids.add(mid)
+                    matched_msgs.append(msg)
             if batch_next_id <= 0 or batch_next_id == next_id:
                 next_id = 0
                 break
             next_id = batch_next_id
-            if len(entries) >= MEDIA_BATCH_SIZE:
+            if len(matched_msgs) >= MEDIA_BATCH_SIZE:
                 break
+
+        prefetched = self._prefetch_message_thumbs(client, ctx, matched_msgs)
+        entries = [
+            entry
+            for msg in matched_msgs
+            if (
+                entry := self._storage_media_entry(
+                    chat_id,
+                    msg,
+                    thumb=self._message_thumb_ref(ctx, chat_id, msg, prefetched),
+                )
+            )
+            is not None
+        ]
         out: dict[str, object] = {"entries": entries}
         if next_id > 0:
             out["next"] = str(next_id)
