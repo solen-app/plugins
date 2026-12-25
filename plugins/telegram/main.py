@@ -4512,20 +4512,31 @@ class TelegramService:
             if topic_entries is not None:
                 return {"entries": topic_entries}
         from_msg_id = int(cursor) if cursor.isascii() and cursor.isdigit() else 0
-        search = forum.Search(chat_id, topic_id, MEDIA_BATCH_SIZE, "", MEDIA_TYPE_FILTERS["all"])
-        messages, next_id = forum.messages(client, ctx, search, from_msg_id)
-        entries = [
-            entry
-            for msg in messages
-            if (
-                entry := self._storage_media_entry(
+        entries: list[dict[str, object]] = []
+        seen_paths: set[str] = set()
+        next_id = from_msg_id
+        max_scan_rounds = 8
+        scan_batch_size = MEDIA_BATCH_SIZE * 2
+        for _ in range(max_scan_rounds):
+            search = forum.Search(chat_id, topic_id, scan_batch_size, "", MEDIA_TYPE_FILTERS["all"])
+            messages, batch_next_id = forum.messages(client, ctx, search, next_id)
+            for msg in messages:
+                entry = self._storage_media_entry(
                     chat_id,
                     msg,
                     thumb=self._message_thumb_ref(client, ctx, chat_id, msg),
                 )
-            )
-            is not None
-        ]
+                if entry is not None:
+                    epath = _as_str(entry.get("path"))
+                    if epath and epath not in seen_paths:
+                        seen_paths.add(epath)
+                        entries.append(entry)
+            if batch_next_id <= 0 or batch_next_id == next_id:
+                next_id = 0
+                break
+            next_id = batch_next_id
+            if len(entries) >= MEDIA_BATCH_SIZE:
+                break
         out: dict[str, object] = {"entries": entries}
         if next_id > 0:
             out["next"] = str(next_id)
