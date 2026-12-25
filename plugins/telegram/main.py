@@ -4306,48 +4306,79 @@ class TelegramService:
         return max(0, fid), None
 
     @staticmethod
+    def _read_td_completed_bytes(
+        client: TdClient,
+        ctx: solen_plugin.Context,
+        file_obj: Mapping[str, object],
+    ) -> bytes | None:
+        max_bytes = 512 * 1024
+        local = _as_dict(file_obj.get("local"))
+        if not bool(local.get("is_downloading_completed")):
+            return None
+        path_str = _as_str(local.get("path"))
+        if path_str:
+            p = Path(path_str)
+            with contextlib.suppress(OSError):
+                if p.is_file() and 0 < p.stat().st_size <= max_bytes:
+                    return p.read_bytes()
+        fid = _as_int(file_obj.get("id"))
+        size = _as_int(file_obj.get("size")) or _as_int(local.get("downloaded_size"))
+        if fid > 0 and 0 < size <= max_bytes:
+            with contextlib.suppress(TdCallError, binascii.Error, ValueError):
+                part = client.call(
+                    {"@type": "readFilePart", "file_id": fid, "offset": 0, "count": size},
+                    ctx=ctx,
+                    timeout=2.0,
+                )
+                data = part.get("data")
+                if isinstance(data, str) and data:
+                    return base64.b64decode(data, validate=True)
+        return None
+
+    @staticmethod
     def _prefetch_td_files(
         client: TdClient,
         ctx: solen_plugin.Context,
         file_ids: list[int],
         *,
-        budget_sec: float = 1.2,
-    ) -> dict[int, Path]:
+        budget_sec: float = 3.5,
+    ) -> dict[int, bytes]:
         max_prefetch = 24
-        pending: list[int] = []
-        seen: set[int] = set()
-        for fid in file_ids:
-            if fid > 0 and fid not in seen:
-                seen.add(fid)
-                pending.append(fid)
-                if len(pending) >= max_prefetch:
-                    break
+        max_bytes = 512 * 1024
+        pending = list(dict.fromkeys(fid for fid in file_ids if fid > 0))[:max_prefetch]
         if not pending:
             return {}
+        resolved: dict[int, bytes] = {}
+        remaining: list[int] = []
         for fid in pending:
             with contextlib.suppress(TdCallError):
-                client.send_nowait(
+                started = client.call(
                     {
                         "@type": "downloadFile",
                         "file_id": fid,
                         "priority": 16,
                         "offset": 0,
-                        "limit": 0,
+                        "limit": max_bytes,
                         "synchronous": False,
-                    }
+                    },
+                    ctx=ctx,
+                    timeout=2.0,
                 )
-        resolved: dict[int, Path] = {}
+                raw = TelegramService._read_td_completed_bytes(client, ctx, started)
+                if raw is not None:
+                    resolved[fid] = raw
+                    continue
+                remaining.append(fid)
         deadline = time.monotonic() + budget_sec
-        remaining = list(pending)
-        poll_interval = 0.08
+        poll_interval = 0.05
         while remaining and time.monotonic() < deadline:
             still: list[int] = []
             for fid in remaining:
-                with contextlib.suppress(TdCallError):
-                    finfo = client.call({"@type": "getFile", "file_id": fid}, timeout=1.5, ctx=ctx)
-                    _, path = TelegramService._extract_td_thumb_file(finfo)
-                    if path is not None:
-                        resolved[fid] = path
+                snap = client.get_file_snapshot(fid)
+                if snap is not None:
+                    raw = TelegramService._read_td_completed_bytes(client, ctx, snap)
+                    if raw is not None:
+                        resolved[fid] = raw
                         continue
                 still.append(fid)
             remaining = still
@@ -4379,17 +4410,17 @@ class TelegramService:
         ctx: solen_plugin.Context,
         chat_id: int,
         chat: Mapping[str, object],
-        prefetched: Mapping[int, Path],
+        prefetched: Mapping[int, bytes],
     ) -> str | None:
         photo = _as_dict(chat.get("photo"))
         if not photo:
             return None
         fid, local_path = self._extract_td_thumb_file(_as_dict(photo.get("small")))
-        if local_path is None and fid > 0:
-            local_path = prefetched.get(fid)
         if local_path is not None:
             with contextlib.suppress(OSError):
                 return self._write_cache_image(ctx, "avatars", f"chat_{abs(chat_id)}_hd", local_path.read_bytes())
+        if fid > 0 and (hd_bytes := prefetched.get(fid)) is not None:
+            return self._write_cache_image(ctx, "avatars", f"chat_{abs(chat_id)}_hd", hd_bytes)
         raw = self._decode_minithumb_bytes(photo)
         if raw is None:
             return None
@@ -4400,20 +4431,20 @@ class TelegramService:
         ctx: solen_plugin.Context,
         chat_id: int,
         message: Mapping[str, object],
-        prefetched: Mapping[int, Path],
+        prefetched: Mapping[int, bytes],
     ) -> str | None:
         msg_id = _as_int(message.get("id"))
         if msg_id <= 0:
             return None
         file_obj, mini_container = self._message_thumb_file_obj(message)
         fid, local_path = self._extract_td_thumb_file(file_obj)
-        if local_path is None and fid > 0:
-            local_path = prefetched.get(fid)
         if local_path is not None:
             with contextlib.suppress(OSError):
                 return self._write_cache_image(
                     ctx, "thumbs", f"msg_{abs(chat_id)}_{msg_id}_hd", local_path.read_bytes()
                 )
+        if fid > 0 and (hd_bytes := prefetched.get(fid)) is not None:
+            return self._write_cache_image(ctx, "thumbs", f"msg_{abs(chat_id)}_{msg_id}_hd", hd_bytes)
         raw = self._decode_minithumb_bytes(mini_container)
         if raw is None:
             return None
@@ -4491,7 +4522,7 @@ class TelegramService:
                 fid, local_path = self._extract_td_thumb_file(_as_dict(_as_dict(chat.get("photo")).get("small")))
                 if local_path is None and fid > 0:
                     avatar_fids.append(fid)
-        prefetched = self._prefetch_td_files(client, ctx, avatar_fids, budget_sec=0.9)
+        prefetched = self._prefetch_td_files(client, ctx, avatar_fids, budget_sec=2.0)
         for cid, chat in chats:
             title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
             thumb = self._chat_thumb_ref(ctx, cid, chat, prefetched)
@@ -4517,7 +4548,7 @@ class TelegramService:
                 fid, local_path = self._extract_td_thumb_file(_as_dict(_as_dict(chat.get("photo")).get("small")))
                 if local_path is None and fid > 0:
                     avatar_fids.append(fid)
-        prefetched = self._prefetch_td_files(client, ctx, avatar_fids, budget_sec=0.9)
+        prefetched = self._prefetch_td_files(client, ctx, avatar_fids, budget_sec=2.0)
         entries: list[dict[str, object]] = []
         for cid, chat in chats:
             title = _single_line(_as_str(chat.get("title")), 256, fallback=str(cid))
@@ -4563,14 +4594,14 @@ class TelegramService:
         client: TdClient,
         ctx: solen_plugin.Context,
         messages: list[dict[str, object]],
-    ) -> dict[int, Path]:
+    ) -> dict[int, bytes]:
         thumb_fids: list[int] = []
         for msg in messages:
             file_obj, _ = self._message_thumb_file_obj(msg)
             fid, local_path = self._extract_td_thumb_file(file_obj)
             if local_path is None and fid > 0:
                 thumb_fids.append(fid)
-        return self._prefetch_td_files(client, ctx, thumb_fids, budget_sec=1.5)
+        return self._prefetch_td_files(client, ctx, thumb_fids, budget_sec=3.5)
 
     def _storage_list_chat_target(
         self,
