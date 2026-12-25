@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast
 
 import solen_plugin
+from hf_generic import (
+    build_account_list_page,
+    build_repo_page,
+    build_search_page,
+)
 from hf_http import (
     HTTP_FORBIDDEN,
     HTTP_GONE,
@@ -315,6 +320,7 @@ class _ReqEnv:
     auth: AuthContext
     endpoint: str
     proxy: str
+    cookie_header: str = ""
 
 
 @dataclass(frozen=True)
@@ -533,6 +539,22 @@ class HuggingFaceService:
             return raw
         return ctx.proxy
 
+    @staticmethod
+    def _build_cookie_header(raw_cookies: object, endpoint: str) -> str:
+        host = (urllib.parse.urlsplit(endpoint).hostname or "").lower()
+        if not host:
+            return ""
+        pairs: list[str] = []
+        for item in _as_dict_list(raw_cookies):
+            domain = _as_str(item.get("domain")).strip().lstrip(".").lower()
+            name = _as_str(item.get("name")).strip()
+            value = _as_str(item.get("value"))
+            if not name or not domain or has_control_char(name) or has_control_char(value):
+                continue
+            if host == domain or host.endswith(f".{domain}"):
+                pairs.append(f"{name}={value}")
+        return "; ".join(pairs)
+
     def _make_env(
         self,
         ctx: solen_plugin.Context,
@@ -540,15 +562,17 @@ class HuggingFaceService:
         *,
         url_hint: str = "",
     ) -> _ReqEnv:
+        endpoint = self._effective_endpoint(ctx, url_hint=url_hint)
         return _ReqEnv(
             ctx=ctx,
             auth=self._resolve_auth(ctx),
-            endpoint=self._effective_endpoint(ctx, url_hint=url_hint),
+            endpoint=endpoint,
             proxy=self._effective_proxy(ctx, req),
+            cookie_header=self._build_cookie_header(req.get("cookies"), endpoint),
         )
 
     @staticmethod
-    def _api_headers(token: str, *, json_body: bool = False) -> dict[str, str]:
+    def _api_headers(token: str, *, json_body: bool = False, cookie_header: str = "") -> dict[str, str]:
         headers = {
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
@@ -557,6 +581,8 @@ class HuggingFaceService:
             headers["Content-Type"] = "application/json"
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        elif cookie_header:
+            headers["Cookie"] = cookie_header
         return headers
 
     def _api_json(
@@ -571,14 +597,19 @@ class HuggingFaceService:
             solen_plugin.fail("other", f"内部 API 路径不合法：{api_path}")
         body = json.dumps(json_payload, ensure_ascii=True).encode("utf-8") if json_payload is not None else None
         transport = self._transport_factory()
+        secrets = tuple(s for s in (env.auth.token, env.cookie_header) if s)
         resp = transport.request(
             HttpRequest(
                 url=f"{env.endpoint}{api_path}",
                 method=method,
-                headers=self._api_headers(env.auth.token, json_body=body is not None),
+                headers=self._api_headers(
+                    env.auth.token,
+                    json_body=body is not None,
+                    cookie_header=env.cookie_header,
+                ),
                 body=body,
                 proxy=env.proxy,
-                secrets=(env.auth.token,) if env.auth.token else (),
+                secrets=secrets,
             ),
             ctx=env.ctx,
         )
@@ -1893,6 +1924,132 @@ class HuggingFaceService:
                     tmp_file.unlink()
         return {}
 
+    # --- 协议第 3 版：generic / claims ---
+
+    def _make_generic_hooks(self, env: _ReqEnv) -> _HfGenericHooks:
+        def _api_call(path_or_url: str) -> tuple[object, Mapping[str, str]]:
+            data, resp = self._api_json(path_or_url, env)
+            return data, resp.headers
+
+        def _require_user() -> str:
+            return self._ensure_my_username(env)
+
+        return _HfGenericHooks(_api_call, _require_user, env.endpoint)
+
+    def handle_generic_search(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """执行协议第 3 版 `generic.search`，搜索模型或数据集。"""
+        env = self._make_env(ctx, req)
+        return build_search_page(
+            self._make_generic_hooks(env),
+            _as_str(req.get("q")),
+            _as_dict(req.get("filters")),
+        )
+
+    def handle_generic_list(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """执行协议第 3 版 `generic.list`，支持账户列表与仓库文件树逐层浏览。"""
+        env = self._make_env(ctx, req)
+        target = _as_str(req.get("target")).strip()
+        if not target:
+            solen_plugin.fail("other", "generic.list 缺少 target")
+        hooks = self._make_generic_hooks(env)
+        if target in {"my_models", "my_datasets", "liked"}:
+            return build_account_list_page(hooks, target)
+        if target.startswith("repo:"):
+            return build_repo_page(hooks, target, filters=_as_dict(req.get("filters")))
+        return solen_plugin.fail("unsupported", f"不支持的 Hugging Face generic target：{target}")
+
+    def handle_claims_resolve_url(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
+        """执行协议第 3 版 `claims.resolve_url`：仓库/目录返回 `open.generic`，单文件返回 `download`。"""
+        raw_url = _as_str(req.get("url")).strip()
+        parsed = parse_hf_url(raw_url)
+        if parsed.kind == "repo_root":
+            return {"open": {"generic": {"target": f"repo:{parsed.repo_type}:{parsed.repo_id}"}}}
+        if parsed.kind == "tree":
+            rev = parsed.raw_tail[0] if parsed.raw_tail else "main"
+            sub = "/".join(parsed.raw_tail[1:]).strip("/")
+            target = (
+                f"repo:{parsed.repo_type}:{parsed.repo_id}:{rev}:{sub}"
+                if sub
+                else f"repo:{parsed.repo_type}:{parsed.repo_id}:{rev}"
+            )
+            return {"open": {"generic": {"target": target}}}
+
+        tail_path = "/".join(parsed.raw_tail[1:]) if len(parsed.raw_tail) > 1 else parsed.repo
+        fallback_name = parsed.raw_tail[-1] if parsed.raw_tail else parsed.repo
+        env = self._make_env(ctx, req, url_hint=raw_url)
+        resolved = self.handle_resolve(ctx, req)
+        redirect = _as_dict(resolved.get("redirect"))
+        if redirect:
+            dl_url = _as_str(redirect.get("url")).strip()
+            dl_item: dict[str, object] = {
+                "id": single_line(f"{parsed.repo_id}:{tail_path}", 256),
+                "title": single_line(_as_str(redirect.get("filename")) or fallback_name, 256),
+                "url": dl_url,
+            }
+            size_val = _as_int(redirect.get("size"), 0)
+            if size_val > 0:
+                dl_item["size"] = size_val
+            checksum = _as_str(redirect.get("expected_checksum")).strip()
+            if checksum:
+                dl_item["expected_checksum"] = checksum
+            self._attach_hf_browser_cookie(dl_item, env)
+            return {"download": [dl_item]}
+
+        media = _as_dict(resolved.get("media"))
+        formats = _as_dict_list(media.get("formats"))
+        if not formats:
+            solen_plugin.fail("unavailable", "未能解析出可下载的 Hugging Face 文件")
+        fmt = formats[0]
+        dl_media: dict[str, object] = {
+            "id": single_line(_as_str(media.get("id")) or tail_path, 256),
+            "title": single_line(_as_str(media.get("title")) or fallback_name, 256),
+            "url": _as_str(fmt.get("url")).strip(),
+        }
+        size_bytes = _as_int(_as_dict(fmt.get("size")).get("bytes"), 0)
+        if size_bytes > 0:
+            dl_media["size"] = size_bytes
+        checksum_m = _as_str(fmt.get("expected_checksum")).strip()
+        if checksum_m:
+            dl_media["expected_checksum"] = checksum_m
+        safe_headers = {
+            k: v
+            for k, v in (_as_dict(fmt.get("headers"))).items()
+            if isinstance(v, str) and k.lower() != "authorization"
+        }
+        if safe_headers:
+            dl_media["headers"] = safe_headers
+        return {"download": [dl_media]}
+
+    @staticmethod
+    def _attach_hf_browser_cookie(item: dict[str, object], env: _ReqEnv) -> None:
+        if env.auth.token or not env.cookie_header:
+            return
+        if is_same_origin(_as_str(item.get("url")), env.endpoint):
+            headers = dict(_as_dict(item.get("headers")))
+            headers["Cookie"] = env.cookie_header
+            item["headers"] = headers
+
+
+class _HfGenericHooks:
+    def __init__(
+        self,
+        api_call: Callable[[str], tuple[object, Mapping[str, str]]],
+        require_user: Callable[[], str],
+        endpoint_url: str,
+    ) -> None:
+        self._api_call = api_call
+        self._require_user = require_user
+        self._endpoint_url = endpoint_url
+
+    def api_json(self, path_or_url: str) -> tuple[object, Mapping[str, str]]:
+        return self._api_call(path_or_url)
+
+    def require_username(self) -> str:
+        return self._require_user()
+
+    def endpoint(self) -> str:
+        return self._endpoint_url
+
 
 @dataclass(frozen=True)
 class _SingleFileTarget:
@@ -2128,45 +2285,22 @@ def create_plugin(
     *,
     allow_insecure_test_endpoint: bool = False,
 ) -> tuple[solen_plugin.Plugin, HuggingFaceService]:
-    """构造绑定到指定传输层工厂的 `huggingface` 插件实例与服务对象。"""
+    """构造绑定到指定传输层工厂的 `huggingface` 协议 3 插件实例与服务对象。"""
     app = solen_plugin.Plugin.from_manifest(MANIFEST_PATH)
     svc = HuggingFaceService(
         transport_factory,
         allow_insecure_test_endpoint=allow_insecure_test_endpoint,
     )
-
-    @app.on_hello
-    def on_hello(ctx: solen_plugin.Context) -> str | None:
-        return svc.on_hello(ctx)
-
-    @app.on_shutdown
-    def on_shutdown() -> None:
-        svc.on_shutdown()
-
-    @app.on("login")
-    def on_login(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_login(ctx, req)
-
-    @app.on("logout")
-    def on_logout(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_logout(ctx, req)
-
-    @app.on("browse")
-    def on_browse(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_browse(ctx, req)
-
-    @app.on("resolve")
-    def on_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_resolve(ctx, req)
-
-    @app.on("download")
-    def on_download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_download(ctx, req)
-
-    @app.on("cleanup")
-    def on_cleanup(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-        return svc.handle_cleanup(ctx, req)
-
+    app.on_hello(svc.on_hello)
+    app.on_shutdown(svc.on_shutdown)
+    app.register("login", svc.handle_login)
+    app.register("logout", svc.handle_logout)
+    app.register("resolve", svc.handle_resolve)
+    app.register("download", svc.handle_download)
+    app.register("cleanup", svc.handle_cleanup)
+    app.register("claims.resolve_url", svc.handle_claims_resolve_url)
+    app.register("generic.search", svc.handle_generic_search)
+    app.register("generic.list", svc.handle_generic_list)
     return app, svc
 
 

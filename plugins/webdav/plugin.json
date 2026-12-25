@@ -1,23 +1,35 @@
 {
-  "protocol": 2,
+  "protocol": 3,
   "id": "webdav",
-  "min_solen_version": "0.7.2",
+  "min_solen_version": "0.7.12",
   "name": "WebDAV / OpenList",
+  "badge": "WD",
+  "icon": "icon.png",
   "name_i18n": {
     "zh-Hans": "WebDAV / OpenList",
     "zh-Hant": "WebDAV / OpenList",
     "en": "WebDAV / OpenList"
   },
-  "version": "0.1.1",
-  "description": "直连 OpenList、Nextcloud 与标准 WebDAV，支持多账号、目录多选与续传。",
+  "version": "0.2.0",
+  "description": "直连 OpenList、Nextcloud 与标准 WebDAV，支持多账号位置浏览与直链续传。",
   "description_i18n": {
-    "zh-Hans": "直连 OpenList、Nextcloud 与标准 WebDAV，支持多账号、目录多选与续传。",
-    "zh-Hant": "直連 OpenList、Nextcloud 與標準 WebDAV，支援多帳號、目錄多選與續傳。",
-    "en": "Read-only OpenList, Nextcloud, and WebDAV client with multi-account browse and link refresh."
+    "zh-Hans": "直连 OpenList、Nextcloud 与标准 WebDAV，支持多账号位置浏览与直链续传。",
+    "zh-Hant": "直連 OpenList、Nextcloud 與標準 WebDAV，支援多帳號位置瀏覽與直連續傳。",
+    "en": "Read-only OpenList, Nextcloud, and WebDAV storage source with multi-account browse and link refresh."
   },
   "author": "solen",
   "entry": "main.py",
-  "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+  "ops": [
+    "resolve",
+    "download",
+    "login",
+    "logout",
+    "cleanup",
+    "claims.resolve_url",
+    "storage.roots",
+    "storage.list",
+    "storage.resolve"
+  ],
   "runtimes": ["python"],
   "channels": {
     "stable": { "prerelease": false }
@@ -28,24 +40,17 @@
   },
   "ui": {
     "version": 2,
-    "entries": [
-      {
-        "key": "files",
-        "op": "browse",
-        "label": "浏览文件",
-        "label_i18n": {
-          "zh-Hans": "浏览文件",
-          "zh-Hant": "瀏覽檔案",
-          "en": "Browse files"
-        },
-        "requires_account": true
-      }
-    ]
+    "entries": []
   },
-  "claims": [
-    {
+  "provides": {
+    "claims": {
+      "version": 1,
       "hosts": ["webdav.solen.invalid"],
-      "pattern": "^https://webdav\\.solen\\.invalid/[a-f0-9]{64}$"
+      "patterns": ["^https://webdav\\.solen\\.invalid/[a-f0-9]{64}$"]
+    },
+    "storage": {
+      "version": 1,
+      "accounts": true
     }
-  ]
+  }
 }

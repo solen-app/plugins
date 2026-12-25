@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from plugin_loader import load_plugin_module
-from registry_pack import as_dict, as_list
+from plugin_ui_preview import (
+    validate_claims_resolve_url,
+    validate_storage_list,
+    validate_storage_resolve,
+    validate_storage_roots,
+)
+from registry_pack import as_dict, as_list, validate_manifest_compat
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -25,9 +31,9 @@ dav_mod: Any = load_plugin_module("webdav", "main")
 dav_xml: Any = load_plugin_module("webdav", "dav_xml")
 dav_http: Any = load_plugin_module("webdav", "dav_http")
 
-EXPECTED_PROTOCOL_V2 = 2
+EXPECTED_PROTOCOL_V3 = 3
 EXPECTED_UI_V2 = 2
-EXPECTED_STAGED_COUNT = 2
+EXPECTED_ROOT_ENTRIES = 2
 SHUTDOWN_REQ_ID = 9999
 TEST_USER = "alice"
 TEST_CREDENTIAL = "fixture-key-987"
@@ -104,7 +110,7 @@ def _run_session(
     hello: dict[str, object] = {
         "id": 0,
         "op": "hello",
-        "protocol": 2,
+        "protocol": 3,
         "ui_versions": [1, 2],
         "session": {"mode": "multiplex", "scope": "account", "role": role, "account_id": account_id},
         "runtimes": {"python": "python3"},
@@ -284,14 +290,19 @@ def dav_server() -> Iterator[tuple[str, str, list[str]]]:
 
 def test_manifest_and_xxe_rejection() -> None:
     manifest = _obj(json.loads(Path(dav_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
-    assert manifest["protocol"] == EXPECTED_PROTOCOL_V2
+    assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.7.12", EXPECTED_UI_V2, False)
+    assert manifest["protocol"] == EXPECTED_PROTOCOL_V3
     assert manifest["id"] == "webdav"
     assert manifest["name"] == "WebDAV / OpenList"
-    assert manifest["version"] == "0.1.1"
-    assert manifest["min_solen_version"] == "0.7.2"
+    assert manifest["version"] == "0.2.0"
+    assert manifest["min_solen_version"] == "0.7.12"
     assert "requires" not in manifest
     assert _obj(manifest["ui"])["version"] == EXPECTED_UI_V2
+    assert _obj(manifest["ui"])["entries"] == []
     assert manifest["session"] == {"mode": "multiplex", "scope": "account"}
+    provides = _obj(manifest["provides"])
+    assert provides["storage"] == {"version": 1, "accounts": True}
+    assert "claims" in provides
 
     # 显式拒绝含 DOCTYPE / ENTITY 的 XXE 载荷
     xxe_payloads = [
@@ -362,97 +373,101 @@ def test_login_cross_folder_browse_resolve_and_range_resume(
     assert account["name"] == "My NAS"
     assert TEST_CREDENTIAL not in json.dumps(account)
 
-    # 2. browse 根目录 -> 进入 movies 拿到 clip.mp4 ID -> 同一会话跨目录暂存并导出 2 条 entries
-    probe_replies = _run_session(
+    # 2. 协议第 3 版 storage.roots / storage.list / storage.resolve / claims.resolve_url
+    storage_replies = _run_session(
         [
-            {"id": 1, "op": "browse", "flow": "b1", "event": "open", "entry": "files", "account_id": account_id},
+            {"id": 1, "op": "storage.roots", "account_id": account_id},
+            {"id": 2, "op": "storage.list", "account_id": account_id, "root": "root", "path": ""},
+            {"id": 3, "op": "storage.list", "account_id": account_id, "root": "root", "path": "movies"},
+            {"id": 4, "op": "storage.resolve", "account_id": account_id, "root": "root", "path": "movies/clip.mp4"},
+            {"id": 5, "op": "storage.resolve", "account_id": account_id, "root": "root", "path": "readme.pdf"},
+            {"id": 6, "op": "claims.resolve_url", "account_id": account_id, "url": f"{dav_base}/movies/"},
+            {"id": 7, "op": "claims.resolve_url", "account_id": account_id, "url": f"{dav_base}/movies/clip.mp4"},
         ],
         tmp_path,
         account_id=account_id,
         data_dir=data_dir,
     )
-    root_view = _obj(_obj(probe_replies[0]["ok"])["view"])
-    nav_block = _items(root_view["blocks"])[0]
-    movies_dir_id = str(_items(nav_block["items"])[0]["id"])
-    files_block = next(b for b in _items(root_view["blocks"]) if b.get("type") == "multi_list")
-    readme_item_id = str(_items(files_block["items"])[0]["id"])
+    roots_ok = _obj(storage_replies[0]["ok"])
+    validate_storage_roots(roots_ok)
+    assert _items(roots_ok["roots"]) == [{"id": "root", "name": "My NAS", "kind": "folder"}]
 
-    movies_probe = _run_session(
+    root_list_ok = _obj(storage_replies[1]["ok"])
+    validate_storage_list(root_list_ok)
+    root_entries = _items(root_list_ok["entries"])
+    assert len(root_entries) == EXPECTED_ROOT_ENTRIES
+    assert root_entries[0]["name"] == "movies"
+    assert root_entries[0]["dir"] is True
+    assert root_entries[1]["name"] == "readme.pdf"
+    assert root_entries[1]["dir"] is False
+    assert root_entries[1]["size"] == len(b"A" * 4096)
+
+    movies_list_ok = _obj(storage_replies[2]["ok"])
+    validate_storage_list(movies_list_ok)
+    assert [e["path"] for e in _items(movies_list_ok["entries"])] == ["movies/clip.mp4"]
+
+    # clip.mp4 返回无凭据 302 预签名直链；readme.pdf 返回直链与认证头
+    clip_res_ok = _obj(storage_replies[3]["ok"])
+    validate_storage_resolve(clip_res_ok)
+    assert str(clip_res_ok["url"]).startswith(f"{cdn_base}/presigned/clip.mp4")
+    assert TEST_CREDENTIAL not in json.dumps(clip_res_ok)
+
+    pdf_res_ok = _obj(storage_replies[4]["ok"])
+    validate_storage_resolve(pdf_res_ok)
+    assert str(pdf_res_ok["url"]).startswith("https://webdav.solen.invalid/")
+    assert "Authorization" not in _obj(pdf_res_ok["headers"])
+    assert TEST_CREDENTIAL not in json.dumps(pdf_res_ok)
+    assert TEST_AUTH not in json.dumps(pdf_res_ok)
+
+    # claims.resolve_url：目录返回 open.storage，单文件返回 download
+    dir_claim_ok = _obj(storage_replies[5]["ok"])
+    validate_claims_resolve_url(dir_claim_ok)
+    assert _obj(_obj(dir_claim_ok["open"])["storage"]) == {
+        "account": account_id,
+        "root": "root",
+        "path": "movies",
+    }
+
+    file_claim_ok = _obj(storage_replies[6]["ok"])
+    validate_claims_resolve_url(file_claim_ok)
+    dl_items = _items(file_claim_ok["download"])
+    assert len(dl_items) == 1
+    assert dl_items[0]["id"] == "movies/clip.mp4"
+    assert str(dl_items[0]["url"]).startswith(f"{cdn_base}/presigned/clip.mp4")
+    assert TEST_CREDENTIAL not in json.dumps(file_claim_ok)
+
+    # 3. 保留的 resolve / download：预置导入索引并验证 Range 断点续传与落盘
+    _assert_range_resume(tmp_path, data_dir, account_id, received_ranges)
+
+
+def _assert_range_resume(
+    tmp_path: Path,
+    data_dir: Path,
+    account_id: str,
+    received_ranges: list[str],
+) -> None:
+    recorded = dav_mod.record_imports(
+        str(data_dir),
+        account_id,
         [
-            {"id": 1, "op": "browse", "flow": "b1m", "event": "open", "entry": "files", "account_id": account_id},
-            {
-                "id": 2,
-                "op": "browse",
-                "flow": "b1m",
-                "rev": 1,
-                "event": "submit",
-                "action": "open_dir",
-                "values": {"folder": movies_dir_id},
-            },
+            dav_xml.DavEntry(
+                rel_path="readme.pdf",
+                name="readme.pdf",
+                is_dir=False,
+                size=4096,
+                content_type="application/pdf",
+                etag="etag-a",
+                last_modified="",
+            )
         ],
-        tmp_path,
-        account_id=account_id,
-        data_dir=data_dir,
     )
-    movies_view = _obj(_obj(movies_probe[1]["ok"])["view"])
-    movies_files = next(b for b in _items(movies_view["blocks"]) if b.get("type") == "multi_list")
-    clip_item_id = str(_items(movies_files["items"])[0]["id"])
-
-    browse_replies = _run_session(
-        [
-            {"id": 1, "op": "browse", "flow": "b2", "event": "open", "entry": "files", "account_id": account_id},
-            {
-                "id": 2,
-                "op": "browse",
-                "flow": "b2",
-                "rev": 1,
-                "event": "submit",
-                "action": "stage_files",
-                "values": {"files": [readme_item_id]},
-            },
-            {
-                "id": 3,
-                "op": "browse",
-                "flow": "b2",
-                "rev": 2,
-                "event": "submit",
-                "action": "open_dir",
-                "values": {"folder": movies_dir_id},
-            },
-            {
-                "id": 4,
-                "op": "browse",
-                "flow": "b2",
-                "rev": 3,
-                "event": "submit",
-                "action": "import_files",
-                "values": {"files": [clip_item_id]},
-            },
-        ],
-        tmp_path,
-        account_id=account_id,
-        data_dir=data_dir,
-    )
-    exported = _items(_obj(browse_replies[3]["ok"])["entries"])
-    assert len(exported) == EXPECTED_STAGED_COUNT
-    by_id = {str(item["id"]): item for item in exported}
-    assert sorted(by_id) == ["movies/clip.mp4", "readme.pdf"]
-    assert TEST_CREDENTIAL not in json.dumps(exported)
-
-    # 3. resolve：clip.mp4 返回无凭据 302 预签名直链 (auto)；readme.pdf 返回 plugin 代下 (零密码)
+    readme_virtual_url = str(recorded[0]["url"])
     resolve_replies = _run_session(
         [
             {
-                "id": 10,
-                "op": "resolve",
-                "url": str(by_id["movies/clip.mp4"]["url"]),
-                "account_id": account_id,
-                "proxy": "",
-            },
-            {
                 "id": 11,
                 "op": "resolve",
-                "url": str(by_id["readme.pdf"]["url"]),
+                "url": readme_virtual_url,
                 "account_id": account_id,
                 "proxy": "",
             },
@@ -461,17 +476,11 @@ def test_login_cross_folder_browse_resolve_and_range_resume(
         account_id=account_id,
         data_dir=data_dir,
     )
-    clip_fmt = _items(_obj(_obj(resolve_replies[0]["ok"])["media"])["formats"])[0]
-    assert clip_fmt["download"] == "auto"
-    assert str(clip_fmt["url"]).startswith(f"{cdn_base}/presigned/clip.mp4")
+    pdf_fmt = _items(_obj(_obj(resolve_replies[0]["ok"])["media"])["formats"])[0]
+    assert pdf_fmt["download"] == "plugin"
+    assert pdf_fmt["url"] == readme_virtual_url
     assert TEST_CREDENTIAL not in json.dumps(resolve_replies[0])
 
-    pdf_fmt = _items(_obj(_obj(resolve_replies[1]["ok"])["media"])["formats"])[0]
-    assert pdf_fmt["download"] == "plugin"
-    assert pdf_fmt["url"] == by_id["readme.pdf"]["url"]
-    assert TEST_CREDENTIAL not in json.dumps(resolve_replies[1])
-
-    # 4. download：预置 1024 字节 .part 验证真实 HTTP Range 断点续传与落盘
     dl_dir = tmp_path / "dl"
     dl_dir.mkdir()
     (dl_dir / "readme.pdf.part").write_bytes(b"A" * 1024)
@@ -480,7 +489,7 @@ def test_login_cross_folder_browse_resolve_and_range_resume(
             {
                 "id": 20,
                 "op": "download",
-                "url": str(by_id["readme.pdf"]["url"]),
+                "url": readme_virtual_url,
                 "media_id": "readme.pdf",
                 "account_id": account_id,
                 "format": {"id": "original", "size": 4096},

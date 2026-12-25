@@ -1,23 +1,34 @@
 {
-  "protocol": 2,
+  "protocol": 3,
   "id": "huggingface",
-  "min_solen_version": "0.7.2",
+  "min_solen_version": "0.7.12",
   "name": "Hugging Face",
+  "badge": "HF",
+  "icon": "icon.png",
   "name_i18n": {
     "zh-Hans": "Hugging Face",
     "zh-Hant": "Hugging Face",
     "en": "Hugging Face"
   },
-  "version": "0.1.1",
-  "description": "浏览与高速续传模型和数据集，按 GGUF 量化筛选，锁定版本并校验 LFS。",
+  "version": "0.2.0",
+  "description": "搜索与高速续传模型和数据集，按 GGUF 量化筛选，锁定 40 位提交并校验 LFS。",
   "description_i18n": {
-    "zh-Hans": "浏览与高速续传模型和数据集，按 GGUF 量化筛选，锁定版本并校验 LFS。",
-    "zh-Hant": "瀏覽與高速續傳模型和資料集，按 GGUF 量化篩選，鎖定版本並校驗 LFS。",
-    "en": "Browse and resume models and datasets, filter GGUF quantizations, and verify LFS SHA-256."
+    "zh-Hans": "搜索与高速续传模型和数据集，按 GGUF 量化筛选，锁定 40 位提交并校验 LFS。",
+    "zh-Hant": "搜尋與高速續傳模型和資料集，按 GGUF 量化篩選，鎖定 40 位提交並校驗 LFS。",
+    "en": "Search and resume models and datasets, filter GGUF quantizations, pin 40-char commit SHA, and verify LFS."
   },
   "author": "solen",
   "entry": "main.py",
-  "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+  "ops": [
+    "resolve",
+    "download",
+    "login",
+    "logout",
+    "cleanup",
+    "claims.resolve_url",
+    "generic.search",
+    "generic.list"
+  ],
   "runtimes": ["python"],
   "channels": {
     "stable": { "prerelease": false }
@@ -28,29 +39,91 @@
   },
   "ui": {
     "version": 2,
-    "entries": [
-      {
-        "key": "browse_repo",
-        "op": "browse",
-        "label": "浏览模型与数据集",
-        "label_i18n": {
-          "zh-Hans": "浏览模型与数据集",
-          "zh-Hant": "瀏覽模型與資料集",
-          "en": "Browse models & datasets"
-        }
+    "entries": []
+  },
+  "provides": {
+    "claims": {
+      "version": 1,
+      "hosts": ["huggingface.co", "hf-mirror.com"],
+      "patterns": [
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$",
+        "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
+      ]
+    },
+    "generic": {
+      "version": 1,
+      "search": {
+        "filters": [
+          {
+            "id": "type",
+            "label": "类型",
+            "label_i18n": {
+              "zh-Hans": "类型",
+              "zh-Hant": "類型",
+              "en": "Type"
+            },
+            "type": "select",
+            "options": [
+              {
+                "id": "model",
+                "label": "模型",
+                "label_i18n": {
+                  "zh-Hans": "模型",
+                  "zh-Hant": "模型",
+                  "en": "Models"
+                }
+              },
+              {
+                "id": "dataset",
+                "label": "数据集",
+                "label_i18n": {
+                  "zh-Hans": "数据集",
+                  "zh-Hant": "資料集",
+                  "en": "Datasets"
+                }
+              }
+            ],
+            "value": "model"
+          }
+        ]
       },
-      {
-        "key": "my_repos",
-        "op": "browse",
-        "label": "我的模型与数据集",
-        "label_i18n": {
-          "zh-Hans": "我的模型与数据集",
-          "zh-Hant": "我的模型與資料集",
-          "en": "My models & datasets"
+      "lists": [
+        {
+          "id": "my_models",
+          "title": "我的模型",
+          "title_i18n": {
+            "zh-Hans": "我的模型",
+            "zh-Hant": "我的模型",
+            "en": "My Models"
+          },
+          "requires_account": true
         },
-        "requires_account": true
-      }
-    ]
+        {
+          "id": "my_datasets",
+          "title": "我的数据集",
+          "title_i18n": {
+            "zh-Hans": "我的数据集",
+            "zh-Hant": "我的資料集",
+            "en": "My Datasets"
+          },
+          "requires_account": true
+        },
+        {
+          "id": "liked",
+          "title": "我的收藏",
+          "title_i18n": {
+            "zh-Hans": "我的收藏",
+            "zh-Hant": "我的收藏",
+            "en": "Liked"
+          },
+          "requires_account": true
+        }
+      ]
+    }
   },
   "settings": [
     {
@@ -73,32 +146,6 @@
       },
       "type": "string",
       "default": "https://huggingface.co"
-    }
-  ],
-  "claims": [
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?:datasets|spaces)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[^/?#]+(?:/[^/?#]+)*/?(?:[?#].*)?$"
-    },
-    {
-      "hosts": ["huggingface.co", "hf-mirror.com"],
-      "pattern": "^https?://(?:huggingface\\.co|hf-mirror\\.com)/(?!(?i:api|settings|docs|pricing|blog|posts|papers|collections|organizations|login|join|logout|password_reset|inference|inference-endpoints|tasks|models|datasets|spaces|enterprise|pro|security|privacy|terms|brand|chat|daily_papers|welcome|search|new|new-dataset|new-space|oauth|avatars|front|static|assets)/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|resolve|raw)/[^/?#]+(?:/[^/?#]+)+/?(?:[?#].*)?$"
     }
   ]
 }

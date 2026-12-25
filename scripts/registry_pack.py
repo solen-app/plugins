@@ -39,8 +39,11 @@ SHA256_HEX_LEN = 64
 HTTP_NOT_FOUND = 404
 DEFAULT_MAX_ASK = 30
 MIN_CAPABILITY_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 0)
+MIN_V3_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 12)
 SOLEN_VERSION_PARTS = 3
 PROTOCOL_V2 = 2
+PROTOCOL_V3 = 3
+MAX_SUPPORTED_PROTOCOL = PROTOCOL_V3
 SUPPORTED_UI_VERSIONS = (1, 2)
 MAX_UI_ENTRIES = 16
 MAX_UI_ENTRY_LABEL_BYTES = 64
@@ -50,6 +53,35 @@ UI_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset({"key", "op", "label", "label_
 SESSION_ALLOWED_KEYS: frozenset[str] = frozenset({"mode", "scope"})
 TRANSPORT_PRIMITIVES: frozenset[str] = frozenset({"hello", "cancel", "control", "shutdown"})
 V2_ONLY_OPS: frozenset[str] = frozenset({"login", "browse", "logout", "cleanup"})
+V3_ONLY_OPS: frozenset[str] = frozenset(
+    {
+        "claims.resolve_url",
+        "storage.roots",
+        "storage.list",
+        "storage.resolve",
+        "generic.search",
+        "generic.list",
+        "video.categories",
+        "video.search",
+        "video.browse",
+        "video.detail",
+        "video.resolve",
+        "video.validate_instance",
+        "torrent.search",
+        "torrent.files",
+    }
+)
+PROVIDES_ALLOWED_KEYS: frozenset[str] = frozenset({"claims", "video", "torrent", "storage", "generic"})
+PROVIDES_CLAIMS_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "hosts", "patterns", "any_host", "refuse", "ask"})
+PROVIDES_STORAGE_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "accounts"})
+PROVIDES_GENERIC_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "lists"})
+PROVIDES_GENERIC_LIST_ALLOWED_KEYS: frozenset[str] = frozenset({"id", "title", "title_i18n", "requires_account"})
+PROVIDES_VIDEO_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "browse", "instances"})
+PROVIDES_VIDEO_INSTANCES_ALLOWED_KEYS: frozenset[str] = frozenset({"import", "fields"})
+PROVIDES_VIDEO_IMPORT_MODES: frozenset[str] = frozenset({"lines", "json"})
+PROVIDES_TORRENT_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "files"})
+SUPPORTED_CONTRACT_VERSION = 1
+MAX_GENERIC_LISTS = 16
 SESSION_MODES: frozenset[str] = frozenset({"stateless", "multiplex"})
 SESSION_SCOPES: frozenset[str] = frozenset({"account", "plugin"})
 BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".so", ".dylib", ".pyd", ".bin"})
@@ -122,27 +154,51 @@ def parse_solen_version(raw: str) -> tuple[int, int, int]:
     return (nums[0], nums[1], nums[2])
 
 
-def manifest_uses_i18n(manifest: Mapping[str, object]) -> bool:
-    """判断清单是否包含 0.7.0 引入的任何 `_i18n` 字段键（即使为空对象也算，因 0.6.x 拒收未知字段）。"""
-    if "name_i18n" in manifest or "description_i18n" in manifest:
-        return True
-    ui_obj = as_dict(manifest.get("ui"))
-    if ui_obj is not None:
-        for raw_entry in as_list(ui_obj.get("entries")):
-            entry = as_dict(raw_entry)
-            if entry is not None and "label_i18n" in entry:
+def _provides_uses_i18n(manifest: Mapping[str, object]) -> bool:
+    provides_obj = as_dict(manifest.get("provides"))
+    if provides_obj is None:
+        return False
+    generic_obj = as_dict(provides_obj.get("generic"))
+    if generic_obj is not None:
+        for raw_list_item in as_list(generic_obj.get("lists")):
+            item_obj = as_dict(raw_list_item)
+            if item_obj is not None and "title_i18n" in item_obj:
                 return True
+    video_obj = as_dict(provides_obj.get("video"))
+    inst_obj = as_dict(video_obj.get("instances")) if video_obj is not None else None
+    if inst_obj is not None:
+        for raw_field in as_list(inst_obj.get("fields")):
+            field_obj = as_dict(raw_field)
+            if field_obj is not None and "label_i18n" in field_obj:
+                return True
+    return False
+
+
+def _settings_use_i18n(manifest: Mapping[str, object]) -> bool:
     for raw_setting in as_list(manifest.get("settings")):
         setting = as_dict(raw_setting)
         if setting is None:
             continue
         if "title_i18n" in setting:
             return True
-        for raw_opt in as_list(setting.get("options")):
-            opt = as_dict(raw_opt)
-            if opt is not None and "label_i18n" in opt:
-                return True
+        if any(
+            (opt := as_dict(raw_opt)) is not None and "label_i18n" in opt for raw_opt in as_list(setting.get("options"))
+        ):
+            return True
     return False
+
+
+def manifest_uses_i18n(manifest: Mapping[str, object]) -> bool:
+    """判断清单是否包含 0.7.0 引入的任何 `_i18n` 字段键（即使为空对象也算，因 0.6.x 拒收未知字段）。"""
+    if "name_i18n" in manifest or "description_i18n" in manifest:
+        return True
+    ui_obj = as_dict(manifest.get("ui"))
+    if ui_obj is not None and any(
+        (entry := as_dict(raw_entry)) is not None and "label_i18n" in entry
+        for raw_entry in as_list(ui_obj.get("entries"))
+    ):
+        return True
+    return _settings_use_i18n(manifest) or _provides_uses_i18n(manifest)
 
 
 def _parse_manifest_min_version(manifest: Mapping[str, object]) -> str | None:
@@ -285,6 +341,9 @@ def _parse_manifest_ops(manifest: Mapping[str, object], protocol: int) -> list[s
         if protocol < PROTOCOL_V2 and raw_op in V2_ONLY_OPS:
             msg = f"操作 {raw_op} 仅在 protocol >= 2 时可用"
             raise RegistryError(msg)
+        if protocol < PROTOCOL_V3 and raw_op in V3_ONLY_OPS:
+            msg = f"操作 {raw_op} 仅在 protocol >= 3 时可用"
+            raise RegistryError(msg)
         if raw_op in seen_ops:
             msg = f"ops 中包含重复项：{raw_op}"
             raise RegistryError(msg)
@@ -336,17 +395,316 @@ def _validate_v2_capability_matrix(
         raise RegistryError(msg)
 
 
+def _validate_non_empty_str_list(raw: object, what: str) -> None:
+    if not isinstance(raw, list):
+        msg = f"{what} 须为字符串数组"
+        raise RegistryError(msg)
+    for item in cast("list[object]", raw):
+        if not isinstance(item, str) or not item.strip():
+            msg = f"{what} 的元素须为非空字符串"
+            raise RegistryError(msg)
+
+
+def _validate_contract_version(obj: Mapping[str, object], name: str) -> None:
+    raw_ver = obj.get("version")
+    if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != SUPPORTED_CONTRACT_VERSION:
+        msg = f"provides.{name}.version 须为整数 {SUPPORTED_CONTRACT_VERSION}，收到 {raw_ver!r}"
+        raise RegistryError(msg)
+
+
+def _validate_claims_host_policy(obj: Mapping[str, object], *, any_host: bool) -> None:
+    has_hosts = bool(as_list(obj.get("hosts")))
+    has_patterns = bool(as_list(obj.get("patterns")))
+    if any_host:
+        if has_hosts:
+            msg = "provides.claims 不能同时声明 any_host 与 hosts"
+            raise RegistryError(msg)
+        if not has_patterns:
+            msg = "provides.claims 声明 any_host 时必须提供非空 patterns"
+            raise RegistryError(msg)
+    elif not has_hosts:
+        msg = "provides.claims 缺少 hosts"
+        raise RegistryError(msg)
+
+
+def _validate_provides_claims(raw: object) -> None:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = "provides.claims 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(obj) - PROVIDES_CLAIMS_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.claims 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    if "version" in obj:
+        _validate_contract_version(obj, "claims")
+    any_host = obj.get("any_host", False)
+    if not isinstance(any_host, bool):
+        msg = "provides.claims.any_host 须为布尔值"
+        raise RegistryError(msg)
+    if "ask" in obj and not isinstance(obj["ask"], bool):
+        msg = "provides.claims.ask 须为布尔值"
+        raise RegistryError(msg)
+    if "hosts" in obj:
+        _validate_non_empty_str_list(obj["hosts"], "provides.claims.hosts")
+    if "patterns" in obj:
+        _validate_non_empty_str_list(obj["patterns"], "provides.claims.patterns")
+    _validate_claims_host_policy(obj, any_host=any_host)
+
+
+def _validate_provides_storage(raw: object) -> bool:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = "provides.storage 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(obj) - PROVIDES_STORAGE_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.storage 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    _validate_contract_version(obj, "storage")
+    accounts = obj.get("accounts", False)
+    if not isinstance(accounts, bool):
+        msg = f"provides.storage.accounts 须为布尔值，收到 {accounts!r}"
+        raise RegistryError(msg)
+    return accounts
+
+
+def _validate_generic_list_i18n(item: Mapping[str, object], lid: str) -> None:
+    if "title_i18n" not in item:
+        return
+    i18n_obj = as_dict(item["title_i18n"])
+    if i18n_obj is None:
+        msg = f"provides.generic.lists[{lid}].title_i18n 须为对象"
+        raise RegistryError(msg)
+    for lang, val in i18n_obj.items():
+        if not isinstance(val, str) or not val.strip():
+            msg = f"provides.generic.lists[{lid}].title_i18n[{lang}] 须为非空字符串"
+            raise RegistryError(msg)
+
+
+def _validate_generic_list_item(raw_item: object, seen_ids: set[str]) -> bool:
+    item = as_dict(raw_item)
+    if item is None:
+        msg = "provides.generic.lists[] 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_item = set(item) - PROVIDES_GENERIC_LIST_ALLOWED_KEYS
+    if unknown_item:
+        msg = f"provides.generic.lists[] 包含未知字段：{sorted(unknown_item)}"
+        raise RegistryError(msg)
+    lid = item.get("id")
+    if not isinstance(lid, str) or not UI_KEY_RE.match(lid):
+        msg = f"provides.generic.lists[].id 不合法：{lid!r}"
+        raise RegistryError(msg)
+    if lid in seen_ids:
+        msg = f"provides.generic.lists 中 id 重复：{lid}"
+        raise RegistryError(msg)
+    seen_ids.add(lid)
+    title = item.get("title")
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or len(title.encode("utf-8")) > MAX_UI_ENTRY_LABEL_BYTES
+        or any(unicodedata.category(ch) == "Cc" for ch in title)
+    ):
+        msg = f"provides.generic.lists[{lid}].title 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_BYTES} 字节"
+        raise RegistryError(msg)
+    _validate_generic_list_i18n(item, lid)
+    req_acc = item.get("requires_account", False)
+    if not isinstance(req_acc, bool):
+        msg = f"provides.generic.lists[{lid}].requires_account 须为布尔值"
+        raise RegistryError(msg)
+    return req_acc
+
+
+def _validate_generic_search_flag(obj: Mapping[str, object]) -> bool:
+    if "search" not in obj:
+        return False
+    search_obj = as_dict(obj["search"])
+    if search_obj is None:
+        msg = "provides.generic.search 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_search = set(search_obj) - {"filters"}
+    if unknown_search:
+        msg = f"provides.generic.search 包含未知字段：{sorted(unknown_search)}"
+        raise RegistryError(msg)
+    if "filters" in search_obj and not isinstance(search_obj["filters"], list):
+        msg = "provides.generic.search.filters 须为数组"
+        raise RegistryError(msg)
+    return True
+
+
+def _validate_provides_generic(raw: object) -> tuple[bool, bool]:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = "provides.generic 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(obj) - PROVIDES_GENERIC_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.generic 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    _validate_contract_version(obj, "generic")
+    has_search = _validate_generic_search_flag(obj)
+    any_list_requires_account = False
+    if "lists" in obj:
+        raw_lists_val = obj["lists"]
+        if not isinstance(raw_lists_val, list):
+            msg = "provides.generic.lists 须为数组"
+            raise RegistryError(msg)
+        raw_lists = cast("list[object]", raw_lists_val)
+        if len(raw_lists) > MAX_GENERIC_LISTS:
+            msg = f"provides.generic.lists 最多允许 {MAX_GENERIC_LISTS} 项"
+            raise RegistryError(msg)
+        seen_ids: set[str] = set()
+        for raw_item in raw_lists:
+            if _validate_generic_list_item(raw_item, seen_ids):
+                any_list_requires_account = True
+    return has_search, any_list_requires_account
+
+
+def _validate_provides_video(raw: object) -> tuple[bool, bool, bool]:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = "provides.video 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(obj) - PROVIDES_VIDEO_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.video 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    _validate_contract_version(obj, "video")
+    search_flag = obj.get("search", False)
+    browse_flag = obj.get("browse", False)
+    if not isinstance(search_flag, bool) or not isinstance(browse_flag, bool):
+        msg = "provides.video 的 search 与 browse 须为布尔值"
+        raise RegistryError(msg)
+    has_instances = False
+    if "instances" in obj:
+        inst_obj = as_dict(obj["instances"])
+        if inst_obj is None:
+            msg = "provides.video.instances 须为 JSON 对象"
+            raise RegistryError(msg)
+        unknown_inst = set(inst_obj) - PROVIDES_VIDEO_INSTANCES_ALLOWED_KEYS
+        if unknown_inst:
+            msg = f"provides.video.instances 包含未知字段：{sorted(unknown_inst)}"
+            raise RegistryError(msg)
+        if "import" in inst_obj:
+            imp = inst_obj["import"]
+            if not isinstance(imp, str) or imp not in PROVIDES_VIDEO_IMPORT_MODES:
+                msg = f"provides.video.instances.import 仅支持 {sorted(PROVIDES_VIDEO_IMPORT_MODES)}，收到 {imp!r}"
+                raise RegistryError(msg)
+        raw_fields = inst_obj.get("fields")
+        if not isinstance(raw_fields, list) or not raw_fields:
+            msg = "provides.video.instances.fields 须为非空数组"
+            raise RegistryError(msg)
+        has_instances = True
+    return search_flag, browse_flag, has_instances
+
+
+def _validate_provides_torrent(raw: object) -> bool:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = "provides.torrent 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(obj) - PROVIDES_TORRENT_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.torrent 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    _validate_contract_version(obj, "torrent")
+    files_flag = obj.get("files", False)
+    if not isinstance(files_flag, bool):
+        msg = f"provides.torrent.files 须为布尔值，收到 {files_flag!r}"
+        raise RegistryError(msg)
+    return files_flag
+
+
+def _check_required_ops(contract: str, required: set[str], op_set: set[str]) -> None:
+    missing = sorted(required - op_set)
+    if missing:
+        msg = f"provides 声明了 {contract}，ops 缺少必需操作：{missing}"
+        raise RegistryError(msg)
+
+
+def _check_provides_storage_ops(raw: object, op_set: set[str]) -> None:
+    accounts = _validate_provides_storage(raw)
+    _check_required_ops("storage", {"storage.roots", "storage.list", "storage.resolve"}, op_set)
+    if accounts and "login" not in op_set:
+        msg = "provides.storage.accounts 为 true 时，ops 必须包含 login"
+        raise RegistryError(msg)
+
+
+def _check_provides_generic_ops(raw: object, op_set: set[str]) -> None:
+    has_search, list_requires_account = _validate_provides_generic(raw)
+    required = {"generic.list"}
+    if has_search:
+        required.add("generic.search")
+    _check_required_ops("generic", required, op_set)
+    if list_requires_account and "login" not in op_set:
+        msg = "provides.generic.lists 声明 requires_account 时，ops 必须包含 login"
+        raise RegistryError(msg)
+
+
+def _check_provides_video_ops(raw: object, op_set: set[str]) -> None:
+    v_search, v_browse, v_instances = _validate_provides_video(raw)
+    req_video = {"video.categories", "video.detail", "video.resolve"}
+    if v_search:
+        req_video.add("video.search")
+    if v_browse:
+        req_video.add("video.browse")
+    if v_instances:
+        req_video.add("video.validate_instance")
+    _check_required_ops("video", req_video, op_set)
+
+
+def _check_provides_torrent_ops(raw: object, op_set: set[str]) -> None:
+    t_files = _validate_provides_torrent(raw)
+    req_torrent = {"torrent.search"}
+    if t_files:
+        req_torrent.add("torrent.files")
+    _check_required_ops("torrent", req_torrent, op_set)
+
+
+def _parse_manifest_provides(manifest: Mapping[str, object], ops: Sequence[str]) -> dict[str, object]:
+    """解析并严格校验协议第 3 版 `provides` 字段及与 `ops` 的能力自洽性。"""
+    provides_obj = as_dict(manifest.get("provides"))
+    if provides_obj is None or not provides_obj:
+        msg = "protocol >= 3 的插件清单必须声明非空 provides 对象"
+        raise RegistryError(msg)
+    unknown = set(provides_obj) - PROVIDES_ALLOWED_KEYS
+    if unknown:
+        msg = f"plugin.json 的 provides 包含未知契约：{sorted(unknown)}"
+        raise RegistryError(msg)
+    op_set = set(ops)
+    if "claims" in provides_obj:
+        _validate_provides_claims(provides_obj["claims"])
+        _check_required_ops("claims", {"claims.resolve_url"}, op_set)
+    if "storage" in provides_obj:
+        _check_provides_storage_ops(provides_obj["storage"], op_set)
+    if "generic" in provides_obj:
+        _check_provides_generic_ops(provides_obj["generic"], op_set)
+    if "video" in provides_obj:
+        _check_provides_video_ops(provides_obj["video"], op_set)
+    if "torrent" in provides_obj:
+        _check_provides_torrent_ops(provides_obj["torrent"], op_set)
+    return provides_obj
+
+
 def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str | None, int | None, bool]:
     """校验清单协议与兼容自洽性，返回 `(protocol, min_solen_version, ui_version, legacy_compatible)`。"""
     raw_proto = manifest.get("protocol")
     if isinstance(raw_proto, bool) or not isinstance(raw_proto, int) or raw_proto < 1:
         msg = f"plugin.json 的 protocol 须为正整数，收到 {raw_proto!r}"
         raise RegistryError(msg)
+    if raw_proto > MAX_SUPPORTED_PROTOCOL:
+        msg = f"plugin.json 的 protocol 不受支持：{raw_proto}（当前最高支持 {MAX_SUPPORTED_PROTOCOL}）"
+        raise RegistryError(msg)
     protocol = raw_proto
     has_ui_key = "ui" in manifest
     has_session_key = "session" in manifest
+    has_provides_key = "provides" in manifest
     if protocol < PROTOCOL_V2 and (has_ui_key or has_session_key):
         msg = "protocol < 2 的插件清单禁止携带 ui 或 session 字段"
+        raise RegistryError(msg)
+    if protocol < PROTOCOL_V3 and has_provides_key:
+        msg = "protocol < 3 的插件清单禁止携带 provides 字段"
         raise RegistryError(msg)
 
     min_ver_str = _parse_manifest_min_version(manifest)
@@ -355,6 +713,8 @@ def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str |
     session_info = _parse_manifest_session(manifest)
     ops = _parse_manifest_ops(manifest, protocol)
     _validate_v2_capability_matrix(ops, ui_info, session_info)
+    if protocol >= PROTOCOL_V3:
+        _parse_manifest_provides(manifest, ops)
 
     uses_i18n = manifest_uses_i18n(manifest)
     min_label = ".".join(str(x) for x in MIN_CAPABILITY_SOLEN_VERSION)
@@ -367,12 +727,17 @@ def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str |
             reason = "清单使用了多语言译文字段"
         msg = f"{reason}，必须声明 min_solen_version（不低于 {min_label}）"
         raise RegistryError(msg)
+    if protocol >= PROTOCOL_V3 and (min_ver_str is None or parse_solen_version(min_ver_str) < MIN_V3_SOLEN_VERSION):
+        v3_label = ".".join(str(x) for x in MIN_V3_SOLEN_VERSION)
+        msg = f"插件协议第 {protocol} 版必须声明 min_solen_version 不低于 {v3_label}"
+        raise RegistryError(msg)
 
     legacy_compatible = (
         protocol == 1
         and "min_solen_version" not in manifest
         and not has_ui_key
         and not has_session_key
+        and not has_provides_key
         and not uses_i18n
     )
     return protocol, min_ver_str, ui_version, legacy_compatible
@@ -426,6 +791,7 @@ class BuiltChannel:
     description: str | None = None
     description_i18n: dict[str, str] = dataclasses.field(default_factory=dict)
     author: str | None = None
+    provides: dict[str, object] = dataclasses.field(default_factory=dict)
 
     def to_json_dict(self) -> dict[str, object]:
         """序列化为跨作业传递的 JSON 字典。"""
@@ -491,6 +857,7 @@ class BuiltChannel:
             description=str(raw_desc) if isinstance(raw_desc, str) else None,
             description_i18n=_as_str_map(raw.get("description_i18n")),
             author=str(raw_author) if isinstance(raw_author, str) else None,
+            provides=as_dict(raw.get("provides")) or {},
         )
 
 
@@ -883,6 +1250,7 @@ def _make_built_channel(inp: _PackBuildInput) -> BuiltChannel:
         description=str(raw_desc) if isinstance(raw_desc, str) else None,
         description_i18n=_as_str_map(manifest.get("description_i18n")),
         author=str(raw_author) if isinstance(raw_author, str) else None,
+        provides=as_dict(manifest.get("provides")) or {},
     )
 
 
@@ -1002,17 +1370,40 @@ def _run_plugin_check(
     return report
 
 
+def _expand_provides_claims(manifest: Mapping[str, object]) -> list[dict[str, object]]:
+    provides = as_dict(manifest.get("provides"))
+    claims_spec = as_dict(provides.get("claims")) if provides is not None else None
+    if claims_spec is None:
+        return []
+    hosts = [h for h in as_list(claims_spec.get("hosts")) if isinstance(h, str) and h.strip()]
+    patterns = [p for p in as_list(claims_spec.get("patterns")) if isinstance(p, str) and p.strip()]
+    any_host = bool(claims_spec.get("any_host", False))
+    base: dict[str, object] = {}
+    if hosts:
+        base["hosts"] = hosts
+    if any_host:
+        base["any_host"] = True
+    if "refuse" in claims_spec and claims_spec["refuse"] is not None:
+        base["refuse"] = claims_spec["refuse"]
+    if bool(claims_spec.get("ask", False)):
+        base["ask"] = True
+    if not patterns:
+        return [base]
+    return [{**base, "pattern": pat} for pat in patterns]
+
+
 def _read_resolved_claims(staged_dir: Path) -> list[dict[str, object]]:
     manifest = load_manifest(staged_dir)
     raw_claims = manifest.get("claims")
-    if raw_claims is None:
-        return []
+    rules: list[dict[str, object]] = []
     if isinstance(raw_claims, str):
         claims_file = staged_dir / raw_claims
         raw_list = as_list(json.loads(claims_file.read_text(encoding="utf-8")))
-    else:
-        raw_list = as_list(raw_claims)
-    return [item for item in (as_dict(c) for c in raw_list) if item is not None]
+        rules.extend(item for item in (as_dict(c) for c in raw_list) if item is not None)
+    elif raw_claims is not None:
+        rules.extend(item for item in (as_dict(c) for c in as_list(raw_claims)) if item is not None)
+    rules.extend(_expand_provides_claims(manifest))
+    return rules
 
 
 def _should_exclude_from_zip(rel_parts: tuple[str, ...]) -> bool:

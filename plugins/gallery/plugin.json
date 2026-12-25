@@ -1,23 +1,23 @@
 {
-  "protocol": 2,
+  "protocol": 3,
   "id": "gallery",
-  "min_solen_version": "0.7.2",
+  "min_solen_version": "0.7.12",
   "name": "图文与播客合集",
   "name_i18n": {
     "zh-Hans": "图文与播客合集",
     "zh-Hant": "圖文與播客合集",
     "en": "Galleries & Podcasts"
   },
-  "version": "0.1.1",
-  "description": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed，支持筛选与批量下载。",
+  "version": "0.2.0",
+  "description": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",
   "description_i18n": {
-    "zh-Hans": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed，支持筛选与批量下载。",
-    "zh-Hant": "解析 Wikimedia 圖集、播客 RSS 與 JSON Feed，支援篩選與批次下載。",
-    "en": "Browse Wikimedia Commons, Podcast RSS, Atom, and JSON Feed collections with batch download."
+    "zh-Hans": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",
+    "zh-Hant": "解析 Wikimedia 圖集、播客 RSS 與 JSON Feed 連結，一鍵展開批次下載。",
+    "en": "Resolve Wikimedia Commons galleries, Podcast RSS, Atom, and JSON Feeds into batch downloads."
   },
   "author": "solen",
   "entry": "main.py",
-  "ops": ["resolve", "browse"],
+  "ops": ["resolve", "claims.resolve_url"],
   "runtimes": ["python"],
   "channels": {
     "stable": { "prerelease": false }
@@ -25,29 +25,14 @@
   "session": {
     "mode": "stateless"
   },
-  "ui": {
-    "version": 2,
-    "entries": [
-      {
-        "key": "collections",
-        "op": "browse",
-        "label": "浏览图集与播客合集",
-        "label_i18n": {
-          "zh-Hans": "浏览图集与播客合集",
-          "zh-Hant": "瀏覽圖集與播客合集",
-          "en": "Browse galleries & podcasts"
-        }
-      }
-    ]
-  },
-  "claims": [
-    {
-      "hosts": ["gallery.solen.invalid"],
-      "pattern": "^https://gallery\\.solen\\.invalid/[a-f0-9]{64}$"
-    },
-    {
-      "hosts": ["commons.wikimedia.org"],
-      "pattern": "^https?://commons\\.wikimedia\\.org/wiki/(?:Category|File):[^?#]+(?:[?#].*)?$"
+  "provides": {
+    "claims": {
+      "version": 1,
+      "hosts": ["gallery.solen.invalid", "commons.wikimedia.org"],
+      "patterns": [
+        "^https://gallery\\.solen\\.invalid/[a-f0-9]{64}$",
+        "^https?://commons\\.wikimedia\\.org/wiki/(?:Category|File):[^?#]+(?:[?#].*)?$"
+      ]
     }
-  ]
+  }
 }
