@@ -4,6 +4,7 @@
   "min_solen_version": "0.7.12",
   "name": "Telegram",
   "badge": "TG",
+  "icon": "icon.png",
   "name_i18n": {
     "zh-Hans": "Telegram",
     "zh-Hant": "Telegram",

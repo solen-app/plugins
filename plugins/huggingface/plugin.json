@@ -3,6 +3,8 @@
   "id": "huggingface",
   "min_solen_version": "0.7.12",
   "name": "Hugging Face",
+  "badge": "HF",
+  "icon": "icon.png",
   "name_i18n": {
     "zh-Hans": "Hugging Face",
     "zh-Hant": "Hugging Face",

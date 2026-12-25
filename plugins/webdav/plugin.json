@@ -3,6 +3,8 @@
   "id": "webdav",
   "min_solen_version": "0.7.12",
   "name": "WebDAV / OpenList",
+  "badge": "WD",
+  "icon": "icon.png",
   "name_i18n": {
     "zh-Hans": "WebDAV / OpenList",
     "zh-Hant": "WebDAV / OpenList",

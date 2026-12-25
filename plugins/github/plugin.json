@@ -3,6 +3,8 @@
   "id": "github",
   "min_solen_version": "0.7.12",
   "name": "GitHub",
+  "badge": "GH",
+  "icon": "icon.png",
   "name_i18n": {
     "zh-Hans": "GitHub",
     "zh-Hant": "GitHub",
