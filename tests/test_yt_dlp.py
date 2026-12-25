@@ -861,6 +861,15 @@ def test_dash_format_forwards_non_drm_manifest_url_with_scoped_cookies() -> None
                 "name": "mpd_tok",
                 "value": "d2",
             },
+            {
+                "domain": "example.test",
+                "include_subdomains": True,
+                "path": "/",
+                "secure": True,
+                "expires": None,
+                "name": "sub_secret",
+                "value": "leaked_if_confused",
+            },
         ]
     )
     assert jar is not None
@@ -883,15 +892,24 @@ def test_dash_format_forwards_non_drm_manifest_url_with_scoped_cookies() -> None
     # 保持 download="plugin" 确保 0.7.x 老宿主零回归，新宿主按 manifest_url 自动接管
     assert clean_dash["download"] == "plugin"
     assert clean_dash["manifest_url"] == "https://mpd.example.test/live/stream.mpd"
-    assert clean_dash["cookie"] == "media_tok=m1"
-    assert clean_dash["manifest_cookie"] == "mpd_tok=d2"
+    assert clean_dash["cookie"] == "media_tok=m1; sub_secret=leaked_if_confused"
+    assert clean_dash["manifest_cookie"] == "mpd_tok=d2; sub_secret=leaked_if_confused"
 
-    # DRM、impersonate、非 http(s) manifest_url（如 data:）均不透传 manifest_url
+    # DRM、impersonate（含空串表示任意指纹）、额外参数、非 DASH 协议、畸形/混淆 URL 均不透传 manifest_url
     for blocked in (
         {"has_drm": True, "manifest_url": "https://mpd.example.test/drm.mpd"},
         {"has_drm": "maybe", "manifest_url": "https://mpd.example.test/maybe.mpd"},
+        {"_has_drm": True, "manifest_url": "https://mpd.example.test/internal-drm.mpd"},
         {"impersonate": "chrome", "manifest_url": "https://mpd.example.test/imp.mpd"},
+        {"impersonate": "", "manifest_url": "https://mpd.example.test/imp-any.mpd"},
+        {"extra_param_to_segment_url": "sig=1", "manifest_url": "https://mpd.example.test/extra.mpd"},
+        {"protocol": "m3u8_native", "manifest_url": "https://mpd.example.test/hls.m3u8"},
         {"manifest_url": "data:application/dash+xml;base64,PG1wZC8+"},
+        {"manifest_url": "https://evil.test\\@mpd.example.test/stream.mpd"},
+        {"manifest_url": "https://[::1/a.mpd"},
+        {"manifest_url": "https://"},
+        {"manifest_url": "https://mpd.example.test\r\n/live/a.mpd"},
+        {"manifest_url": "https://user:pass@mpd.example.test/live/a.mpd"},
     ):
         item = ytdlp_plugin.format_of(
             {
@@ -904,6 +922,36 @@ def test_dash_format_forwards_non_drm_manifest_url_with_scoped_cookies() -> None
             jar,
             video_extras={},
         )
-        assert item["manifest_url"] is None
-        assert item["manifest_cookie"] is None
-        assert item["download"] == "plugin"
+        assert item["manifest_url"] is None, f"should block {blocked}"
+        assert item["manifest_cookie"] is None, f"should not leak cookie for {blocked}"
+        if blocked.get("protocol", "http_dash_segments") == "http_dash_segments":
+            assert item["download"] == "plugin"
+
+    # 视频顶层 _has_drm 与 impersonate 同样阻断所有子格式的 manifest_url 透传
+    seen = ytdlp_plugin.HlsExtrasSeen()
+    for top_flags in ({"_has_drm": True}, {"impersonate": "chrome"}, {"impersonate": ""}):
+        out = ytdlp_plugin.to_resolve_output(
+            {
+                "id": "vid-top",
+                "title": "Top Blocked",
+                "extractor_key": "Demo",
+                **top_flags,
+                "formats": [
+                    {
+                        "format_id": "137",
+                        "url": "https://cdn.example.test/v.mp4",
+                        "manifest_url": "https://mpd.example.test/live/stream.mpd",
+                        "protocol": "http_dash_segments",
+                        "ext": "mp4",
+                    }
+                ],
+            },
+            jar,
+            [],
+            seen,
+            [],
+        )
+        fmt_out = out["media"]["formats"][0]
+        assert fmt_out["manifest_url"] is None, f"top-level {top_flags} must block manifest_url"
+        assert fmt_out["manifest_cookie"] is None
+        assert fmt_out["download"] == "plugin"
