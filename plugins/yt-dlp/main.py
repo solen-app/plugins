@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -168,7 +169,38 @@ def live_name(raw_status: str | None) -> str:
             return "none"
 
 
-def needs_plugin_download(fmt: Mapping[str, object], url: str, raw_protocol: str, *, hls_extras: bool) -> bool:
+def has_impersonate(value: object) -> bool:
+    """判断 yt-dlp 的 `impersonate` 字段是否启用了浏览器 TLS 指纹模拟。
+
+    在 yt-dlp 中 `None` 与 `False` 表示关闭，空串 `""` 或 `ImpersonateTarget()` 表示启用任意可用指纹。
+    """
+    return value not in (None, False)
+
+
+def is_safe_http_url(url: str) -> bool:
+    """严格校验 `http(s)` 清单地址，阻止反斜杠权威域混淆、控制字符、userinfo 与非法 IPv6/端口。"""
+    if not url or any(ch.isspace() or not ch.isprintable() or ch == "\\" for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if not parsed.hostname:
+        return False
+    return parsed.username is None and parsed.password is None
+
+
+def needs_plugin_download(
+    fmt: Mapping[str, object],
+    url: str,
+    raw_protocol: str,
+    *,
+    hls_extras: bool,
+    video_impersonate: bool = False,
+) -> bool:
     """判断该格式是否需要交回本插件的 `download` 操作下载。
 
     RTMP 留作 `"auto"` 由宿主统一判定不支持；其余如疑似 DRM、要求浏览器 TLS 指纹（`impersonate`）、非 HTTP(S) 直链
@@ -176,7 +208,7 @@ def needs_plugin_download(fmt: Mapping[str, object], url: str, raw_protocol: str
     """
     if raw_protocol.startswith("rtmp"):
         return False
-    if fmt.get("has_drm") == "maybe" or bool(fmt.get("impersonate")):
+    if fmt.get("has_drm") == "maybe" or has_impersonate(fmt.get("impersonate")) or video_impersonate:
         return True
     if not url.startswith(("http://", "https://")):
         return True
@@ -187,7 +219,44 @@ def needs_plugin_download(fmt: Mapping[str, object], url: str, raw_protocol: str
     return True
 
 
-def format_of(fmt: Mapping[str, object], jar: CookieJar, *, video_extras: Mapping[str, object]) -> InfoDict:
+def dash_manifest_url(
+    fmt: Mapping[str, object],
+    raw_protocol: str,
+    *,
+    hls_extras: bool,
+    video_has_drm: bool = False,
+    video_impersonate: bool = False,
+) -> str | None:
+    """提取可交由宿主 Rust 引擎并发拉取的非 DRM DASH 清单地址。
+
+    仅在协议为 `http_dash_segments`、格式与视频级均无 DRM 标记、不要求浏览器 TLS 指纹（`impersonate`）、
+    无额外 HLS 钩子参数，且 `manifest_url` 通过严格 `http(s)` URL 校验时返回；其余返回 `None` 交由插件原链路处理。
+    """
+    if raw_protocol != "http_dash_segments":
+        return None
+    if (
+        bool(fmt.get("has_drm"))
+        or bool(fmt.get("_has_drm"))
+        or video_has_drm
+        or has_impersonate(fmt.get("impersonate"))
+        or video_impersonate
+        or hls_extras
+    ):
+        return None
+    manifest = text(fmt.get("manifest_url"))
+    if manifest is None or not is_safe_http_url(manifest):
+        return None
+    return manifest
+
+
+def format_of(
+    fmt: Mapping[str, object],
+    jar: CookieJar,
+    *,
+    video_extras: Mapping[str, object],
+    video_has_drm: bool = False,
+    video_impersonate: bool = False,
+) -> InfoDict:
     """将 yt-dlp 的单个格式字典转换为协议第 1 版 `Format` 对象。"""
     url = text(fmt.get("url")) or ""
     raw_protocol = text(fmt.get("protocol")) or ""
@@ -204,7 +273,21 @@ def format_of(fmt: Mapping[str, object], jar: CookieJar, *, video_extras: Mappin
     has_extras = bool(video_extras) or any(fmt.get(key) for key in HLS_EXTRAS)
     seg_query = text(fmt.get("extra_param_to_segment_url")) or text(video_extras.get("extra_param_to_segment_url"))
     key_query = text(fmt.get("extra_param_to_key_url")) or text(video_extras.get("extra_param_to_key_url"))
-    by_plugin = needs_plugin_download(fmt, url, raw_protocol, hls_extras=has_extras)
+    by_plugin = needs_plugin_download(
+        fmt,
+        url,
+        raw_protocol,
+        hls_extras=has_extras,
+        video_impersonate=video_impersonate,
+    )
+    manifest_url = dash_manifest_url(
+        fmt,
+        raw_protocol,
+        hls_extras=has_extras,
+        video_has_drm=video_has_drm,
+        video_impersonate=video_impersonate,
+    )
+    manifest_cookie = text(jar.get_cookie_header(manifest_url)) if manifest_url else None
 
     return {
         "id": text(fmt.get("format_id")) or "",
@@ -224,6 +307,8 @@ def format_of(fmt: Mapping[str, object], jar: CookieJar, *, video_extras: Mappin
         "dynamic_range": text(fmt.get("dynamic_range")),
         "headers": {clean_str(key): clean_str(str(value)) for key, value in headers.items() if key.lower() != "cookie"},
         "cookie": text(jar.get_cookie_header(url)) if url else None,
+        "manifest_url": manifest_url,
+        "manifest_cookie": manifest_cookie,
         "chunk_size": number(options.get("http_chunk_size")),
         "available_at": number(fmt.get("available_at")),
         "download": "plugin" if by_plugin else "auto",
@@ -270,10 +355,29 @@ def to_resolve_output(
 
     video_id = text(info.get("id")) or ""
     video_extras = seen.by_video.get(video_id, {})
+    video_has_drm = bool(info.get("_has_drm") or info.get("has_drm"))
+    video_impersonate = has_impersonate(info.get("impersonate"))
     listed = [fmt for fmt in map(mapping, items(info.get("formats"))) if fmt is not None]
-    formats = [format_of(fmt, jar, video_extras=video_extras) for fmt in listed]
+    formats = [
+        format_of(
+            fmt,
+            jar,
+            video_extras=video_extras,
+            video_has_drm=video_has_drm,
+            video_impersonate=video_impersonate,
+        )
+        for fmt in listed
+    ]
     if not formats and info.get("url"):
-        formats = [format_of(info, jar, video_extras=video_extras)]
+        formats = [
+            format_of(
+                info,
+                jar,
+                video_extras=video_extras,
+                video_has_drm=video_has_drm,
+                video_impersonate=video_impersonate,
+            )
+        ]
 
     return {
         "media": {
