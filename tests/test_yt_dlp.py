@@ -990,6 +990,8 @@ def test_resolve_output_extracts_manual_and_original_auto_subtitles() -> None:
                 }
             ],
             "subtitles": {
+                None: [{"ext": "srt", "url": "https://subs.example.test/none.srt"}],
+                "-orig": [{"ext": "srt", "url": "https://subs.example.test/empty.srt"}],
                 "live_chat": [{"ext": "json", "url": "https://subs.example.test/chat.json"}],
                 "en": [
                     {"ext": "json3", "url": "https://subs.example.test/en.json3", "name": "English"},
@@ -998,8 +1000,15 @@ def test_resolve_output_extracts_manual_and_original_auto_subtitles() -> None:
                         "ext": "srt",
                         "url": "https://subs.example.test/en.srt",
                         "name": "English",
-                        "http_headers": {"Referer": "https://www.youtube.com/", "Cookie": "leak=1"},
+                        "http_headers": {
+                            "Referer": "https://www.youtube.com/",
+                            " Cookie ": "leak=1",
+                            "X-None": None,
+                        },
                     },
+                ],
+                "EN": [
+                    {"ext": "srt", "url": "https://subs.example.test/en-dup.srt", "name": "Duplicate"},
                 ],
                 "ja": [
                     {"ext": "ass", "url": "https://other.example.test/ja.ass", "name": "Japanese"},
@@ -1008,6 +1017,12 @@ def test_resolve_output_extracts_manual_and_original_auto_subtitles() -> None:
                     {"ext": "srt", "url": "file:///etc/passwd"},
                     {"ext": "vtt", "url": "https://subs.example.test/hls.m3u8"},
                     {"ext": "vtt", "protocol": "m3u8_native", "url": "https://subs.example.test/pl"},
+                    {"ext": "vtt", "protocol": ["m3u8_native"], "url": "https://subs.example.test/bad-proto"},
+                    {
+                        "ext": "vtt",
+                        "url": "https://subs.example.test/init.vtt",
+                        "fragments": [{"path": "seg1.vtt"}],
+                    },
                 ],
             },
             "automatic_captions": {
@@ -1015,22 +1030,24 @@ def test_resolve_output_extracts_manual_and_original_auto_subtitles() -> None:
                 "en": [
                     {
                         "ext": "vtt",
-                        "url": "https://manifest.example.test/api/manifest/hls_timedtext_playlist/en",
+                        "protocol": "m3u8_native",
+                        "url": "https://manifest.example.test/api/manifest/en",
                     }
                 ],
                 "en-orig": [
                     {"ext": "vtt", "url": "https://subs.example.test/en-orig.vtt", "name": "English (Original)"}
                 ],
-                # 带 tlang= 的机翻衍生轨应跳过
+                # 带 tlang= / TLANG= 的机翻衍生轨应跳过
                 "zh-Hans": [
                     {
                         "ext": "vtt",
-                        "url": "https://subs.example.test/timedtext?v=1&lang=en&tlang=zh-Hans",
+                        "url": "https://subs.example.test/timedtext?v=1&lang=en&TLANG=zh-Hans",
                         "name": "Chinese (Simplified)",
                     }
                 ],
-                # 无人工同语种且非机翻的原始自动字幕保留
+                # 无人工同语种且非机翻的原始自动字幕保留，且 fr-orig 与 fr 去重为 1 条
                 "fr-orig": [{"ext": "vtt", "url": "https://subs.example.test/fr.vtt", "name": "French (Original)"}],
+                "fr": [{"ext": "vtt", "url": "https://subs.example.test/fr.vtt", "name": "French"}],
             },
         },
         jar,
