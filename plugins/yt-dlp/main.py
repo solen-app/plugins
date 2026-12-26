@@ -31,6 +31,12 @@ SOCKET_TIMEOUT = 20
 ANY_STATUS: dict[object, str] = {429: "rate_limited", 407: "proxy"}
 # 播放列表最多展开的条目数
 PLAYLIST_LIMIT = 200
+# 字幕直链优先选用的文本格式顺序（与宿主纯 Rust 软字幕解析/封装能力对齐）
+SUBTITLE_EXTS: tuple[str, ...] = ("srt", "vtt", "ass", "ssa")
+# 单个媒体最多透出的字幕轨条数（防止异常站点返回数百条塞爆协议帧）
+MAX_SUBTITLE_TRACKS = 64
+# 不属于文本字幕轨的特殊语言标识（如直播聊天弹幕流）
+IGNORED_SUBTITLE_LANGS = frozenset({"live_chat"})
 # yt-dlp 允许扩展名集合中仅供内部使用的后缀（如 part 会与续传临时文件冲突）
 INTERNAL_EXTENSIONS = frozenset(
     {"description", "json", "meta", "orig", "part", "temp", "uncut", "unknown_video", "ytdl"}
@@ -341,6 +347,136 @@ class HlsExtrasSeen:
             self.by_video[text(info.get("id")) or ""] = found
 
 
+def _is_direct_http_protocol(raw_protocol: object) -> bool:
+    """判断字幕条目的 `protocol` 字段是否为允许的单文件直链协议（缺省、`http` 或 `https`）。"""
+    if raw_protocol is None:
+        return True
+    if not isinstance(raw_protocol, str):
+        return False
+    return raw_protocol.strip().lower() in ("", "http", "https")
+
+
+def is_direct_subtitle_entry(entry: Mapping[str, object]) -> tuple[str, str] | None:
+    """校验单条字幕候选是否为可由宿主直接拉取的单文件文本字幕，返回 `(ext, url)`。"""
+    ext = (text(entry.get("ext")) or "").lower()
+    url = text(entry.get("url"))
+    if (
+        ext not in SUBTITLE_EXTS
+        or items(entry.get("fragments"))
+        or not _is_direct_http_protocol(entry.get("protocol"))
+        or url is None
+        or not is_safe_http_url(url)
+    ):
+        return None
+    if urllib.parse.urlsplit(url).path.lower().endswith((".m3u8", ".mpd")):
+        return None
+    return ext, url
+
+
+def is_translated_auto_caption(url: str) -> bool:
+    """判断自动字幕链接是否带 `tlang` 服务端机翻参数（用于过滤上百条自动翻译衍生轨）。"""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
+    return any(key.lower() == "tlang" for key in query)
+
+
+def base_language_tag(lang: str) -> str:
+    """规范化字幕语言标识以便去除 `-orig` 后缀比对重复轨。"""
+    lowered = lang.strip().lower()
+    return lowered.removesuffix("-orig").strip()
+
+
+def sanitize_subtitle_headers(raw_headers: object) -> dict[str, str]:
+    """清洗字幕请求头：剔除空白键、`Cookie` 键与 `None` 值。"""
+    if not isinstance(raw_headers, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for raw_key, raw_val in cast("dict[object, object]", raw_headers).items():
+        if not isinstance(raw_key, str) or raw_val is None:
+            continue
+        key = clean_str(raw_key).strip()
+        if not key or key.lower() == "cookie":
+            continue
+        cleaned[key] = clean_str(str(raw_val))
+    return cleaned
+
+
+def pick_subtitle_track(
+    lang: str,
+    candidates: object,
+    jar: CookieJar,
+    *,
+    auto: bool,
+) -> InfoDict | None:
+    """从单语种字幕候选中按格式优先级挑出一条单文件文本字幕。"""
+    best_rank: int | None = None
+    best_entry: Mapping[str, object] | None = None
+    best_ext = ""
+    best_url = ""
+    for raw_item in items(candidates):
+        entry = mapping(raw_item)
+        if entry is None:
+            continue
+        direct = is_direct_subtitle_entry(entry)
+        if direct is None:
+            continue
+        ext, url = direct
+        if auto and is_translated_auto_caption(url):
+            continue
+        rank = SUBTITLE_EXTS.index(ext)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_entry = entry
+            best_ext = ext
+            best_url = url
+    if best_entry is None:
+        return None
+    return {
+        "language": lang,
+        "name": text(best_entry.get("name")),
+        "auto": auto,
+        "ext": best_ext,
+        "url": best_url,
+        "headers": sanitize_subtitle_headers(best_entry.get("http_headers")),
+        "cookie": text(jar.get_cookie_header(best_url)),
+    }
+
+
+def _iter_subtitle_groups(raw_map: object) -> list[tuple[str, object]]:
+    """仅提取键为合法非空字符串的字幕语种映射，忽略非字符串键。"""
+    if not isinstance(raw_map, dict):
+        return []
+    result: list[tuple[str, object]] = []
+    for raw_lang, candidates in cast("dict[object, object]", raw_map).items():
+        if not isinstance(raw_lang, str):
+            continue
+        lang = clean_str(raw_lang).strip()
+        if not lang or lang.lower() in IGNORED_SUBTITLE_LANGS:
+            continue
+        result.append((lang, candidates))
+    return result
+
+
+def subtitles_of(info: Mapping[str, object], jar: CookieJar) -> list[InfoDict]:
+    """提取人工字幕与非机翻原声自动字幕，人工优先并按基础语言去重。"""
+    tracks: list[InfoDict] = []
+    seen_langs: set[str] = set()
+
+    for is_auto, field in ((False, "subtitles"), (True, "automatic_captions")):
+        for lang, candidates in _iter_subtitle_groups(info.get(field)):
+            if len(tracks) >= MAX_SUBTITLE_TRACKS:
+                return tracks
+            base_lang = base_language_tag(lang)
+            if not base_lang or base_lang in seen_langs:
+                continue
+            track = pick_subtitle_track(lang, candidates, jar, auto=is_auto)
+            if track is None:
+                continue
+            seen_langs.add(base_lang)
+            tracks.append(track)
+
+    return tracks
+
+
 def to_resolve_output(
     info: Mapping[str, object],
     jar: CookieJar,
@@ -379,6 +515,8 @@ def to_resolve_output(
             )
         ]
 
+    subtitles = subtitles_of(info, jar)
+
     return {
         "media": {
             "source": text(info.get("extractor_key")) or "yt-dlp",
@@ -390,6 +528,7 @@ def to_resolve_output(
             "live": live_name(text(info.get("live_status"))),
             "uploader": text(info.get("uploader")),
             "formats": formats,
+            "subtitles": subtitles,
             "has_drm": bool(info.get("_has_drm")),
             "warnings": [clean_str(warning) for warning in warnings],
             "incomplete": any(mark in warning for warning in warnings for mark in CHALLENGE_FAILED),

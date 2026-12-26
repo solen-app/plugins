@@ -195,7 +195,7 @@ def test_hello_verifies_environment_and_isolates_yt_dlp_plugins(tmp_path: Path) 
     [ack_env] = [json.loads(line) for line in replies.getvalue().splitlines()]
     ack = _obj(ack_env["ok"])
     assert ack["id"] == "yt-dlp"
-    assert ack["version"] == "1.0.3"
+    assert ack["version"] == "1.0.4"
     assert set(as_list(ack["ops"])) == {"resolve", "download", "claim", "options"}
     assert isinstance(ack.get("package_version"), str)
 
@@ -955,3 +955,114 @@ def test_dash_format_forwards_non_drm_manifest_url_with_scoped_cookies() -> None
         assert fmt_out["manifest_url"] is None, f"top-level {top_flags} must block manifest_url"
         assert fmt_out["manifest_cookie"] is None
         assert fmt_out["download"] == "plugin"
+
+
+def test_resolve_output_extracts_manual_and_original_auto_subtitles() -> None:
+    jar = ytdlp_plugin.build_memory_cookiejar(
+        [
+            {
+                "domain": "subs.example.test",
+                "include_subdomains": False,
+                "path": "/",
+                "secure": True,
+                "expires": None,
+                "name": "sub_auth",
+                "value": "s1",
+            },
+        ]
+    )
+    assert jar is not None
+    seen = ytdlp_plugin.HlsExtrasSeen()
+    out = ytdlp_plugin.to_resolve_output(
+        {
+            "id": "B1r1grQiLdk",
+            "title": "Crash Course Linguistics #3",
+            "extractor_key": "Youtube",
+            "formats": [
+                {
+                    "format_id": "137",
+                    "url": "https://cdn.example.test/v.mp4",
+                    "protocol": "https",
+                    "ext": "mp4",
+                    "vcodec": "avc1.640028",
+                    "acodec": "none",
+                    "height": 1080,
+                }
+            ],
+            "subtitles": {
+                None: [{"ext": "srt", "url": "https://subs.example.test/none.srt"}],
+                "-orig": [{"ext": "srt", "url": "https://subs.example.test/empty.srt"}],
+                "live_chat": [{"ext": "json", "url": "https://subs.example.test/chat.json"}],
+                "en": [
+                    {"ext": "json3", "url": "https://subs.example.test/en.json3", "name": "English"},
+                    {"ext": "vtt", "url": "https://subs.example.test/en.vtt", "name": "English"},
+                    {
+                        "ext": "srt",
+                        "url": "https://subs.example.test/en.srt",
+                        "name": "English",
+                        "http_headers": {
+                            "Referer": "https://www.youtube.com/",
+                            " Cookie ": "leak=1",
+                            "X-None": None,
+                        },
+                    },
+                ],
+                "EN": [
+                    {"ext": "srt", "url": "https://subs.example.test/en-dup.srt", "name": "Duplicate"},
+                ],
+                "ja": [
+                    {"ext": "ass", "url": "https://other.example.test/ja.ass", "name": "Japanese"},
+                ],
+                "bad": [
+                    {"ext": "srt", "url": "file:///etc/passwd"},
+                    {"ext": "vtt", "url": "https://subs.example.test/hls.m3u8"},
+                    {"ext": "vtt", "protocol": "m3u8_native", "url": "https://subs.example.test/pl"},
+                    {"ext": "vtt", "protocol": ["m3u8_native"], "url": "https://subs.example.test/bad-proto"},
+                    {
+                        "ext": "vtt",
+                        "url": "https://subs.example.test/init.vtt",
+                        "fragments": [{"path": "seg1.vtt"}],
+                    },
+                ],
+            },
+            "automatic_captions": {
+                # 已有人工 en，自动 en-orig / en 应跳过
+                "en": [
+                    {
+                        "ext": "vtt",
+                        "protocol": "m3u8_native",
+                        "url": "https://manifest.example.test/api/manifest/en",
+                    }
+                ],
+                "en-orig": [
+                    {"ext": "vtt", "url": "https://subs.example.test/en-orig.vtt", "name": "English (Original)"}
+                ],
+                # 带 tlang= / TLANG= 的机翻衍生轨应跳过
+                "zh-Hans": [
+                    {
+                        "ext": "vtt",
+                        "url": "https://subs.example.test/timedtext?v=1&lang=en&TLANG=zh-Hans",
+                        "name": "Chinese (Simplified)",
+                    }
+                ],
+                # 无人工同语种且非机翻的原始自动字幕保留，且 fr-orig 与 fr 去重为 1 条
+                "fr-orig": [{"ext": "vtt", "url": "https://subs.example.test/fr.vtt", "name": "French (Original)"}],
+                "fr": [{"ext": "vtt", "url": "https://subs.example.test/fr.vtt", "name": "French"}],
+            },
+        },
+        jar,
+        [],
+        seen,
+        [],
+    )
+    subs = out["media"]["subtitles"]
+    assert [(s["language"], s["auto"], s["ext"]) for s in subs] == [
+        ("en", False, "srt"),
+        ("ja", False, "ass"),
+        ("fr-orig", True, "vtt"),
+    ]
+    assert subs[0]["name"] == "English"
+    assert subs[0]["headers"] == {"Referer": "https://www.youtube.com/"}
+    assert subs[0]["cookie"] == "sub_auth=s1"
+    assert subs[1]["cookie"] is None
+    assert subs[2]["auto"] is True
