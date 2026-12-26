@@ -31,6 +31,12 @@ SOCKET_TIMEOUT = 20
 ANY_STATUS: dict[object, str] = {429: "rate_limited", 407: "proxy"}
 # 播放列表最多展开的条目数
 PLAYLIST_LIMIT = 200
+# 字幕直链优先选用的文本格式顺序（与宿主纯 Rust 软字幕解析/封装能力对齐）
+SUBTITLE_EXTS: tuple[str, ...] = ("srt", "vtt", "ass", "ssa")
+# 单个媒体最多透出的字幕轨条数（防止异常站点返回数百条塞爆协议帧）
+MAX_SUBTITLE_TRACKS = 64
+# 不属于文本字幕轨的特殊语言标识（如直播聊天弹幕流）
+IGNORED_SUBTITLE_LANGS = frozenset({"live_chat"})
 # yt-dlp 允许扩展名集合中仅供内部使用的后缀（如 part 会与续传临时文件冲突）
 INTERNAL_EXTENSIONS = frozenset(
     {"description", "json", "meta", "orig", "part", "temp", "uncut", "unknown_video", "ytdl"}
@@ -341,6 +347,113 @@ class HlsExtrasSeen:
             self.by_video[text(info.get("id")) or ""] = found
 
 
+def is_direct_subtitle_entry(entry: Mapping[str, object]) -> tuple[str, str] | None:
+    """校验单条字幕候选是否为可由宿主直接拉取的单文件文本字幕，返回 `(ext, url)`。"""
+    ext = (text(entry.get("ext")) or "").lower()
+    if ext not in SUBTITLE_EXTS:
+        return None
+    raw_protocol = (text(entry.get("protocol")) or "").lower()
+    if raw_protocol and raw_protocol not in ("http", "https"):
+        return None
+    url = text(entry.get("url"))
+    if url is None or not is_safe_http_url(url):
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    path_lower = parsed.path.lower()
+    if path_lower.endswith((".m3u8", ".mpd")) or "/hls_timedtext_playlist/" in path_lower:
+        return None
+    return ext, url
+
+
+def is_translated_auto_caption(url: str) -> bool:
+    """判断自动字幕链接是否带 `tlang` 服务端机翻参数（用于过滤上百条自动翻译衍生轨）。"""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
+    return "tlang" in query
+
+
+def base_language_tag(lang: str) -> str:
+    """规范化字幕语言标识以便去除 `-orig` 后缀比对重复自动轨。"""
+    lowered = lang.strip().lower()
+    return lowered.removesuffix("-orig")
+
+
+def pick_subtitle_track(
+    lang: str,
+    candidates: object,
+    jar: CookieJar,
+    *,
+    auto: bool,
+) -> InfoDict | None:
+    """从单语种字幕候选中按格式优先级挑出一条单文件文本字幕。"""
+    best_rank: int | None = None
+    best_entry: Mapping[str, object] | None = None
+    best_ext = ""
+    best_url = ""
+    for raw_item in items(candidates):
+        entry = mapping(raw_item)
+        if entry is None:
+            continue
+        direct = is_direct_subtitle_entry(entry)
+        if direct is None:
+            continue
+        ext, url = direct
+        if auto and is_translated_auto_caption(url):
+            continue
+        rank = SUBTITLE_EXTS.index(ext)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_entry = entry
+            best_ext = ext
+            best_url = url
+    if best_entry is None:
+        return None
+    headers = mapping(best_entry.get("http_headers")) or {}
+    return {
+        "language": lang,
+        "name": text(best_entry.get("name")),
+        "auto": auto,
+        "ext": best_ext,
+        "url": best_url,
+        "headers": {clean_str(key): clean_str(str(value)) for key, value in headers.items() if key.lower() != "cookie"},
+        "cookie": text(jar.get_cookie_header(best_url)),
+    }
+
+
+def subtitles_of(info: Mapping[str, object], jar: CookieJar) -> list[InfoDict]:
+    """提取人工字幕与非机翻原声自动字幕，人工优先且去重。"""
+    tracks: list[InfoDict] = []
+    manual_langs: set[str] = set()
+
+    manual_map = mapping(info.get("subtitles")) or {}
+    for raw_lang, candidates in manual_map.items():
+        if len(tracks) >= MAX_SUBTITLE_TRACKS:
+            return tracks
+        lang = (text(raw_lang) or "").strip()
+        if not lang or lang.lower() in IGNORED_SUBTITLE_LANGS:
+            continue
+        track = pick_subtitle_track(lang, candidates, jar, auto=False)
+        if track is None:
+            continue
+        manual_langs.add(base_language_tag(lang))
+        tracks.append(track)
+
+    auto_map = mapping(info.get("automatic_captions")) or {}
+    for raw_lang, candidates in auto_map.items():
+        if len(tracks) >= MAX_SUBTITLE_TRACKS:
+            return tracks
+        lang = (text(raw_lang) or "").strip()
+        if not lang or lang.lower() in IGNORED_SUBTITLE_LANGS:
+            continue
+        if base_language_tag(lang) in manual_langs:
+            continue
+        track = pick_subtitle_track(lang, candidates, jar, auto=True)
+        if track is None:
+            continue
+        tracks.append(track)
+
+    return tracks
+
+
 def to_resolve_output(
     info: Mapping[str, object],
     jar: CookieJar,
@@ -379,6 +492,8 @@ def to_resolve_output(
             )
         ]
 
+    subtitles = subtitles_of(info, jar)
+
     return {
         "media": {
             "source": text(info.get("extractor_key")) or "yt-dlp",
@@ -390,6 +505,7 @@ def to_resolve_output(
             "live": live_name(text(info.get("live_status"))),
             "uploader": text(info.get("uploader")),
             "formats": formats,
+            "subtitles": subtitles,
             "has_drm": bool(info.get("_has_drm")),
             "warnings": [clean_str(warning) for warning in warnings],
             "incomplete": any(mark in warning for warning in warnings for mark in CHALLENGE_FAILED),
