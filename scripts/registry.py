@@ -34,6 +34,7 @@ from registry_pack import (
     channels_of,
     default_channel_of,
     diff_zip_packages,
+    expand_provides_claims,
     fetch_optional_url_bytes,
     load_manifest,
     locked_follow_version,
@@ -332,6 +333,15 @@ def _format_permission_delta(plugin_id: str, channel: str, delta: PermissionDelt
     return f"插件 `{plugin_id}`（`{channel}`）升级存在权限增量（{'；'.join(parts)}），宿主升级时须二次确认。"
 
 
+def _effective_claims(
+    claims: Sequence[object],
+    provides: Mapping[str, object] | None,
+) -> list[object]:
+    if not provides:
+        return list(claims)
+    return [*claims, *expand_provides_claims({"provides": provides})]
+
+
 def _prev_permissions_and_claims(
     prev_index: Mapping[str, object] | None,
     prev_index_v2: Mapping[str, object] | None,
@@ -342,7 +352,7 @@ def _prev_permissions_and_claims(
     if prev_v2:
         latest = prev_v2[0]
         perms = [str(p) for p in as_list(latest.get("permissions")) if isinstance(p, str)]
-        claims = as_list(latest.get("claims"))
+        claims = _effective_claims(as_list(latest.get("claims")), as_dict(latest.get("provides")))
         return perms, claims
     prev_v1_plugin = _prev_plugin_entry(prev_index, plugin_id)
     if prev_v1_plugin is None:
@@ -366,7 +376,8 @@ def format_verify_summary(
         prev_scope = _prev_permissions_and_claims(prev_index, prev_index_v2, item.plugin_id, item.channel)
         if prev_scope is None:
             continue
-        delta = diff_plugin_permissions(prev_scope[0], item.permissions, prev_scope[1], item.claims)
+        item_effective_claims = _effective_claims(item.claims, item.provides)
+        delta = diff_plugin_permissions(prev_scope[0], item.permissions, prev_scope[1], item_effective_claims)
         if delta.requires_confirmation:
             perm_deltas[(item.plugin_id, item.channel)] = delta
             warnings.append(_format_permission_delta(item.plugin_id, item.channel, delta))
@@ -802,24 +813,41 @@ class _ChannelPublishResult:
     history_item: dict[str, object] | None
 
 
-def _refresh_bootstrapped_record(
+def _refresh_existing_record(
     opts: PublishOptions,
     manifest: Mapping[str, object],
     built: BuiltChannel,
     existing: Mapping[str, object],
 ) -> dict[str, object]:
-    """从 v1 引导出 v2 记录且 SHA-256 命中时，保留原发布坐标并用本次实测的渠道级元数据刷新。"""
+    """已发布版本 SHA-256 命中时，保留原发布坐标并用本次实测的渠道级声明元数据刷新。"""
     refreshed = _build_v2_release_record(opts, manifest, built)
     old_commit = existing.get("commit")
     if isinstance(old_commit, str) and old_commit:
         refreshed["commit"] = old_commit
-        refreshed["readme_url"] = (
-            f"https://raw.githubusercontent.com/{opts.repository}/{old_commit}/plugins/{built.plugin_id}/README.md"
-        )
+        old_readme = existing.get("readme_url")
+        if isinstance(old_readme, str) and old_commit in old_readme:
+            refreshed["readme_url"] = old_readme
+        else:
+            refreshed["readme_url"] = (
+                f"https://raw.githubusercontent.com/{opts.repository}/{old_commit}/plugins/{built.plugin_id}/README.md"
+            )
     for field in ("url", "size", "sha256", "wheels", "updated_at", "package_version"):
         if field in existing and existing[field] is not None:
             refreshed[field] = existing[field]
     return refreshed
+
+
+def _sanitize_v2_release_record(record: Mapping[str, object]) -> dict[str, object]:
+    """幂等清洗历史 v2 发布记录中误附在 `claims` 末尾的 `provides.claims` 展开副本。"""
+    cleaned = dict(record)
+    expanded = expand_provides_claims(cleaned)
+    if not expanded:
+        return cleaned
+    raw_claims = as_list(cleaned.get("claims"))
+    claims = [c for c in (as_dict(x) for x in raw_claims) if c is not None]
+    if len(claims) == len(raw_claims) and len(claims) >= len(expanded) and claims[-len(expanded) :] == expanded:
+        cleaned["claims"] = claims[: len(claims) - len(expanded)]
+    return cleaned
 
 
 def _publish_single_channel(
@@ -835,15 +863,14 @@ def _publish_single_channel(
     prev_v1_plugin = _prev_plugin_entry(opts.prev_index, plugin_id)
     prev_v1_ch = _prev_channel_entry(opts.prev_index, plugin_id, ch_name)
     prev_v2_raw = _prev_v2_channel_releases(opts.prev_index_v2, plugin_id, ch_name)
-    bootstrapped = not prev_v2_raw
     prev_v2_list = prev_v2_raw or _bootstrap_v2_from_v1(prev_v1_plugin, ch_name)
 
     existing_match = _find_existing_release(built, prev_v2_list, prev_v1_ch)
     if existing_match is not None:
-        v2_source = prev_v2_list
-        if bootstrapped:
-            refreshed = _refresh_bootstrapped_record(opts, manifest, built, existing_match)
-            v2_source = [refreshed if item is existing_match else item for item in prev_v2_list]
+        refreshed = _refresh_existing_record(opts, manifest, built, existing_match)
+        v2_source = [
+            refreshed if item is existing_match else _sanitize_v2_release_record(item) for item in prev_v2_list
+        ]
         v1_entry: dict[str, object] | None = prev_v1_ch
         if is_legacy_pkg:
             same_v1 = prev_v1_ch is not None and str(prev_v1_ch.get("version") or "") == built.published_version
@@ -859,6 +886,7 @@ def _publish_single_channel(
         _ensure_release_uploaded(opts.repository, opts.commit, built)
 
     v2_record = _build_v2_release_record(opts, manifest, built)
+    sanitized_prev = [_sanitize_v2_release_record(item) for item in prev_v2_list]
     v1_out = _to_v1_channel_record(v2_record) if is_legacy_pkg else prev_v1_ch
     history_item: dict[str, object] = {
         "version": built.published_version,
@@ -867,7 +895,7 @@ def _publish_single_channel(
         "summary": _default_release_summary(pdir, manifest, built),
     }
     return _ChannelPublishResult(
-        v2_releases=_prune_channel_releases([v2_record, *prev_v2_list]),
+        v2_releases=_prune_channel_releases([v2_record, *sanitized_prev]),
         v1_entry=v1_out,
         v1_from_new=is_legacy_pkg,
         history_item=history_item,

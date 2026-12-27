@@ -1152,7 +1152,8 @@ def verify_and_pack_channel(
                 f"plugin-check={report['legacy_compatible']!r}，仓库脚本={legacy_compatible!r}"
             )
             raise RegistryError(msg)
-        claims = _read_resolved_claims(staged_dir)
+        claims = read_resolved_claims(staged_dir)
+        verify_claims_rule_count(staged_manifest, claims, report, channel=channel)
 
         zip_first = build_deterministic_zip_bytes(staged_dir, channel)
         zip_second = build_deterministic_zip_bytes(staged_dir, channel)
@@ -1370,7 +1371,8 @@ def _run_plugin_check(
     return report
 
 
-def _expand_provides_claims(manifest: Mapping[str, object]) -> list[dict[str, object]]:
+def expand_provides_claims(manifest: Mapping[str, object]) -> list[dict[str, object]]:
+    """按宿主 `ProvidesClaimsSpec::to_claim_rules` 规则展开清单中的 `provides.claims`。"""
     provides = as_dict(manifest.get("provides"))
     claims_spec = as_dict(provides.get("claims")) if provides is not None else None
     if claims_spec is None:
@@ -1392,7 +1394,8 @@ def _expand_provides_claims(manifest: Mapping[str, object]) -> list[dict[str, ob
     return [{**base, "pattern": pat} for pat in patterns]
 
 
-def _read_resolved_claims(staged_dir: Path) -> list[dict[str, object]]:
+def read_resolved_claims(staged_dir: Path) -> list[dict[str, object]]:
+    """仅读取插件清单顶层 `claims`（内联数组或指向 JSON 文件），不展开 `provides.claims`。"""
     manifest = load_manifest(staged_dir)
     raw_claims = manifest.get("claims")
     rules: list[dict[str, object]] = []
@@ -1402,8 +1405,28 @@ def _read_resolved_claims(staged_dir: Path) -> list[dict[str, object]]:
         rules.extend(item for item in (as_dict(c) for c in raw_list) if item is not None)
     elif raw_claims is not None:
         rules.extend(item for item in (as_dict(c) for c in as_list(raw_claims)) if item is not None)
-    rules.extend(_expand_provides_claims(manifest))
     return rules
+
+
+def verify_claims_rule_count(
+    manifest: Mapping[str, object],
+    claims: Sequence[Mapping[str, object]],
+    report: Mapping[str, object],
+    *,
+    channel: str,
+) -> None:
+    """核对清单顶层 `claims` 与 `provides.claims` 展开规则总数同 `plugin-check` 报告一致。"""
+    provides_claims = expand_provides_claims(manifest)
+    expected = len(claims) + len(provides_claims)
+    reported = _to_int(report.get("total_rules"))
+    if expected != reported:
+        plugin_id = str(manifest.get("id") or "")
+        msg = (
+            f"插件 {plugin_id} ({channel}) 的认领规则总数不一致："
+            f"顶层 claims ({len(claims)}) + provides.claims ({len(provides_claims)}) "
+            f"= {expected}，但 plugin-check 报告 total_rules={reported}"
+        )
+        raise RegistryError(msg)
 
 
 def _should_exclude_from_zip(rel_parts: tuple[str, ...]) -> bool:
