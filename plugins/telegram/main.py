@@ -242,6 +242,9 @@ UNAVAILABLE_ERROR_MARKERS: tuple[str, ...] = (
     "MESSAGE_ID_INVALID",
     "MSG_ID_INVALID",
     "MESSAGE NOT FOUND",
+    "MESSAGE_NOT_FOUND",
+    "CHAT NOT FOUND",
+    "CHAT_NOT_FOUND",
     "USERNAME_NOT_OCCUPIED",
     "USERNAME_INVALID",
     "PEER_ID_INVALID",
@@ -4569,6 +4572,8 @@ class TelegramService:
         ctx: solen_plugin.Context,
         chat_id: int,
     ) -> list[dict[str, object]] | None:
+        if chat_id > 0:
+            return None
         chat = client.call({"@type": "getChat", "chat_id": chat_id}, ctx=ctx)
         ctype = _as_dict(chat.get("type"))
         if _as_str(ctype.get("@type")) != "chatTypeSupergroup" or bool(ctype.get("is_channel", False)):
@@ -4611,6 +4616,7 @@ class TelegramService:
         cursor: str,
     ) -> dict[str, object]:
         chat_id, topic_id = target
+        client.ensure_saved_chat(chat_id, ctx)
         if topic_id is None and not cursor:
             topic_entries = self._try_list_forum_topics(client, ctx, chat_id)
             if topic_entries is not None:
@@ -4932,8 +4938,11 @@ def create_plugin(
         fn: Callable[[solen_plugin.Context, Mapping[str, object]], Mapping[str, object]],
     ) -> Callable[[solen_plugin.Context, Mapping[str, object]], Mapping[str, object]]:
         def _handler(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
-            with svc.route(ctx, req):
-                return fn(ctx, req)
+            try:
+                with svc.route(ctx, req):
+                    return fn(ctx, req)
+            except TdCallError as err:
+                raise map_td_error(err, account_id=ctx.account_id) from err
 
         return _handler
 
