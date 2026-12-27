@@ -1181,6 +1181,18 @@ def test_read_resolved_claims_does_not_expand_provides_claims_and_rule_count_gua
     with pytest.raises(RegistryError, match="认领规则总数不一致"):
         verify_claims_rule_count(manifest, expanded, {"total_rules": len(expanded)}, channel="stable")
 
+    # plugin-check 报告缺失或非整型 total_rules 时，硬失败而非兜底为 0
+    with pytest.raises(RegistryError, match="缺少合法的 total_rules"):
+        verify_claims_rule_count(manifest, [], {}, channel="stable")
+
+    # 覆盖空 patterns、any_host、ask、refuse 边界展开
+    assert expand_provides_claims({"provides": {"claims": {"hosts": ["single.test"], "ask": True}}}) == [
+        {"hosts": ["single.test"], "ask": True}
+    ]
+    assert expand_provides_claims(
+        {"provides": {"claims": {"any_host": True, "patterns": ["^https://"], "refuse": "drm"}}}
+    ) == [{"any_host": True, "refuse": "drm", "pattern": "^https://"}]
+
     # 同时声明外部 claims 文件与 provides.claims 时，仅读取顶层 claims 且总数相加核对通过
     extra_rule: list[dict[str, object]] = [{"hosts": ["legacy.example.test"]}]
     (pdir / "claims.json").write_text(json.dumps(extra_rule), encoding="utf-8")

@@ -1372,7 +1372,7 @@ def _run_plugin_check(
 
 
 def expand_provides_claims(manifest: Mapping[str, object]) -> list[dict[str, object]]:
-    """按宿主 `ProvidesClaimsSpec::to_claim_rules` 规则展开清单中的 `provides.claims`。"""
+    """按宿主 `ClaimsContractSpec::to_claim_rules` 规则展开清单中的 `provides.claims`。"""
     provides = as_dict(manifest.get("provides"))
     claims_spec = as_dict(provides.get("claims")) if provides is not None else None
     if claims_spec is None:
@@ -1385,8 +1385,9 @@ def expand_provides_claims(manifest: Mapping[str, object]) -> list[dict[str, obj
         base["hosts"] = hosts
     if any_host:
         base["any_host"] = True
-    if "refuse" in claims_spec and claims_spec["refuse"] is not None:
-        base["refuse"] = claims_spec["refuse"]
+    raw_refuse = claims_spec.get("refuse")
+    if isinstance(raw_refuse, str) and raw_refuse:
+        base["refuse"] = raw_refuse
     if bool(claims_spec.get("ask", False)):
         base["ask"] = True
     if not patterns:
@@ -1416,15 +1417,18 @@ def verify_claims_rule_count(
     channel: str,
 ) -> None:
     """核对清单顶层 `claims` 与 `provides.claims` 展开规则总数同 `plugin-check` 报告一致。"""
+    plugin_id = str(manifest.get("id") or "")
+    raw_reported = report.get("total_rules")
+    if isinstance(raw_reported, bool) or not isinstance(raw_reported, int) or raw_reported < 0:
+        msg = f"插件 {plugin_id} ({channel}) 的 plugin-check 报告缺少合法的 total_rules：{raw_reported!r}"
+        raise RegistryError(msg)
     provides_claims = expand_provides_claims(manifest)
     expected = len(claims) + len(provides_claims)
-    reported = _to_int(report.get("total_rules"))
-    if expected != reported:
-        plugin_id = str(manifest.get("id") or "")
+    if expected != raw_reported:
         msg = (
             f"插件 {plugin_id} ({channel}) 的认领规则总数不一致："
             f"顶层 claims ({len(claims)}) + provides.claims ({len(provides_claims)}) "
-            f"= {expected}，但 plugin-check 报告 total_rules={reported}"
+            f"= {expected}，但 plugin-check 报告 total_rules={raw_reported}"
         )
         raise RegistryError(msg)
 
