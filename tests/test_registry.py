@@ -1492,7 +1492,7 @@ def test_index_v2_inplace_repairs_existing_v3_claims_and_sanitizes_history_idemp
     for pid in v3_ids:
         rels = [as_dict(r) or {} for r in as_list((as_dict(by_id[pid]["channels"]) or {})["stable"])]
         rel_020 = rels[0]
-        assert rel_020["version"] == "0.2.0"
+        assert rel_020["version"] == v3_manifests[pid]["version"]
         assert rel_020["claims"] == []
         assert rel_020["provides"] == v3_manifests[pid]["provides"]
         host_rules = [*as_list(rel_020["claims"]), *expand_provides_claims(rel_020)]

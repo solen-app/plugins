@@ -10,7 +10,7 @@
     "zh-Hant": "Telegram",
     "en": "Telegram"
   },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "在位置中按文件夹浏览频道、会话与群组话题，支持媒体消息直链与断点续传。",
   "description_i18n": {
     "zh-Hans": "在位置中按文件夹浏览频道、会话与群组话题，支持媒体消息直链与断点续传。",

@@ -260,7 +260,7 @@ def _make_td_handler() -> Callable[[dict[str, object]], dict[str, object]]:
 def test_telegram_v3_manifest_storage_and_claims(tmp_path: Path) -> None:
     manifest = _obj(json.loads(Path(tg_mod.MANIFEST_PATH).read_text(encoding="utf-8")))
     assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.7.12", EXPECTED_UI_V2, False)
-    assert manifest["version"] == "0.2.0"
+    assert manifest["version"] == "0.2.1"
     assert _obj(manifest["provides"])["storage"] == {"version": 1, "accounts": True}
 
     td = _FakeTdTransport(_make_td_handler())
