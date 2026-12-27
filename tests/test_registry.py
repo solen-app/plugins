@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import zipfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -28,13 +29,16 @@ from registry_pack import (
     build_deterministic_zip_bytes,
     compute_wheels_summary,
     diff_zip_packages,
+    expand_provides_claims,
     locked_follow_version,
+    read_resolved_claims,
     validate_manifest_compat,
     validate_plugin_source_tree,
+    verify_claims_rule_count,
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Mapping
 
 BASE_TS = 1796600000
 NEXT_TS = 1796700000
@@ -1140,3 +1144,441 @@ def test_index_v2_preserves_v2_release_when_upgrading_to_protocol_v3(tmp_path: P
     picked_new = _select_compatible_release(releases, host_version=(0, 7, 12), max_protocol=3)
     assert picked_new is not None
     assert picked_new["version"] == "0.2.0"
+
+
+def test_read_resolved_claims_does_not_expand_provides_claims_and_rule_count_guard(tmp_path: Path) -> None:
+    pdir = _make_sample_plugin(tmp_path, "v3only", version="0.2.0")
+    provides: dict[str, object] = {
+        "claims": {
+            "version": 1,
+            "hosts": ["a.example.test", "b.example.test"],
+            "patterns": [r"^https://a\.example\.test/", r"^https://b\.example\.test/"],
+        }
+    }
+    manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "v3only",
+        "min_solen_version": "0.7.12",
+        "name": "V3 Only",
+        "version": "0.2.0",
+        "entry": "main.py",
+        "ops": ["resolve", "claims.resolve_url"],
+        "runtimes": ["python"],
+        "provides": provides,
+    }
+    (pdir / "plugin.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # 顶层未声明 claims 时返回空数组，绝不混入 provides.claims
+    resolved = read_resolved_claims(pdir)
+    assert resolved == []
+    expanded = expand_provides_claims(manifest)
+    claims_spec = as_dict(provides["claims"])
+    assert claims_spec is not None
+    assert len(expanded) == len(as_list(claims_spec.get("patterns")))
+    verify_claims_rule_count(manifest, resolved, {"total_rules": len(expanded)}, channel="stable")
+
+    # 若误将 provides.claims 混入顶层 claims，构建期一致性校验必须拦截
+    with pytest.raises(RegistryError, match="认领规则总数不一致"):
+        verify_claims_rule_count(manifest, expanded, {"total_rules": len(expanded)}, channel="stable")
+
+    # plugin-check 报告缺失或非整型 total_rules 时，硬失败而非兜底为 0
+    with pytest.raises(RegistryError, match="缺少合法的 total_rules"):
+        verify_claims_rule_count(manifest, [], {}, channel="stable")
+
+    # 覆盖空 patterns、any_host、ask、refuse 边界展开
+    assert expand_provides_claims({"provides": {"claims": {"hosts": ["single.test"], "ask": True}}}) == [
+        {"hosts": ["single.test"], "ask": True}
+    ]
+    assert expand_provides_claims(
+        {"provides": {"claims": {"any_host": True, "patterns": ["^https://"], "refuse": "drm"}}}
+    ) == [{"any_host": True, "refuse": "drm", "pattern": "^https://"}]
+
+    # 同时声明外部 claims 文件与 provides.claims 时，仅读取顶层 claims 且总数相加核对通过
+    extra_rule: list[dict[str, object]] = [{"hosts": ["legacy.example.test"]}]
+    (pdir / "claims.json").write_text(json.dumps(extra_rule), encoding="utf-8")
+    manifest["claims"] = "claims.json"
+    (pdir / "plugin.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    top_claims = read_resolved_claims(pdir)
+    assert top_claims == extra_rule
+    verify_claims_rule_count(
+        manifest,
+        top_claims,
+        {"total_rules": len(extra_rule) + len(expanded)},
+        channel="stable",
+    )
+
+
+def _copy_real_v3_plugin(repo_root: Path, dst_repo: Path, plugin_id: str) -> tuple[Path, dict[str, object]]:
+    src_manifest = json.loads((repo_root / "plugins" / plugin_id / "plugin.json").read_text(encoding="utf-8"))
+    # 测试环境不依赖 requires 锁包，聚焦协议 3 清单与 provides.claims
+    manifest: dict[str, object] = {k: v for k, v in src_manifest.items() if k not in {"requires", "icon"}}
+    pdir = dst_repo / "plugins" / plugin_id
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (pdir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (pdir / "README.md").write_text(f"# {plugin_id}\n", encoding="utf-8")
+    return pdir, manifest
+
+
+def _build_v3_meta_for_test(pdir: Path, manifest: Mapping[str, object], artifacts: Path) -> BuiltChannel:
+    plugin_id = str(manifest["id"])
+    version = str(manifest["version"])
+    zip_bytes = build_deterministic_zip_bytes(pdir, "stable")
+    digest = hashlib.sha256(zip_bytes).hexdigest()
+    tag = f"{plugin_id}-stable-{version}"
+    asset_name = f"{tag}.zip"
+    zip_path = artifacts / asset_name
+    zip_path.write_bytes(zip_bytes)
+    claims = read_resolved_claims(pdir)
+    provides = as_dict(manifest.get("provides")) or {}
+    expanded = expand_provides_claims(manifest)
+    ui_obj = as_dict(manifest.get("ui"))
+    raw_ui_ver = ui_obj.get("version") if ui_obj is not None else None
+    ui_version = raw_ui_ver if isinstance(raw_ui_ver, int) and not isinstance(raw_ui_ver, bool) else None
+    built = BuiltChannel(
+        plugin_id=plugin_id,
+        channel="stable",
+        prerelease=False,
+        manifest_version=version,
+        published_version=version,
+        package_version=None,
+        tag=tag,
+        asset_name=asset_name,
+        zip_path=zip_path,
+        size=len(zip_bytes),
+        sha256=digest,
+        wheels=compute_wheels_summary(None),
+        claims=claims,
+        isolated=True,
+        isolation="隔离 · 只能联网",
+        total_rules=len(claims) + len(expanded),
+        ask_rules=0,
+        tested_urls=2,
+        protocol=3,
+        min_solen_version=str(manifest.get("min_solen_version") or "0.7.12"),
+        ui_version=ui_version,
+        legacy_compatible=False,
+        ops=[str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)],
+        runtimes=["python"],
+        permissions=[str(p) for p in as_list(manifest.get("permissions")) if isinstance(p, str)],
+        follow=None,
+        has_settings=bool(as_list(manifest.get("settings"))),
+        name=str(manifest["name"]),
+        name_i18n={str(k): str(v) for k, v in (as_dict(manifest.get("name_i18n")) or {}).items() if isinstance(v, str)},
+        description=str(manifest.get("description")) if isinstance(manifest.get("description"), str) else None,
+        description_i18n={
+            str(k): str(v) for k, v in (as_dict(manifest.get("description_i18n")) or {}).items() if isinstance(v, str)
+        },
+        author=str(manifest.get("author")) if isinstance(manifest.get("author"), str) else None,
+        provides=provides,
+    )
+    (artifacts / f"{plugin_id}-stable.meta.json").write_text(json.dumps(built.to_json_dict()), encoding="utf-8")
+    return built
+
+
+def _make_dirty_prev_indexes(
+    v3_ids: tuple[str, ...],
+    v3_built: Mapping[str, BuiltChannel],
+    v3_manifests: Mapping[str, dict[str, object]],
+    yt_built: BuiltChannel,
+    orig_commit: str,
+) -> tuple[dict[str, object], dict[str, object]]:
+    prev_v2_plugins: list[dict[str, object]] = []
+    for pid in v3_ids:
+        built = v3_built[pid]
+        expanded = expand_provides_claims(v3_manifests[pid])
+        assert built.claims == []
+        assert expanded
+        v3_rel: dict[str, object] = {
+            "version": built.published_version,
+            "package_version": None,
+            "prerelease": False,
+            "commit": orig_commit,
+            "url": f"https://github.com/solen-app/plugins/releases/download/{built.tag}/{built.asset_name}",
+            "size": built.size,
+            "sha256": built.sha256,
+            "wheels": {"aarch64-apple-darwin": {"count": 1, "size": 123}},
+            "updated_at": BASE_TS,
+            "protocol": 3,
+            "min_solen_version": "0.7.12",
+            "ui_version": built.ui_version,
+            "ops": built.ops,
+            "runtimes": ["python"],
+            "permissions": [],
+            "follow": None,
+            "has_settings": built.has_settings,
+            # 线上故障现场：rel.claims 误写入了展开后的 provides.claims
+            "claims": expanded,
+            "provides": built.provides,
+            "readme_url": f"https://raw.githubusercontent.com/solen-app/plugins/{orig_commit}/plugins/{pid}/README.md",
+            "name": "旧名称待刷新",
+            "author": "solen",
+            "description": "旧描述待刷新",
+        }
+        v2_legacy_rel: dict[str, object] = {
+            "version": "0.1.1",
+            "package_version": None,
+            "prerelease": False,
+            "commit": "b" * 40,
+            "url": f"https://github.com/solen-app/plugins/releases/download/{pid}-stable-0.1.1/{pid}-stable-0.1.1.zip",
+            "size": 100,
+            "sha256": "c" * 64,
+            "wheels": {},
+            "updated_at": BASE_TS - 100,
+            "protocol": 2,
+            "min_solen_version": "0.7.2",
+            "ui_version": 2,
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "permissions": [],
+            "follow": None,
+            "has_settings": False,
+            "claims": [{"hosts": [f"{pid}.legacy.test"]}],
+            "readme_url": f"https://raw.githubusercontent.com/solen-app/plugins/{'b' * 40}/plugins/{pid}/README.md",
+            "name": built.name,
+            "author": "solen",
+            "description": "legacy",
+        }
+        releases_for_pid = [v3_rel, v2_legacy_rel]
+        if pid == "webdav":
+            # 额外构造一条未命中的历史协议 3 脏记录（带 1 条顶层 claims + 末尾误附的 provides.claims）
+            releases_for_pid.append(
+                {
+                    **v3_rel,
+                    "version": "0.1.9",
+                    "min_solen_version": "0.7.11",
+                    "sha256": "d" * 64,
+                    "claims": [{"hosts": ["top.legacy.test"]}, *expanded],
+                }
+            )
+        prev_v2_plugins.append(
+            {
+                "id": pid,
+                "name": built.name,
+                "author": "solen",
+                "description": built.description,
+                "default_channel": "stable",
+                "readme_url": v3_rel["readme_url"],
+                "channels": {"stable": releases_for_pid},
+                "history": [],
+            }
+        )
+
+    yt_claims = [{"hosts": ["demo.test"]}]
+    yt_readme = f"https://raw.githubusercontent.com/solen-app/plugins/{orig_commit}/plugins/yt-dlp/README.md"
+    yt_url = f"https://github.com/solen-app/plugins/releases/download/{yt_built.tag}/{yt_built.asset_name}"
+    prev_v1: dict[str, object] = {
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": BASE_TS,
+        "plugins": [
+            {
+                "id": "yt-dlp",
+                "name": yt_built.name,
+                "author": "solen",
+                "description": "演示说明",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "permissions": [],
+                "follow": None,
+                "has_settings": False,
+                "default_channel": "stable",
+                "claims": yt_claims,
+                "readme_url": yt_readme,
+                "channels": {
+                    "stable": {
+                        "version": yt_built.published_version,
+                        "package_version": "2026.12.12",
+                        "prerelease": False,
+                        "commit": orig_commit,
+                        "url": yt_url,
+                        "size": yt_built.size,
+                        "sha256": yt_built.sha256,
+                        "wheels": {},
+                        "updated_at": BASE_TS,
+                    }
+                },
+                "history": [],
+            }
+        ],
+    }
+    prev_v2_plugins.append(
+        {
+            "id": "yt-dlp",
+            "name": yt_built.name,
+            "author": "solen",
+            "description": "演示说明",
+            "default_channel": "stable",
+            "readme_url": yt_readme,
+            "channels": {
+                "stable": [
+                    {
+                        "version": yt_built.published_version,
+                        "package_version": "2026.12.12",
+                        "prerelease": False,
+                        "commit": orig_commit,
+                        "url": yt_url,
+                        "size": yt_built.size,
+                        "sha256": yt_built.sha256,
+                        "wheels": {},
+                        "updated_at": BASE_TS,
+                        "protocol": 1,
+                        "min_solen_version": None,
+                        "ui_version": None,
+                        "ops": ["resolve"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "follow": None,
+                        "has_settings": False,
+                        "claims": yt_claims,
+                        "readme_url": yt_readme,
+                        "name": yt_built.name,
+                        "author": "solen",
+                        "description": "演示说明",
+                    }
+                ]
+            },
+            "history": [],
+        }
+    )
+    prev_v2: dict[str, object] = {
+        "version": 2,
+        "repository": "solen-app/plugins",
+        "generated_at": BASE_TS,
+        "plugins": prev_v2_plugins,
+    }
+    return prev_v1, prev_v2
+
+
+def test_index_v2_inplace_repairs_existing_v3_claims_and_sanitizes_history_idempotently(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    v3_ids = ("gallery", "github", "huggingface", "telegram", "webdav")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+
+    # 1. 准备 5 款真实协议 3 插件与 1 款协议 1 插件（模拟 yt-dlp）
+    v3_built: dict[str, BuiltChannel] = {}
+    v3_manifests: dict[str, dict[str, object]] = {}
+    for pid in v3_ids:
+        pdir, manifest = _copy_real_v3_plugin(repo_root, tmp_path, pid)
+        v3_manifests[pid] = manifest
+        v3_built[pid] = _build_v3_meta_for_test(pdir, manifest, artifacts)
+
+    yt_dir = _make_sample_plugin(tmp_path, "yt-dlp", version="1.0.4")
+    yt_built = _pack_test_meta(yt_dir, artifacts, "1.0.4", min_solen_version=None, legacy_compatible=True)
+    orig_commit = "a" * 40
+    prev_v1, prev_v2 = _make_dirty_prev_indexes(v3_ids, v3_built, v3_manifests, yt_built, orig_commit)
+
+    out_v1 = tmp_path / "dist" / "index.json"
+    out_v2 = tmp_path / "dist" / "index-v2.json"
+    v1_repaired = build_and_publish_index(
+        PublishOptions(
+            repo_dir=tmp_path,
+            repository="solen-app/plugins",
+            commit="f" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=prev_v1,
+            prev_index_v2=prev_v2,
+            upload=False,
+            now_ts=NEXT_TS,
+        )
+    )
+    v2_repaired = json.loads(out_v2.read_text(encoding="utf-8"))
+    by_id = {str((as_dict(p) or {})["id"]): as_dict(p) or {} for p in as_list(v2_repaired["plugins"])}
+
+    # 2. 逐项核验 5 款协议 3 插件原地修复结果与宿主侧规则展开一致性
+    for pid in v3_ids:
+        rels = [as_dict(r) or {} for r in as_list((as_dict(by_id[pid]["channels"]) or {})["stable"])]
+        rel_020 = rels[0]
+        assert rel_020["version"] == "0.2.0"
+        assert rel_020["claims"] == []
+        assert rel_020["provides"] == v3_manifests[pid]["provides"]
+        host_rules = [*as_list(rel_020["claims"]), *expand_provides_claims(rel_020)]
+        pkg_rules = [*read_resolved_claims(tmp_path / "plugins" / pid), *expand_provides_claims(v3_manifests[pid])]
+        assert host_rules == pkg_rules
+        assert rel_020["name"] == v3_manifests[pid]["name"]
+        assert rel_020["name_i18n"] == v3_manifests[pid]["name_i18n"]
+        assert rel_020["commit"] == orig_commit
+        assert rel_020["readme_url"] == (
+            f"https://raw.githubusercontent.com/solen-app/plugins/{orig_commit}/plugins/{pid}/README.md"
+        )
+        assert rel_020["updated_at"] == BASE_TS
+        assert rel_020["sha256"] == v3_built[pid].sha256
+        assert rel_020["wheels"] == {"aarch64-apple-darwin": {"count": 1, "size": 123}}
+        assert rels[1]["version"] == "0.1.1"
+        assert rels[1]["claims"] == [{"hosts": [f"{pid}.legacy.test"]}]
+
+    # 未命中的历史协议 3 脏记录（webdav 0.1.9）被安全清洗，保留其顶层 claims
+    webdav_rels = [as_dict(r) or {} for r in as_list((as_dict(by_id["webdav"]["channels"]) or {})["stable"])]
+    assert webdav_rels[2]["version"] == "0.1.9"
+    assert webdav_rels[2]["claims"] == [{"hosts": ["top.legacy.test"]}]
+
+    # yt-dlp（协议 1）与 index.json（v1）分毫不受影响，package_version 保持原值
+    yt_v2_rel = as_dict(as_list((as_dict(by_id["yt-dlp"]["channels"]) or {})["stable"])[0]) or {}
+    assert yt_v2_rel["claims"] == [{"hosts": ["demo.test"]}]
+    assert yt_v2_rel["package_version"] == "2026.12.12"
+    assert [(as_dict(p) or {})["id"] for p in as_list(v1_repaired["plugins"])] == ["yt-dlp"]
+
+    # 3. 二次运行验证完全幂等
+    build_and_publish_index(
+        PublishOptions(
+            repo_dir=tmp_path,
+            repository="solen-app/plugins",
+            commit="e" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=v1_repaired,
+            prev_index_v2=v2_repaired,
+            upload=False,
+            now_ts=THIRD_TS,
+        )
+    )
+    v2_again = json.loads(out_v2.read_text(encoding="utf-8"))
+    assert v2_again["plugins"] == v2_repaired["plugins"]
+
+
+def test_verify_summary_detects_provides_claims_host_escalation(tmp_path: Path) -> None:
+    pdir = _make_sample_plugin(tmp_path, "esc", version="0.2.1")
+    manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "esc",
+        "min_solen_version": "0.7.12",
+        "name": "Escalation",
+        "version": "0.2.1",
+        "entry": "main.py",
+        "ops": ["resolve", "claims.resolve_url"],
+        "runtimes": ["python"],
+        "provides": {"claims": {"version": 1, "hosts": ["old.example.test", "new.example.test"]}},
+    }
+    (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    built = _build_v3_meta_for_test(pdir, manifest, artifacts)
+    prev_v2: dict[str, object] = {
+        "version": 2,
+        "repository": "solen-app/plugins",
+        "generated_at": BASE_TS,
+        "plugins": [
+            {
+                "id": "esc",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [
+                        {
+                            "version": "0.2.0",
+                            "protocol": 3,
+                            "permissions": [],
+                            "claims": [],
+                            "provides": {"claims": {"version": 1, "hosts": ["old.example.test"]}},
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    summary = format_verify_summary([built], {}, None, prev_v2)
+    assert "new.example.test" in summary
+    assert "新增认领域名" in summary
