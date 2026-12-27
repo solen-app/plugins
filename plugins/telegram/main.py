@@ -799,7 +799,9 @@ def map_td_error(
             reason="expired",
             account_id=account_id,
         )
-    if any(marker in upper for marker in FORBIDDEN_ERROR_MARKERS) or (private_context and "CHAT NOT FOUND" in upper):
+    if any(marker in upper for marker in FORBIDDEN_ERROR_MARKERS) or (
+        private_context and ("CHAT NOT FOUND" in upper or "CHAT_NOT_FOUND" in upper)
+    ):
         return solen_plugin.AccountRequiredError(
             f"当前账号无权访问此频道或消息（{err.message}）",
             reason="forbidden",
@@ -4519,6 +4521,8 @@ class TelegramService:
         chats: list[tuple[int, dict[str, object]]] = []
         avatar_fids: list[int] = []
         for cid in chat_ids:
+            if str(cid) == ctx.account_id:
+                continue
             with contextlib.suppress(TdCallError):
                 chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
                 chats.append((cid, chat))
@@ -4545,6 +4549,7 @@ class TelegramService:
         chats: list[tuple[int, dict[str, object]]] = []
         avatar_fids: list[int] = []
         for cid in page_ids:
+            client.ensure_saved_chat(cid, ctx)
             with contextlib.suppress(TdCallError):
                 chat = client.call({"@type": "getChat", "chat_id": cid}, ctx=ctx)
                 chats.append((cid, chat))

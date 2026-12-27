@@ -3721,6 +3721,7 @@ def test_storage_list_saved_chat_initializes_private_chat_in_fresh_db(tmp_path: 
             "type": {"@type": "chatTypePrivate", "user_id": req.get("chat_id")},
         }
     )
+    fake.handlers["getChats"] = lambda _t, _r: {"@type": "chats", "chat_ids": [-1001234567890]}
     fake.handlers["getChatHistory"] = lambda _t, req: {
         "@type": "messages",
         "messages": [saved_msg] if req.get("chat_id") == SAVED_USER_ID else [],
@@ -3746,8 +3747,21 @@ def test_storage_list_saved_chat_initializes_private_chat_in_fresh_db(tmp_path: 
         assert req_types.index("createPrivateChat") < req_types.index("getChatHistory")
         assert not any(r.get("@type") == "getChat" and r.get("chat_id") == SAVED_USER_ID for r in fake.sent_requests)
 
-        pipe.send({"id": 2, "op": "shutdown"})
-        pipe.recv_terminal(2)
+        # storage.roots 已单独列出 saved，不重复返回 chat:<self_id>
+        pipe.send({"id": 2, "op": "storage.roots", "account_id": str(SAVED_USER_ID)})
+        roots_ok = _obj(pipe.recv_terminal(2)[0]["ok"])
+        root_ids = [str(r["id"]) for r in _items(roots_ok["roots"])]
+        assert "saved" in root_ids
+        assert f"chat:{SAVED_USER_ID}" not in root_ids
+
+        # folder:main 内同样列出已保存的消息条目
+        pipe.send({"id": 3, "op": "storage.list", "account_id": str(SAVED_USER_ID), "root": "folder:main", "path": ""})
+        folder_ok = _obj(pipe.recv_terminal(3)[0]["ok"])
+        folder_paths = [str(e["path"]) for e in _items(folder_ok["entries"])]
+        assert f"chat:{SAVED_USER_ID}" in folder_paths
+
+        pipe.send({"id": 4, "op": "shutdown"})
+        pipe.recv_terminal(4)
     finally:
         pipe.close()
 
@@ -3815,7 +3829,7 @@ def test_storage_td_call_errors_return_structured_error_without_traceback(tmp_pa
         assert "Traceback" not in str(err_forbidden["message"])
         assert "当前账号无权访问" in str(err_forbidden["message"])
 
-        # 3. 不存在的正数私聊：跳过 getChat 后在 searchChatMessages 报 Chat not found -> unavailable
+        # 3. 不存在的正数私聊：跳过 getChat 后在 getChatHistory 报 Chat not found -> unavailable
         pipe.send(
             {
                 "id": 3,
@@ -3828,6 +3842,9 @@ def test_storage_td_call_errors_return_structured_error_without_traceback(tmp_pa
         err_priv = _obj(pipe.recv_terminal(3)[0]["error"])
         assert err_priv["kind"] == "unavailable"
         assert "Traceback" not in str(err_priv["message"])
+        assert not any(
+            r.get("@type") == "getChat" and r.get("chat_id") == missing_private_chat for r in fake.sent_requests
+        )
 
         # 4. storage.resolve 遇到 MESSAGE_NOT_FOUND -> unavailable，无裸 Traceback
         pipe.send(
