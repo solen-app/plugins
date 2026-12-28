@@ -65,13 +65,13 @@ def ensure_public_hostname(raw_host: str, *, allow_loopback: bool = False) -> st
     if host in {"localhost", "127.0.0.1", "::1"}:
         if allow_loopback:
             return host
-        solen_plugin.fail("unsupported", f"拒绝访问本地回环主机：{host}")
+        solen_plugin.fail("other", f"拒绝访问本地回环主机：{host}")
     if host.endswith((".local", ".internal", ".localhost")):
-        solen_plugin.fail("unsupported", f"拒绝访问内网保留域名：{host}")
+        solen_plugin.fail("other", f"拒绝访问内网保留域名：{host}")
     with contextlib.suppress(ValueError):
         addr = ipaddress.ip_address(host)
         if not addr.is_global:
-            solen_plugin.fail("unsupported", f"拒绝访问非公网 IP 地址：{host}")
+            solen_plugin.fail("other", f"拒绝访问非公网 IP 地址：{host}")
     return host
 
 
@@ -80,7 +80,7 @@ def _ensure_allowed_ip(ip_str: str, *, allow_loopback: bool) -> None:
     if addr.is_loopback and allow_loopback:
         return
     if not addr.is_global:
-        solen_plugin.fail("unsupported", f"拒绝访问非公网 IP 地址：{ip_str}")
+        solen_plugin.fail("other", f"拒绝访问非公网 IP 地址：{ip_str}")
 
 
 def _resolve_verified_ip(host: str, port: int, *, allow_loopback: bool) -> str:
