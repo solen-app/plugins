@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "gallery"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-Gallery-Plugin/0.2.0 (+https://solenapp.org)"
+USER_AGENT = "Solen-Gallery-Plugin/0.2.1 (+https://solenapp.org)"
 BROWSE_HOST = "gallery.solen.invalid"
 BROWSE_PREFIX = f"https://{BROWSE_HOST}/"
 COMMONS_API_DEFAULT = "https://commons.wikimedia.org/w/api.php"
@@ -289,6 +289,8 @@ class GalleryService:
             HttpRequest(url=api_url, headers={"User-Agent": USER_AGENT}, proxy=ctx.proxy),
             ctx=ctx,
         )
+        if resp.status == HTTP_TOO_MANY_REQUESTS:
+            solen_plugin.fail("rate_limited", "Wikimedia Commons 请求过于频繁，请稍后重试")
         if resp.status != HTTP_OK:
             solen_plugin.fail("network", f"Wikimedia Commons API 返回 HTTP {resp.status}")
         page = parse_commons_category_response(

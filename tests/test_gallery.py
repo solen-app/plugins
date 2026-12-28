@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import io
 import json
+import socket
 import threading
 import urllib.parse
 from pathlib import Path
@@ -139,6 +140,11 @@ class _FakeGalleryHandler(http.server.BaseHTTPRequestHandler):
         titles = params.get("titles", [""])[0]
         if titles.startswith("File:"):
             fname = titles.removeprefix("File:")
+            if fname == "RateLimited.svg":
+                self.send_response(gal_http.HTTP_TOO_MANY_REQUESTS)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             payload = {
                 "query": {
                     "pages": {
@@ -198,8 +204,10 @@ def test_manifest_xxe_and_ssrf_protection() -> None:
     assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.7.12", None, False)
     assert manifest["protocol"] == EXPECTED_PROTOCOL_V3
     assert manifest["id"] == "gallery"
-    assert manifest["version"] == "0.2.0"
+    assert manifest["version"] == "0.2.1"
     assert manifest["min_solen_version"] == "0.7.12"
+    desc_i18n = _obj(manifest["description_i18n"])
+    assert "Wikimedia Commons categories and files" in str(desc_i18n["en"])
     assert "requires" not in manifest
     assert "ui" not in manifest
     provides = _obj(manifest["provides"])
@@ -211,12 +219,22 @@ def test_manifest_xxe_and_ssrf_protection() -> None:
         gal_feeds.parse_rss_or_atom(xxe)
     assert exc_xxe.value.kind == "other"
 
-    # 生产传输层拦截本地回环与内网 SSRF
+    # 生产传输层拦截本地回环、内网保留域名与非公网 IP，归类为 other（避免协议 3 误当作不支持格式）
     prod = gal_http.StdGalleryTransport(allow_loopback_http=False)
-    for blocked in ("http://127.0.0.1/feed.xml", "https://127.0.0.1/feed.xml", "https://192.168.1.1/feed.xml"):
+    for blocked in (
+        "http://127.0.0.1/feed.xml",
+        "https://127.0.0.1/feed.xml",
+        "https://192.168.1.1/feed.xml",
+        "https://nas.local/feed.xml",
+    ):
         with pytest.raises(gal_http.solen_plugin.PluginError) as exc_ssrf:
             prod.get(gal_http.HttpRequest(url=blocked))
-        assert exc_ssrf.value.kind == "unsupported"
+        assert exc_ssrf.value.kind == "other"
+
+    # 公网明文 HTTP 仍归类为 unsupported
+    with pytest.raises(gal_http.solen_plugin.PluginError) as exc_http:
+        prod.get(gal_http.HttpRequest(url="http://example.com/feed.xml"))
+    assert exc_http.value.kind == "unsupported"
 
 
 def test_resolve_expands_commons_rss_and_json_feed_with_dedup(gallery_server: str, tmp_path: Path) -> None:
@@ -315,3 +333,83 @@ def test_claims_resolve_url_expands_collections_and_single_file(
     assert len(single_dl) == 1
     assert single_dl[0]["title"] == "Nebula.jpg"
     assert str(single_dl[0]["url"]) == f"{gallery_server}/files/Nebula.jpg"
+
+
+def test_dns_non_global_ip_returns_other_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def _fake_getaddrinfo(
+        _host: str,
+        port: int,
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("198.18.0.1", port))]
+
+    monkeypatch.setattr(gal_http.socket, "getaddrinfo", _fake_getaddrinfo)
+
+    prod = gal_http.StdGalleryTransport(allow_loopback_http=False)
+    with pytest.raises(gal_http.solen_plugin.PluginError) as exc:
+        prod.get(gal_http.HttpRequest(url="https://commons.wikimedia.org/w/api.php"))
+    assert exc.value.kind == "other"
+    assert "198.18.0.1" in exc.value.detail
+
+    # 端到端协议 3 claims.resolve_url 必须上抛 other，避免被宿主当作 unsupported 静默退回普通链接
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    app, _ = gal_mod.create_plugin(
+        lambda: gal_http.StdGalleryTransport(allow_loopback_http=False),
+        allow_loopback_http=False,
+    )
+    frames = [
+        {
+            "id": 0,
+            "op": "hello",
+            "protocol": 3,
+            "ui_versions": [1, 2],
+            "session": {"mode": "stateless"},
+            "runtimes": {"python": "python3"},
+            "data_dir": str(data_dir),
+            "cache_dir": str(cache_dir),
+            "settings": {},
+            "proxy": "",
+        },
+        {
+            "id": 1,
+            "op": "claims.resolve_url",
+            "url": "https://commons.wikimedia.org/wiki/File:Commons-logo.svg",
+            "proxy": "",
+        },
+    ]
+    out = io.StringIO()
+    app.serve_streams(io.StringIO("".join(json.dumps(f) + "\n" for f in frames)), out, exit_on_abort=False)
+    replies = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    err = _obj(replies[1]["error"])
+    assert err["kind"] == "other"
+    assert "198.18.0.1" in str(err["message"])
+
+
+def test_commons_single_file_rate_limited_429(gallery_server: str, tmp_path: Path) -> None:
+    api_url = f"{gallery_server}/api.php"
+    replies = _run_stateless(
+        [
+            {
+                "id": 1,
+                "op": "claims.resolve_url",
+                "url": "https://commons.wikimedia.org/wiki/File:RateLimited.svg",
+                "proxy": "",
+            },
+            {
+                "id": 2,
+                "op": "resolve",
+                "url": "https://commons.wikimedia.org/wiki/File:RateLimited.svg",
+                "proxy": "",
+            },
+        ],
+        tmp_path,
+        commons_api_url=api_url,
+    )
+    for rep in replies:
+        err = _obj(rep["error"])
+        assert err["kind"] == "rate_limited"
+        assert "频繁" in str(err["message"])

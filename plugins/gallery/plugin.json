@@ -8,12 +8,12 @@
     "zh-Hant": "圖文與播客合集",
     "en": "Galleries & Podcasts"
   },
-  "version": "0.2.0",
-  "description": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",
+  "version": "0.2.1",
+  "description": "解析 Wikimedia Commons 分类与文件、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",
   "description_i18n": {
-    "zh-Hans": "解析 Wikimedia 图集、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",
-    "zh-Hant": "解析 Wikimedia 圖集、播客 RSS 與 JSON Feed 連結，一鍵展開批次下載。",
-    "en": "Resolve Wikimedia Commons galleries, Podcast RSS, Atom, and JSON Feeds into batch downloads."
+    "zh-Hans": "解析 Wikimedia Commons 分类与文件、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",
+    "zh-Hant": "解析 Wikimedia Commons 分類與檔案、播客 RSS 與 JSON Feed 連結，一鍵展開批次下載。",
+    "en": "Resolve Wikimedia Commons categories and files, Podcast RSS, Atom, and JSON Feeds into batch downloads."
   },
   "author": "solen",
   "entry": "main.py",
