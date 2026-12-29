@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import threading
 import time
 import urllib.parse
@@ -54,10 +55,12 @@ MAX_PAGE = 500
 MAX_EPISODE_ID_BYTES = 240
 CATEGORY_CACHE_TTL_SECONDS = 300.0
 CATEGORY_CACHE_MAX_ENTRIES = 64
-MIN_REF_PARTS = 4
+MIN_REF_PARTS = 3
 MIN_INLINE_PARTS = 3
+MAX_REASON_BYTES = 256
 DEFAULT_PORT_HTTP = 80
 DEFAULT_PORT_HTTPS = 443
+_SECRET_QUERY_KEYS: frozenset[str] = frozenset({"apikey", "api_key", "token", "passkey", "key", "auth", "secret"})
 
 
 @dataclass(frozen=True)
@@ -150,7 +153,7 @@ def _build_api_request(
     merged.extend(params)
     secret_values: list[str] = []
     for k, v in existing:
-        if k.lower() in {"apikey", "api_key", "token", "passkey", "key", "secret"} and v.strip():
+        if k.lower() in _SECRET_QUERY_KEYS and v.strip():
             secret_values.append(v.strip())
     headers: dict[str, str] = {"User-Agent": USER_AGENT, "Accept": ACCEPT_HEADER}
     if inst.api_key:
@@ -211,11 +214,16 @@ def _decode_inline_episode_id(episode_id: str) -> tuple[VideoResolveKind, str] |
 def _decode_ref_episode_id(episode_id: str) -> tuple[str, int, int] | None:
     if not episode_id.startswith("r:"):
         return None
-    parts = episode_id.split(":")
+    body = episode_id.removeprefix("r:")
+    parts = body.rsplit(":", 2)
     if len(parts) != MIN_REF_PARTS:
         solen_plugin.fail("other", "无效的分集引用标识")
-    _, work_id, raw_line_idx, raw_ep_idx = parts
-    if not work_id or not raw_line_idx.isdigit() or not raw_ep_idx.isdigit():
+    work_id, raw_line_idx, raw_ep_idx = parts
+    if (
+        not work_id
+        or not (raw_line_idx.isascii() and raw_line_idx.isdigit())
+        or not (raw_ep_idx.isascii() and raw_ep_idx.isdigit())
+    ):
         solen_plugin.fail("other", "分集引用索引非法")
     return work_id, int(raw_line_idx), int(raw_ep_idx)
 
@@ -225,9 +233,8 @@ def _resolve_kind_for_url(url: str) -> VideoResolveKind:
 
 
 def _is_work_adult(work: RawWork, cat_map: Mapping[str, RawCategory]) -> bool:
-    if work.type_id and (cat := cat_map.get(work.type_id)) is not None:
-        return cat.is_adult
-    return is_adult_label(work.type_name)
+    cat_adult = bool(work.type_id and (cat := cat_map.get(work.type_id)) is not None and cat.is_adult)
+    return cat_adult or is_adult_label(work.type_name)
 
 
 @dataclass(frozen=True)
@@ -328,7 +335,12 @@ class VodApiService:
         """注入可替换的只读 HTTP 传输层工厂。"""
         self._transport = transport_factory()
         self._cat_lock = threading.Lock()
-        self._cat_cache: dict[str, _CategoryCacheEntry] = {}
+        self._cat_cache: dict[tuple[str, str], _CategoryCacheEntry] = {}
+
+    @staticmethod
+    def _cache_key(inst: _InstanceConfig) -> tuple[str, str]:
+        key_digest = hashlib.sha256(inst.api_key.encode("utf-8")).hexdigest() if inst.api_key else ""
+        return (inst.api_url, key_digest)
 
     def _request_raw(
         self,
@@ -404,7 +416,7 @@ class VodApiService:
         *,
         force_refresh: bool = False,
     ) -> tuple[RawCategory, ...]:
-        cache_key = inst.api_url
+        cache_key = self._cache_key(inst)
         now = time.monotonic()
         if not force_refresh:
             with self._cat_lock:
@@ -437,7 +449,10 @@ class VodApiService:
             if not catalog.has_list_field and not catalog.has_class_field:
                 return {"ok": False, "reason": "接口未返回有效的视频列表或分类目录"}
         except solen_plugin.PluginError as err:
-            return {"ok": False, "reason": redact_secrets(err.detail, secret_values)}
+            reason = (
+                clean_single_line(redact_secrets(err.detail, secret_values), MAX_REASON_BYTES) or "影视接口校验失败"
+            )
+            return {"ok": False, "reason": reason}
 
         header_name = clean_single_line(
             resp.headers.get("x-site-name") or resp.headers.get("x-catalog-name") or "",
@@ -495,8 +510,9 @@ class VodApiService:
         return matched_id, semantic, cat_map, False
 
     def _safe_cached_categories(self, ctx: solen_plugin.Context, inst: _InstanceConfig) -> tuple[RawCategory, ...]:
+        cache_key = self._cache_key(inst)
         with self._cat_lock:
-            entry = self._cat_cache.get(inst.api_url)
+            entry = self._cat_cache.get(cache_key)
             if entry is not None and (time.monotonic() - entry.fetched_at) <= CATEGORY_CACHE_TTL_SECONDS:
                 return entry.categories
         try:
@@ -629,7 +645,7 @@ class VodApiService:
             raw_url = ep.url
             resolve_kind = "hls" if (ep.stream_format == "m3u8" or lines[line_idx].format == "m3u8") else "file"
 
-        safe_url = validate_stream_url(raw_url, allowed_local_host=inst.host)
+        safe_url = validate_stream_url(raw_url, allowed_local_host=inst.host, resolve_dns=not bool(ctx.proxy))
         final_kind: VideoResolveKind = (
             "hls" if (resolve_kind == "hls" or _resolve_kind_for_url(safe_url) == "hls") else "file"
         )

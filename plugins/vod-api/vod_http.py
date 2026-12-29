@@ -10,6 +10,7 @@ import re
 import socket
 import ssl
 import struct
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, Protocol
 import solen_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 DEFAULT_TIMEOUT = 20.0
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -62,18 +63,30 @@ _ALWAYS_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
         "169.254.169.254",
         "169.254.170.2",
         "100.100.100.200",
+        "fd00:ec2::254",
         "metadata.google.internal",
         "metadata.goog",
         "metadata",
     }
 )
+_ALWAYS_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.170.2"),
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
 _LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "localhost.localdomain"})
 _LOCAL_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal", ".home.arpa")
+_VALID_HOST_RE = re.compile(r"^[a-z0-9._:-]+$")
+_NON_CANONICAL_IPV4_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$")
+_MAX_IPV4_LABELS = 4
 
 
 def has_control_char(text: str) -> bool:
-    """判断字符串是否包含 ASCII 控制字符。"""
-    return any(ord(ch) < ASCII_CONTROL_MIN or ord(ch) == ASCII_DEL for ch in text)
+    """判断字符串是否包含任何 Unicode 控制字符（与宿主 `char::is_control()` 一致）。"""
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
 
 
 def redact_secrets(text: str, secret_values: Sequence[str] = ()) -> str:
@@ -108,7 +121,8 @@ def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None
 
 def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return (
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
@@ -117,7 +131,48 @@ def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     )
 
 
-def _check_stream_host(host: str, allowed_local_host: str) -> None:
+def _is_non_canonical_ipv4_host(host: str) -> bool:
+    """识别并拦截八进制、十六进制或缩略形式的非规范 IPv4 主机名（如 `127.1`、`0x7f.0.0.1`、`169.254.43518`）。"""
+    if ":" in host:
+        return False
+    labels = host.split(".")
+    if not (1 <= len(labels) <= _MAX_IPV4_LABELS):
+        return False
+    return all(_NON_CANONICAL_IPV4_LABEL_RE.fullmatch(lbl) is not None for lbl in labels)
+
+
+def _check_resolved_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    is_same_instance_host: bool,
+) -> None:
+    if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
+        solen_plugin.fail("blocked", "拒绝指向云元数据或链路本地保留地址的播放链接")
+    if _is_non_public_ip(addr) and not is_same_instance_host:
+        solen_plugin.fail("blocked", "拒绝指向非公网内网或回环地址的播放链接")
+
+
+def _default_dns_resolver(host: str) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return []
+    ips: list[str] = []
+    for _fam, _kind, _proto, _canon, sockaddr in infos:
+        raw_ip = str(sockaddr[0])
+        if raw_ip not in ips:
+            ips.append(raw_ip)
+    return ips
+
+
+def _check_stream_host(
+    host: str,
+    allowed_local_host: str,
+    *,
+    dns_resolver: Callable[[str], Sequence[str]] | None,
+) -> None:
+    if not _VALID_HOST_RE.fullmatch(host):
+        solen_plugin.fail("unsupported", "播放地址包含非法主机名字符")
     if host in _ALWAYS_BLOCKED_METADATA_HOSTS:
         solen_plugin.fail("blocked", "拒绝指向云元数据或链路保留地址的播放链接")
 
@@ -126,21 +181,33 @@ def _check_stream_host(host: str, allowed_local_host: str) -> None:
 
     addr = _parse_ip(host)
     if addr is not None:
-        if addr.is_link_local:
-            solen_plugin.fail("blocked", "拒绝指向链路本地保留地址的播放链接")
-        if _is_non_public_ip(addr) and not is_same_instance_host:
-            solen_plugin.fail("blocked", "拒绝指向非公网内网或回环地址的播放链接")
+        _check_resolved_ip(addr, is_same_instance_host=is_same_instance_host)
         return
+
+    if _is_non_canonical_ipv4_host(host):
+        solen_plugin.fail("blocked", "拒绝使用非规范数字格式 IPv4 的播放链接")
 
     if not is_same_instance_host and (host in _LOCAL_HOSTNAMES or host.endswith(_LOCAL_SUFFIXES) or "." not in host):
         solen_plugin.fail("blocked", "拒绝指向本机或内网主机名的播放链接")
 
+    if dns_resolver is not None:
+        for ip_str in dns_resolver(host):
+            resolved = _parse_ip(ip_str)
+            if resolved is not None:
+                _check_resolved_ip(resolved, is_same_instance_host=is_same_instance_host)
 
-def validate_stream_url(raw_url: str, *, allowed_local_host: str = "") -> str:
+
+def validate_stream_url(
+    raw_url: str,
+    *,
+    allowed_local_host: str = "",
+    resolve_dns: bool = True,
+    dns_resolver: Callable[[str], Sequence[str]] | None = None,
+) -> str:
     """校验 `video.resolve` 输出的播放直链，仅允许无凭据 `http`/`https` 并拦截非公网 SSRF 目标。"""
     trimmed = raw_url.strip()
-    if not trimmed or has_control_char(trimmed):
-        solen_plugin.fail("unsupported", "播放地址为空或包含非法控制字符")
+    if not trimmed or has_control_char(trimmed) or any(ch.isspace() for ch in trimmed):
+        solen_plugin.fail("unsupported", "播放地址为空或包含非法字符")
     parsed = urllib.parse.urlsplit(trimmed)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
@@ -154,7 +221,8 @@ def validate_stream_url(raw_url: str, *, allowed_local_host: str = "") -> str:
         _ = parsed.port
     except ValueError as err:
         solen_plugin.fail("unsupported", "播放地址端口无效", cause=err)
-    _check_stream_host(host, allowed_local_host)
+    active_resolver = dns_resolver if dns_resolver is not None else (_default_dns_resolver if resolve_dns else None)
+    _check_stream_host(host, allowed_local_host, dns_resolver=active_resolver)
     return trimmed
 
 

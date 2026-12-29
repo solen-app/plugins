@@ -31,8 +31,9 @@ MAX_XML_DEPTH = 64
 MAX_XML_ELEMENTS = 80000
 MIN_VALID_YEAR = 1888
 MAX_VALID_YEAR = 2100
-MAX_ID_BYTES = 256
+MAX_ID_BYTES = 220
 MAX_TITLE_BYTES = 256
+MAX_U32 = 4_294_967_295
 MAX_CAT_ID_BYTES = 128
 MAX_CAT_LABEL_BYTES = 64
 MAX_KIND_BYTES = 64
@@ -58,7 +59,8 @@ _YEAR_RE = re.compile(r"\b((?:18|19|20|21)\d{2})\b")
 _IMDB_RE = re.compile(r"\b(tt\d{5,10})\b", re.IGNORECASE)
 _TOTAL_EPS_RE = re.compile(r"(?:全|共)\s*(\d{1,4})\s*[集话話期]")
 _DIGITS_RE = re.compile(r"^\d+$")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_VALID_HOST_RE = re.compile(r"^[a-z0-9._:-]+$")
 
 _DIRECT_VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mkv", ".flv", ".webm", ".mov", ".m4v", ".ts"})
 _HTML_PAGE_EXTS: frozenset[str] = frozenset({".html", ".htm", ".php", ".asp", ".aspx", ".jsp"})
@@ -101,7 +103,7 @@ _ADULT_KEYWORDS: tuple[str, ...] = (
 _DOC_KEYWORDS: tuple[str, ...] = ("纪录", "紀錄", "纪实", "紀實", "探索", "历史片", "documentary", "doc")
 _VARIETY_KEYWORDS: tuple[str, ...] = ("综艺", "綜藝", "真人秀", "晚会", "晚會", "脱口秀", "脫口秀", "访谈", "variety")
 _ANIME_KEYWORDS: tuple[str, ...] = ("动漫", "動漫", "动画", "動畫", "番剧", "番劇", "国漫", "國漫", "日漫", "anime")
-_SERIES_KEYWORDS: tuple[str, ...] = (
+_SERIES_STRONG_KEYWORDS: tuple[str, ...] = (
     "连续剧",
     "連續劇",
     "电视剧",
@@ -142,6 +144,11 @@ _SERIES_KEYWORDS: tuple[str, ...] = (
     "海外劇",
     "网剧",
     "網劇",
+    "series",
+    "drama",
+    "tv",
+)
+_SERIES_WEAK_KEYWORDS: tuple[str, ...] = (
     "国产",
     "國產",
     "港台",
@@ -153,9 +160,6 @@ _SERIES_KEYWORDS: tuple[str, ...] = (
     "海外",
     "剧",
     "劇",
-    "series",
-    "drama",
-    "tv",
 )
 _MOVIE_KEYWORDS: tuple[str, ...] = (
     "电影",
@@ -349,24 +353,37 @@ def is_adult_label(label: str) -> bool:
     return any(kw in lowered for kw in _ADULT_KEYWORDS)
 
 
-_KIND_KEYWORD_RULES: tuple[tuple[tuple[str, ...], VideoCategoryKind], ...] = (
+_KIND_STRONG_RULES: tuple[tuple[tuple[str, ...], VideoCategoryKind], ...] = (
     (_DOC_KEYWORDS, "doc"),
     (_VARIETY_KEYWORDS, "variety"),
     (_ANIME_KEYWORDS, "anime"),
-    (_SERIES_KEYWORDS, "series"),
+    (_SERIES_STRONG_KEYWORDS, "series"),
     (_MOVIE_KEYWORDS, "movie"),
 )
 
 
-def classify_category_name(name: str) -> VideoCategoryKind | None:
-    """根据单个分类名称关键词推断标准 `VideoCategoryKind`，无法明确匹配时返回 `None`。"""
+def _classify_strong(name: str) -> VideoCategoryKind | None:
     lowered = name.strip().lower()
     if not lowered:
         return None
-    for keywords, kind in _KIND_KEYWORD_RULES:
+    for keywords, kind in _KIND_STRONG_RULES:
         if any(kw in lowered for kw in keywords):
             return kind
     return None
+
+
+def _classify_weak(name: str) -> VideoCategoryKind | None:
+    lowered = name.strip().lower()
+    if not lowered:
+        return None
+    if any(kw in lowered for kw in _SERIES_WEAK_KEYWORDS):
+        return "series"
+    return None
+
+
+def classify_category_name(name: str) -> VideoCategoryKind | None:
+    """根据单个分类名称关键词推断标准 `VideoCategoryKind`，无法明确匹配时返回 `None`。"""
+    return _classify_strong(name) or _classify_weak(name)
 
 
 def _resolve_categories(raw_entries: Sequence[tuple[str, str, str]]) -> tuple[RawCategory, ...]:
@@ -394,17 +411,35 @@ def _resolve_categories(raw_entries: Sequence[tuple[str, str, str]]) -> tuple[Ra
 
         adult = is_adult_label(cname) or is_adult_label(parent_name) or is_adult_label(grand_name)
         kind = (
-            classify_category_name(cname) or classify_category_name(parent_name) or classify_category_name(grand_name)
+            _classify_strong(cname)
+            or _classify_strong(parent_name)
+            or _classify_strong(grand_name)
+            or _classify_weak(cname)
+            or _classify_weak(parent_name)
+            or _classify_weak(grand_name)
         )
         final_kind: VideoCategoryKind = kind if kind is not None else "other"
         result.append(RawCategory(id=cid, pid=cpid, name=cname, kind=final_kind, is_adult=adult))
     return tuple(result)
 
 
+def _is_valid_url_authority(parsed: urllib.parse.SplitResult) -> bool:
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host or not _VALID_HOST_RE.fullmatch(host):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    return True
+
+
 def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
     """规范化海报 URL，严格满足宿主契约仅接受无凭据 `https://` 图片地址的要求。"""
     raw = clean_single_line(raw_pic, 1024)
-    if not raw:
+    if not raw or any(ch.isspace() for ch in raw):
         return None
     if raw.startswith("//"):
         candidate = f"https:{raw}"
@@ -416,9 +451,7 @@ def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
         return None
 
     parsed = urllib.parse.urlsplit(candidate)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        return None
-    if parsed.username or parsed.password:
+    if parsed.scheme.lower() != "https" or not _is_valid_url_authority(parsed):
         return None
     return candidate
 
@@ -466,13 +499,13 @@ def _parse_rating(primary: object, fallback: object) -> str | None:
 
 def _parse_episodes_total(raw_total: object, remarks: str) -> int | None:
     direct = _parse_int(raw_total)
-    if direct is not None and direct > 0:
+    if direct is not None and 0 < direct <= MAX_U32:
         return direct
     if remarks:
         matched = _TOTAL_EPS_RE.search(remarks)
         if matched is not None:
             val = int(matched.group(1))
-            if val > 0:
+            if 0 < val <= MAX_U32:
                 return val
     return None
 
@@ -496,12 +529,10 @@ def _extract_imdb_id(*values: object) -> str | None:
 
 def _normalize_media_url(raw_url: str) -> str | None:
     cleaned = html.unescape(raw_url).strip()
-    if not cleaned or _CTRL_RE.search(cleaned):
+    if not cleaned or _CTRL_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
         return None
     parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        return None
-    if parsed.username or parsed.password:
+    if parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
         return None
     return cleaned
 
@@ -591,7 +622,11 @@ def parse_play_lines(work: RawWork) -> list[ParsedLine]:
                 episodes = direct_eps
         base_name = clean_single_line(raw_name, MAX_LINE_NAME_BYTES) or f"线路{orig_idx + 1}"
         base_id = clean_single_line(raw_name, MAX_LINE_ID_BYTES) or f"line-{orig_idx + 1}"
-        line_id = base_id if base_id not in seen_line_ids else f"{truncate_utf8(base_id, 116)}-{orig_idx + 1}"
+        line_id = base_id
+        suffix = orig_idx + 1
+        while line_id in seen_line_ids:
+            line_id = f"{truncate_utf8(base_id, 112)}-{suffix}"
+            suffix += 1
         seen_line_ids.add(line_id)
         parsed_lines.append(
             (
@@ -847,13 +882,6 @@ def _parse_json_catalog(raw_bytes: bytes, *, base_url: str) -> CatalogPage:
 
     has_list_field = isinstance(doc.get("list"), list)
     has_class_field = isinstance(doc.get("class"), list)
-    raw_code = _parse_int(doc.get("code"))
-    if raw_code is not None and raw_code not in {1, 200} and not has_list_field and not has_class_field:
-        msg = clean_single_line(doc.get("msg"), 160) or f"接口返回错误码 {raw_code}"
-        solen_plugin.fail("network", f"视频目录接口返回异常：{msg}")
-    if not has_list_field and not has_class_field:
-        solen_plugin.fail("other", "不是有效的视频目录 JSON 响应（缺少 list 与 class 字段）")
-
     categories = _extract_json_categories(doc.get("class"))
     works: list[RawWork] = []
     for raw_item in solen_plugin.as_list(doc.get("list")):
@@ -862,6 +890,13 @@ def _parse_json_catalog(raw_bytes: bytes, *, base_url: str) -> CatalogPage:
             parsed_work = _parse_json_work(item, base_url=base_url)
             if parsed_work is not None:
                 works.append(parsed_work)
+
+    raw_code = _parse_int(doc.get("code"))
+    if raw_code is not None and raw_code not in {1, 200} and not works and not categories:
+        msg = clean_single_line(doc.get("msg"), 160) or f"接口返回错误码 {raw_code}"
+        solen_plugin.fail("network", f"视频目录接口返回异常：{msg}")
+    if not has_list_field and not has_class_field:
+        solen_plugin.fail("other", "不是有效的视频目录 JSON 响应（缺少 list 与 class 字段）")
 
     page = max(1, _parse_int(doc.get("page")) or 1)
     total = _parse_int(doc.get("total"))
@@ -897,7 +932,7 @@ def parse_catalog_response(raw_bytes: bytes, *, base_url: str = "") -> CatalogPa
         solen_plugin.fail("other", "视频目录接口返回了空响应")
     first = stripped[:1]
     if first == b"{":
-        return _parse_json_catalog(raw_bytes, base_url=base_url)
+        return _parse_json_catalog(stripped, base_url=base_url)
     if first == b"<":
         return _parse_xml_catalog(stripped, base_url=base_url)
     return solen_plugin.fail("other", "视频目录接口返回的不是合法的 JSON 或 XML 响应")

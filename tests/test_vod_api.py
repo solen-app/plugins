@@ -756,3 +756,158 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
     bad_manifest["provides"]["video"]["instances"]["fields"][0]["required"] = "yes"
     with pytest.raises(RegistryError, match="required 须为布尔值"):
         validate_manifest_compat(bad_manifest)
+
+
+def test_vod_api_security_and_contract_edge_regressions(tmp_path: Path) -> None:
+    # 1. SSRF 深度绕过拦截：非规范 IPv4、CGNAT、IPv4-mapped 元数据、AWS IPv6 元数据与 DNS 重绑定
+    for bypass_url in (
+        "http://127.1/a.m3u8",
+        "http://0x7f.0.0.1/a.m3u8",
+        "http://0177.0.0.1/a.m3u8",
+        "http://169.254.43518/latest/meta-data/",
+        "http://2130706433/a.m3u8",
+        "http://[::ffff:100.100.100.200]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://100.64.0.1/internal.m3u8",
+        "https://foo bar.example/a.m3u8",
+        "https://cdn.example:99999/a.m3u8",
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError):
+            vod_http.validate_stream_url(bypass_url, allowed_local_host="catalog.example", resolve_dns=False)
+
+    def _rebind_dns(_host: str) -> list[str]:
+        return ["169.254.169.254"]
+
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "https://rebind.example/stream.m3u8",
+            allowed_local_host="catalog.example",
+            dns_resolver=_rebind_dns,
+        )
+
+    # 2. 分类关键词优先级与父子继承：剧情片/喜剧片/欧美电影/电影->欧美 均精准映射为 movie
+    cat_doc = json.dumps(
+        {
+            "code": 1,
+            "class": [
+                {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+                {"type_id": 11, "type_pid": 1, "type_name": "剧情片"},
+                {"type_id": 12, "type_pid": 1, "type_name": "喜剧片"},
+                {"type_id": 13, "type_pid": 1, "type_name": "欧美电影"},
+                {"type_id": 14, "type_pid": 1, "type_name": "欧美"},
+                {"type_id": 2, "type_pid": 0, "type_name": "连续剧"},
+                {"type_id": 21, "type_pid": 2, "type_name": "欧美"},
+            ],
+            "list": [],
+        }
+    ).encode("utf-8")
+    parsed_cats = {c.id: c.kind for c in vod_parser.parse_catalog_response(cat_doc).categories}
+    assert parsed_cats == {
+        "1": "movie",
+        "11": "movie",
+        "12": "movie",
+        "13": "movie",
+        "14": "movie",
+        "2": "series",
+        "21": "series",
+    }
+
+    # 3. 重复线路名碰撞（m3u8 / m3u8-3 / m3u8）、C1 控制字符 \u0085、超大 episodes_total 与非法端口海报
+    edge_doc = json.dumps(
+        {
+            "code": 1,
+            "list": [
+                {
+                    "vod_id": "urn:vod:301",
+                    "vod_name": "边缘&#133;标题",
+                    "type_id": 1,
+                    "type_name": "电影",
+                    "vod_pic": "https://cdn.example:99999/bad.jpg",
+                    "vod_total": 999999999999,
+                    "vod_play_from": "m3u8$$$m3u8-3$$$m3u8",
+                    "vod_play_url": (
+                        f"正片$https://cdn.example/1.m3u8$$$正片$https://cdn.example/2.m3u8$$$正片${LONG_STREAM_URL}"
+                    ),
+                }
+            ],
+        }
+    ).encode("utf-8")
+    edge_page = vod_parser.parse_catalog_response(b" \xef\xbb\xbf" + edge_doc)
+    edge_work = edge_page.works[0]
+    assert "\u0085" not in edge_work.title
+    assert edge_work.poster is None
+    assert edge_work.episodes_total is None
+    edge_lines = vod_parser.parse_play_lines(edge_work)
+    assert len({line.id for line in edge_lines}) == len(edge_lines)
+
+    # 4. 错误码伴随空 list: [] 拒绝 + validate_instance 超长/多行失败 reason 截断清洗
+    #    + 多 api_key 缓存隔离 + 含冒号 work_id 的 r: 回源解析与非 ASCII 索引拒绝
+    class _EdgeTransport:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            url = str(getattr(req, "url", ""))
+            self.calls.append(url)
+            if "err-empty" in url:
+                return vod_http.HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps({"code": 401, "msg": "invalid\n" + "x" * 400, "list": []}).encode("utf-8"),
+                )
+            if "ids=urn%3Avod%3A301" in url:
+                return vod_http.HttpResponse(status=200, headers={}, body=edge_doc)
+            if "keyA" in url:
+                return vod_http.HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps({"code": 1, "class": [{"type_id": 1, "type_pid": 0, "type_name": "电影"}]}).encode(
+                        "utf-8"
+                    ),
+                )
+            return vod_http.HttpResponse(
+                status=200,
+                headers={},
+                body=json.dumps({"code": 1, "class": [{"type_id": 2, "type_pid": 0, "type_name": "动漫"}]}).encode(
+                    "utf-8"
+                ),
+            )
+
+    transport = _EdgeTransport()
+    app, _ = vod_mod.create_plugin(transport_factory=lambda: transport)
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+        bad_res = _obj(
+            pipe.call(
+                {
+                    "id": 1,
+                    "op": "video.validate_instance",
+                    "fields": {"api": "https://catalog.example/err-empty", "api_key": ""},
+                }
+            )["ok"]
+        )
+        assert bad_res["ok"] is False
+        reason = str(bad_res["reason"])
+        assert "\n" not in reason
+        assert len(reason.encode("utf-8")) <= EXPECTED_MAX_EP_ID_BYTES
+
+        # 不同 api_key 同 URL 不串分类缓存
+        inst_a = {"fields": {"api": "https://catalog.example/vod", "api_key": "keyA"}}
+        inst_b = {"fields": {"api": "https://catalog.example/vod", "api_key": "keyB"}}
+        cats_a = _items(_obj(pipe.call({"id": 2, "op": "video.categories", "instance": inst_a})["ok"])["categories"])
+        cats_b = _items(_obj(pipe.call({"id": 3, "op": "video.categories", "instance": inst_b})["ok"])["categories"])
+        assert cats_a[0]["id"] == "1"
+        assert cats_b[0]["id"] == "2"
+
+        # 含冒号 work_id 的 r: 引用回源解析成功；非 ASCII 数字索引返回结构化错误
+        resolved_colon = _obj(
+            pipe.call({"id": 4, "op": "video.resolve", "instance": inst_a, "episode_id": "r:urn:vod:301:2:0"})["ok"]
+        )
+        assert resolved_colon["url"] == LONG_STREAM_URL
+        bad_idx = pipe.call({"id": 5, "op": "video.resolve", "instance": inst_a, "episode_id": "r:101:²:0"})
+        assert "error" in bad_idx
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
