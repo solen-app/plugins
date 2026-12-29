@@ -59,6 +59,7 @@ python_version = "3.12"
 
 [tool.basedpyright]
 include = ["scripts", "tests", "plugins", "examples"]
+exclude = ["packages", "build", "dist", ".venv"]
 extraPaths = ["scripts", "build/sdk"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"

@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, cast
 
 import zstandard
 
+from qjs_check import QjsCheckError, is_valid_host_pattern, run_quickjs_plugin_check
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
@@ -43,10 +45,13 @@ MIN_CAPABILITY_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 0)
 MIN_V3_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 12)
 MIN_POSTPROCESS_SOLEN_VERSION: tuple[int, int, int] = (0, 8, 1)
 MIN_TORRENT_INSTANCES_SOLEN_VERSION: tuple[int, int, int] = (0, 9, 0)
+MIN_QUICKJS_SOLEN_VERSION: tuple[int, int, int] = (0, 9, 0)
 SOLEN_VERSION_PARTS = 3
 PROTOCOL_V2 = 2
 PROTOCOL_V3 = 3
 MAX_SUPPORTED_PROTOCOL = PROTOCOL_V3
+ALLOWED_RUNTIMES: frozenset[str] = frozenset({"python", "quickjs"})
+QUICKJS_ENTRY_SUFFIXES: tuple[str, ...] = (".js", ".mjs")
 SUPPORTED_UI_VERSIONS = (1, 2)
 MAX_UI_ENTRIES = 16
 MAX_UI_ENTRY_LABEL_BYTES = 64
@@ -55,6 +60,7 @@ UI_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "entries"})
 UI_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset({"key", "op", "label", "label_i18n", "requires_account"})
 SESSION_ALLOWED_KEYS: frozenset[str] = frozenset({"mode", "scope"})
 TRANSPORT_PRIMITIVES: frozenset[str] = frozenset({"hello", "cancel", "control", "shutdown"})
+V1_OPS: frozenset[str] = frozenset({"resolve", "download", "claim", "options", "key", "segment", "search"})
 V2_ONLY_OPS: frozenset[str] = frozenset({"login", "browse", "logout", "cleanup"})
 V3_ONLY_OPS: frozenset[str] = frozenset(
     {
@@ -74,9 +80,22 @@ V3_ONLY_OPS: frozenset[str] = frozenset(
         "torrent.search",
         "torrent.files",
         "torrent.validate_instance",
+        "cloud.offload",
+        "cloud.poll",
+        "cloud.files",
+        "cloud.link",
+        "cloud.cleanup",
     }
 )
-PROVIDES_ALLOWED_KEYS: frozenset[str] = frozenset({"claims", "video", "torrent", "storage", "generic", "postprocess"})
+V090_CLOUD_OPS: frozenset[str] = frozenset(
+    {"cloud.offload", "cloud.poll", "cloud.files", "cloud.link", "cloud.cleanup"}
+)
+KNOWN_OPS: frozenset[str] = V1_OPS | V2_ONLY_OPS | V3_ONLY_OPS
+PROVIDES_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"claims", "video", "torrent", "storage", "generic", "postprocess", "cloud"}
+)
+PROVIDES_CLOUD_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "offload_schemes", "accounts"})
+CLOUD_OFFLOAD_SCHEMES: frozenset[str] = frozenset({"magnet", "ed2k", "torrent"})
 PROVIDES_CLAIMS_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "hosts", "patterns", "any_host", "refuse", "ask"})
 PROVIDES_STORAGE_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "accounts"})
 PROVIDES_GENERIC_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "lists"})
@@ -159,17 +178,20 @@ SUPPORTED_CONTRACT_VERSION = 1
 MAX_GENERIC_LISTS = 16
 SESSION_MODES: frozenset[str] = frozenset({"stateless", "multiplex"})
 SESSION_SCOPES: frozenset[str] = frozenset({"account", "plugin"})
-BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".so", ".dylib", ".pyd", ".bin"})
+BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".so", ".dylib", ".pyd", ".bin", ".wasm"})
 BINARY_MAGICS: tuple[bytes, ...] = (
     b"\x7fELF",
+    b"\x00asm",
     b"\xfe\xed\xfa\xce",
     b"\xfe\xed\xfa\xcf",
     b"\xce\xfa\xed\xfe",
     b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe",
 )
-EXCLUDED_ZIP_TOP_DIRS: frozenset[str] = frozenset({"locks", "tests"})
-EXCLUDED_ZIP_FILES: frozenset[str] = frozenset({"claims.tests.json"})
+EXCLUDED_ZIP_TOP_DIRS: frozenset[str] = frozenset({"locks", "tests", "src", "node_modules"})
+EXCLUDED_ZIP_FILES: frozenset[str] = frozenset(
+    {"claims.tests.json", "tsconfig.json", "package.json", "package-lock.json"}
+)
 EXCLUDED_ZIP_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
 
 
@@ -427,6 +449,29 @@ def _parse_manifest_session(manifest: Mapping[str, object]) -> tuple[str, str | 
     return raw_mode, raw_scope
 
 
+def _validate_single_op(raw_op: object, protocol: int, seen_ops: set[str]) -> str:
+    if not isinstance(raw_op, str):
+        msg = "plugin.json 的 ops 元素须为字符串"
+        raise RegistryError(msg)
+    if raw_op in TRANSPORT_PRIMITIVES:
+        msg = f"传输层协议原语 {raw_op!r} 禁止写入业务 ops"
+        raise RegistryError(msg)
+    if raw_op not in KNOWN_OPS:
+        msg = f"plugin.json 的 ops 包含未知操作：{raw_op!r}"
+        raise RegistryError(msg)
+    if protocol < PROTOCOL_V2 and raw_op in V2_ONLY_OPS:
+        msg = f"操作 {raw_op} 仅在 protocol >= 2 时可用"
+        raise RegistryError(msg)
+    if protocol < PROTOCOL_V3 and raw_op in V3_ONLY_OPS:
+        msg = f"操作 {raw_op} 仅在 protocol >= 3 时可用"
+        raise RegistryError(msg)
+    if raw_op in seen_ops:
+        msg = f"ops 中包含重复项：{raw_op}"
+        raise RegistryError(msg)
+    seen_ops.add(raw_op)
+    return raw_op
+
+
 def _parse_manifest_ops(manifest: Mapping[str, object], protocol: int) -> list[str]:
     if "ops" not in manifest:
         msg = "plugin.json 缺少必填字段 ops"
@@ -435,26 +480,8 @@ def _parse_manifest_ops(manifest: Mapping[str, object], protocol: int) -> list[s
     if not isinstance(raw_ops, list):
         msg = "plugin.json 的 ops 须为字符串数组"
         raise RegistryError(msg)
-    ops: list[str] = []
     seen_ops: set[str] = set()
-    for raw_op in as_list(manifest.get("ops")):
-        if not isinstance(raw_op, str):
-            msg = "plugin.json 的 ops 元素须为字符串"
-            raise RegistryError(msg)
-        if raw_op in TRANSPORT_PRIMITIVES:
-            msg = f"传输层协议原语 {raw_op!r} 禁止写入业务 ops"
-            raise RegistryError(msg)
-        if protocol < PROTOCOL_V2 and raw_op in V2_ONLY_OPS:
-            msg = f"操作 {raw_op} 仅在 protocol >= 2 时可用"
-            raise RegistryError(msg)
-        if protocol < PROTOCOL_V3 and raw_op in V3_ONLY_OPS:
-            msg = f"操作 {raw_op} 仅在 protocol >= 3 时可用"
-            raise RegistryError(msg)
-        if raw_op in seen_ops:
-            msg = f"ops 中包含重复项：{raw_op}"
-            raise RegistryError(msg)
-        seen_ops.add(raw_op)
-        ops.append(raw_op)
+    ops = [_validate_single_op(raw_op, protocol, seen_ops) for raw_op in as_list(manifest.get("ops"))]
     if not ops:
         msg = "ops 至少要声明一项操作"
         raise RegistryError(msg)
@@ -533,7 +560,25 @@ def _validate_claims_host_policy(obj: Mapping[str, object], *, any_host: bool) -
         raise RegistryError(msg)
 
 
-def _validate_provides_claims(raw: object) -> None:
+def _validate_claims_hosts_and_patterns(obj: Mapping[str, object]) -> None:
+    if "hosts" in obj:
+        _validate_non_empty_str_list(obj["hosts"], "provides.claims.hosts")
+        for host in as_list(obj["hosts"]):
+            if not isinstance(host, str) or not is_valid_host_pattern(host):
+                msg = f"provides.claims.hosts 包含非法主机模式：{host!r}"
+                raise RegistryError(msg)
+    if "patterns" in obj:
+        _validate_non_empty_str_list(obj["patterns"], "provides.claims.patterns")
+        for pattern in as_list(obj["patterns"]):
+            if isinstance(pattern, str):
+                try:
+                    re.compile(pattern)
+                except re.error as err:
+                    msg = f"provides.claims.patterns 包含非法正则 {pattern!r}：{err}"
+                    raise RegistryError(msg) from err
+
+
+def _validate_provides_claims(raw: object, *, permissions: set[str], op_set: set[str]) -> None:
     obj = as_dict(raw)
     if obj is None:
         msg = "provides.claims 须为 JSON 对象"
@@ -548,13 +593,20 @@ def _validate_provides_claims(raw: object) -> None:
     if not isinstance(any_host, bool):
         msg = "provides.claims.any_host 须为布尔值"
         raise RegistryError(msg)
-    if "ask" in obj and not isinstance(obj["ask"], bool):
+    ask = obj.get("ask", False)
+    if not isinstance(ask, bool):
         msg = "provides.claims.ask 须为布尔值"
         raise RegistryError(msg)
-    if "hosts" in obj:
-        _validate_non_empty_str_list(obj["hosts"], "provides.claims.hosts")
-    if "patterns" in obj:
-        _validate_non_empty_str_list(obj["patterns"], "provides.claims.patterns")
+    if "refuse" in obj and obj["refuse"] != "drm":
+        msg = f"provides.claims.refuse 仅支持 'drm'，收到 {obj['refuse']!r}"
+        raise RegistryError(msg)
+    if any_host and "any-host" not in permissions:
+        msg = "provides.claims 声明 any_host 时，permissions 必须包含 'any-host'"
+        raise RegistryError(msg)
+    if ask and "claim" not in op_set:
+        msg = "provides.claims 声明 ask: true 时，ops 必须包含 'claim'"
+        raise RegistryError(msg)
+    _validate_claims_hosts_and_patterns(obj)
     _validate_claims_host_policy(obj, any_host=any_host)
 
 
@@ -639,7 +691,7 @@ def _validate_generic_search_flag(obj: Mapping[str, object]) -> bool:
     return True
 
 
-def _validate_provides_generic(raw: object) -> tuple[bool, bool]:
+def _validate_provides_generic(raw: object) -> tuple[bool, bool, bool]:
     obj = as_dict(raw)
     if obj is None:
         msg = "provides.generic 须为 JSON 对象"
@@ -650,6 +702,7 @@ def _validate_provides_generic(raw: object) -> tuple[bool, bool]:
         raise RegistryError(msg)
     _validate_contract_version(obj, "generic")
     has_search = _validate_generic_search_flag(obj)
+    has_lists = False
     any_list_requires_account = False
     if "lists" in obj:
         raw_lists_val = obj["lists"]
@@ -660,11 +713,12 @@ def _validate_provides_generic(raw: object) -> tuple[bool, bool]:
         if len(raw_lists) > MAX_GENERIC_LISTS:
             msg = f"provides.generic.lists 最多允许 {MAX_GENERIC_LISTS} 项"
             raise RegistryError(msg)
+        has_lists = len(raw_lists) > 0
         seen_ids: set[str] = set()
         for raw_item in raw_lists:
             if _validate_generic_list_item(raw_item, seen_ids):
                 any_list_requires_account = True
-    return has_search, any_list_requires_account
+    return has_search, has_lists, any_list_requires_account
 
 
 def _validate_single_instance_field(raw_field: object, seen_keys: set[str], prefix: str) -> None:
@@ -1012,11 +1066,14 @@ def _check_provides_storage_ops(raw: object, op_set: set[str]) -> None:
 
 
 def _check_provides_generic_ops(raw: object, op_set: set[str]) -> None:
-    has_search, list_requires_account = _validate_provides_generic(raw)
-    required = {"generic.list"}
+    has_search, has_lists, list_requires_account = _validate_provides_generic(raw)
+    required: set[str] = set()
+    if has_lists:
+        required.add("generic.list")
     if has_search:
         required.add("generic.search")
-    _check_required_ops("generic", required, op_set)
+    if required:
+        _check_required_ops("generic", required, op_set)
     if list_requires_account and "login" not in op_set:
         msg = "provides.generic.lists 声明 requires_account 时，ops 必须包含 login"
         raise RegistryError(msg)
@@ -1046,6 +1103,50 @@ def _check_provides_torrent_ops(raw: object, op_set: set[str]) -> None:
     _check_required_ops("torrent", req_torrent, op_set)
 
 
+def _validate_provides_cloud(raw: object) -> bool:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = "provides.cloud 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(obj) - PROVIDES_CLOUD_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.cloud 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    _validate_contract_version(obj, "cloud")
+    if "offload_schemes" in obj:
+        raw_schemes = obj["offload_schemes"]
+        if not isinstance(raw_schemes, list) or not raw_schemes:
+            msg = "provides.cloud.offload_schemes 须为非空数组"
+            raise RegistryError(msg)
+        schemes = cast("list[object]", raw_schemes)
+        seen: set[str] = set()
+        for raw_s in schemes:
+            if not isinstance(raw_s, str) or raw_s not in CLOUD_OFFLOAD_SCHEMES:
+                msg = f"provides.cloud.offload_schemes 仅支持 {sorted(CLOUD_OFFLOAD_SCHEMES)}，收到 {raw_s!r}"
+                raise RegistryError(msg)
+            if raw_s in seen:
+                msg = f"provides.cloud.offload_schemes 中存在重复项：{raw_s}"
+                raise RegistryError(msg)
+            seen.add(raw_s)
+    accounts = obj.get("accounts", False)
+    if not isinstance(accounts, bool):
+        msg = f"provides.cloud.accounts 须为布尔值，收到 {accounts!r}"
+        raise RegistryError(msg)
+    return accounts
+
+
+def _check_provides_cloud_ops(raw: object, op_set: set[str]) -> None:
+    accounts = _validate_provides_cloud(raw)
+    _check_required_ops(
+        "cloud",
+        {"cloud.offload", "cloud.poll", "cloud.files", "cloud.link", "cloud.cleanup"},
+        op_set,
+    )
+    if accounts and "login" not in op_set:
+        msg = "provides.cloud.accounts 为 true 时，ops 必须包含 login"
+        raise RegistryError(msg)
+
+
 def _check_provides_postprocess_ops(raw: object, op_set: set[str]) -> None:
     _validate_provides_postprocess(raw)
     _check_required_ops("postprocess", {"postprocess.run"}, op_set)
@@ -1062,8 +1163,9 @@ def _parse_manifest_provides(manifest: Mapping[str, object], ops: Sequence[str])
         msg = f"plugin.json 的 provides 包含未知契约：{sorted(unknown)}"
         raise RegistryError(msg)
     op_set = set(ops)
+    permissions = {str(p) for p in as_list(manifest.get("permissions")) if isinstance(p, str)}
     if "claims" in provides_obj:
-        _validate_provides_claims(provides_obj["claims"])
+        _validate_provides_claims(provides_obj["claims"], permissions=permissions, op_set=op_set)
         _check_required_ops("claims", {"claims.resolve_url"}, op_set)
     if "storage" in provides_obj:
         _check_provides_storage_ops(provides_obj["storage"], op_set)
@@ -1075,7 +1177,96 @@ def _parse_manifest_provides(manifest: Mapping[str, object], ops: Sequence[str])
         _check_provides_torrent_ops(provides_obj["torrent"], op_set)
     if "postprocess" in provides_obj:
         _check_provides_postprocess_ops(provides_obj["postprocess"], op_set)
+    if "cloud" in provides_obj:
+        _check_provides_cloud_ops(provides_obj["cloud"], op_set)
     return provides_obj
+
+
+def is_quickjs_only_manifest(manifest: Mapping[str, object]) -> bool:
+    """判断清单是否声明为纯 QuickJS-NG 运行时插件。"""
+    raw_runtimes = manifest.get("runtimes")
+    if not isinstance(raw_runtimes, list):
+        return False
+    runtimes = [str(r) for r in cast("list[object]", raw_runtimes) if isinstance(r, str)]
+    return runtimes == ["quickjs"]
+
+
+def _validate_manifest_network(manifest: Mapping[str, object]) -> None:
+    if "network" not in manifest:
+        return
+    raw_net = manifest.get("network")
+    if not isinstance(raw_net, list):
+        msg = "plugin.json 的 network 须为域名字符串数组"
+        raise RegistryError(msg)
+    seen: set[str] = set()
+    for item in cast("list[object]", raw_net):
+        if not isinstance(item, str) or not is_valid_host_pattern(item):
+            msg = f"plugin.json 的 network 包含非法域名模式：{item!r}"
+            raise RegistryError(msg)
+        lowered = item.lower()
+        if lowered in seen:
+            msg = f"plugin.json 的 network 包含重复域名：{item}"
+            raise RegistryError(msg)
+        seen.add(lowered)
+
+
+def _parse_manifest_runtimes(manifest: Mapping[str, object]) -> list[str]:
+    raw_runtimes = manifest.get("runtimes")
+    if raw_runtimes is None:
+        return ["python"]
+    if not isinstance(raw_runtimes, list) or not raw_runtimes:
+        msg = "plugin.json 的 runtimes 须为非空字符串数组"
+        raise RegistryError(msg)
+    runtimes: list[str] = []
+    seen_rt: set[str] = set()
+    for raw_rt in cast("list[object]", raw_runtimes):
+        if not isinstance(raw_rt, str) or raw_rt not in ALLOWED_RUNTIMES:
+            msg = f"plugin.json 的 runtimes 仅支持 {sorted(ALLOWED_RUNTIMES)}，收到 {raw_rt!r}"
+            raise RegistryError(msg)
+        if raw_rt in seen_rt:
+            msg = f"plugin.json 的 runtimes 包含重复项：{raw_rt}"
+            raise RegistryError(msg)
+        seen_rt.add(raw_rt)
+        runtimes.append(raw_rt)
+    return runtimes
+
+
+def _validate_manifest_runtimes_and_entry(
+    manifest: Mapping[str, object],
+    protocol: int,
+    min_ver_str: str | None,
+) -> bool:
+    """校验 `runtimes`、`entry` 与 `network`，返回是否为纯 QuickJS-NG 插件。"""
+    runtimes = _parse_manifest_runtimes(manifest)
+    raw_entry = manifest.get("entry")
+    if not isinstance(raw_entry, str) or not raw_entry.strip():
+        msg = "plugin.json 缺少合法的 entry 字段"
+        raise RegistryError(msg)
+    if raw_entry.startswith("/") or "\\" in raw_entry or any(seg in {"", ".", ".."} for seg in raw_entry.split("/")):
+        msg = f"plugin.json 的 entry 路径不合法：{raw_entry!r}"
+        raise RegistryError(msg)
+
+    _validate_manifest_network(manifest)
+
+    quickjs_only = runtimes == ["quickjs"]
+    if quickjs_only:
+        if not raw_entry.lower().endswith(QUICKJS_ENTRY_SUFFIXES):
+            msg = f"QuickJS 插件入口文件 {raw_entry!r} 须以 .js 或 .mjs 结尾"
+            raise RegistryError(msg)
+        if protocol < PROTOCOL_V3:
+            msg = 'runtimes: ["quickjs"] 仅在 protocol >= 3 时可用'
+            raise RegistryError(msg)
+        if min_ver_str is None or parse_solen_version(min_ver_str) < MIN_QUICKJS_SOLEN_VERSION:
+            qjs_label = ".".join(str(x) for x in MIN_QUICKJS_SOLEN_VERSION)
+            msg = f"QuickJS 插件必须声明 min_solen_version 不低于 {qjs_label}"
+            raise RegistryError(msg)
+        if as_list(manifest.get("requires")) or manifest.get("follow"):
+            msg = "QuickJS 插件禁止声明 Python requires 或 follow 依赖"
+            raise RegistryError(msg)
+    elif not raw_entry.lower().endswith(".py"):
+        msg = f"Python 插件入口文件 {raw_entry!r} 须以 .py 结尾"
+        raise RegistryError(msg)
+    return quickjs_only
 
 
 def _check_min_version_floors(
@@ -1108,17 +1299,15 @@ def _check_min_version_floors(
         msg = f"声明 provides.postprocess 时 min_solen_version 不能低于 {pp_label}"
         raise RegistryError(msg)
     torrent_obj = as_dict(provides_obj.get("torrent"))
-    uses_torrent_v090 = (
-        torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj)
-    ) or "torrent.validate_instance" in ops
-    if uses_torrent_v090 and (
-        min_ver_str is None or parse_solen_version(min_ver_str) < MIN_TORRENT_INSTANCES_SOLEN_VERSION
-    ):
+    uses_v090 = (
+        (torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj))
+        or "torrent.validate_instance" in ops
+        or "cloud" in provides_obj
+        or any(op in V090_CLOUD_OPS for op in ops)
+    )
+    if uses_v090 and (min_ver_str is None or parse_solen_version(min_ver_str) < MIN_TORRENT_INSTANCES_SOLEN_VERSION):
         ti_label = ".".join(str(x) for x in MIN_TORRENT_INSTANCES_SOLEN_VERSION)
-        msg = (
-            f"声明 provides.torrent 的 search/instances 或 torrent.validate_instance 时 "
-            f"min_solen_version 不能低于 {ti_label}"
-        )
+        msg = f"声明 network / cloud / torrent(search/instances) 等 0.9.0 能力时 min_solen_version 不能低于 {ti_label}"
         raise RegistryError(msg)
 
 
@@ -1148,6 +1337,15 @@ def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str |
     ops = _parse_manifest_ops(manifest, protocol)
     _validate_v2_capability_matrix(ops, ui_info, session_info)
     provides_obj = _parse_manifest_provides(manifest, ops) if protocol >= PROTOCOL_V3 else {}
+    quickjs_only = _validate_manifest_runtimes_and_entry(manifest, protocol, min_ver_str)
+    has_network_key = "network" in manifest
+    if has_network_key and protocol < PROTOCOL_V3:
+        msg = "network 域名白名单仅在 protocol >= 3 时可用"
+        raise RegistryError(msg)
+    if has_network_key and (min_ver_str is None or parse_solen_version(min_ver_str) < MIN_QUICKJS_SOLEN_VERSION):
+        qjs_label = ".".join(str(x) for x in MIN_QUICKJS_SOLEN_VERSION)
+        msg = f"声明 network 域名白名单时 min_solen_version 不能低于 {qjs_label}"
+        raise RegistryError(msg)
     uses_i18n = manifest_uses_i18n(manifest)
     _check_min_version_floors(
         protocol,
@@ -1163,6 +1361,8 @@ def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str |
         and not has_ui_key
         and not has_session_key
         and not has_provides_key
+        and not has_network_key
+        and not quickjs_only
         and not uses_i18n
     )
     return protocol, min_ver_str, ui_info[0], legacy_compatible
@@ -1445,8 +1645,19 @@ def validate_plugin_source_tree(plugin_dir: Path) -> dict[str, object]:
     return manifest
 
 
+def _is_pe_binary(path: Path) -> bool:
+    dos_header_min = 64
+    with path.open("rb") as fh:
+        dos = fh.read(dos_header_min)
+        if len(dos) < dos_header_min or not dos.startswith(b"MZ"):
+            return False
+        pe_offset = int.from_bytes(dos[60:64], "little")
+        fh.seek(pe_offset)
+        return fh.read(4) == b"PE\x00\x00"
+
+
 def assert_no_binaries_or_symlinks(root: Path) -> None:
-    """拒绝目录中任何符号链接或原生可执行文件/动态库。"""
+    """拒绝目录中任何符号链接或原生可执行文件/动态库/Wasm 模块。"""
     if root.is_symlink():
         msg = f"插件目录不允许为符号链接：{root}"
         raise RegistryError(msg)
@@ -1465,7 +1676,7 @@ def assert_no_binaries_or_symlinks(root: Path) -> None:
         if any(head.startswith(magic) for magic in BINARY_MAGICS):
             msg = f"插件禁止自带原生二进制文件：{rel}"
             raise RegistryError(msg)
-        if head.startswith(b"MZ") and item.suffix.lower() not in {".txt", ".md", ".json", ".py"}:
+        if head.startswith(b"MZ") and _is_pe_binary(item):
             msg = f"插件禁止自带 PE 二进制文件：{rel}"
             raise RegistryError(msg)
 
@@ -1563,7 +1774,10 @@ def verify_and_pack_channel(
         site_dir = tmp_root / "site"
         shutil.copytree(plugin_dir, staged_dir)
 
-        _run_verify_lock(staged_dir, channel, site_dir, runtime)
+        if is_quickjs_only_manifest(manifest):
+            _verify_ts_bundle_consistency(staged_dir, manifest)
+        else:
+            _run_verify_lock(staged_dir, channel, site_dir, runtime)
         _run_build_if_declared(staged_dir, manifest, site_dir, runtime)
         _rewrite_manifest_version(staged_dir, published_version)
         assert_no_binaries_or_symlinks(staged_dir)
@@ -1678,6 +1892,29 @@ def _make_built_channel(inp: _PackBuildInput) -> BuiltChannel:
         author=str(raw_author) if isinstance(raw_author, str) else None,
         provides=as_dict(manifest.get("provides")) or {},
     )
+
+
+def _verify_ts_bundle_consistency(staged_dir: Path, manifest: Mapping[str, object]) -> None:
+    src_entry = staged_dir / "src" / "index.ts"
+    if not src_entry.is_file():
+        return
+    repo_root = Path(__file__).resolve().parent.parent
+    cli_script = repo_root / "packages/plugin-sdk/bin/solen-plugin-build.mjs"
+    dist_cli = repo_root / "packages/plugin-sdk/dist/cli.js"
+    node_bin = shutil.which("node")
+    if not (cli_script.is_file() and dist_cli.is_file() and node_bin):
+        return
+    out_entry = staged_dir / str(manifest.get("entry") or "main.js")
+    completed = subprocess.run(
+        [node_bin, str(cli_script), "check", "--entry", str(src_entry), "--out", str(out_entry)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        msg = f"TypeScript 源码与打包产物 {out_entry.name} 不一致：\n{detail}"
+        raise RegistryError(msg)
 
 
 def _run_verify_lock(staged_dir: Path, channel: str, site_dir: Path, runtime: RuntimeEnv) -> None:
@@ -1896,6 +2133,21 @@ def _run_plugin_check(
     runtime: RuntimeEnv,
     manifest: Mapping[str, object],
 ) -> dict[str, object]:
+    if is_quickjs_only_manifest(manifest):
+        if runtime.quickjs is None or not runtime.quickjs.is_file():
+            msg = f"校验 QuickJS 插件 {manifest.get('id')} 需要可用的 QuickJS-NG 二进制"
+            raise RegistryError(msg)
+        try:
+            return run_quickjs_plugin_check(
+                target_dir,
+                runtime.quickjs,
+                manifest,
+                max_ask=DEFAULT_MAX_ASK,
+            )
+        except QjsCheckError as err:
+            msg = f"QuickJS 协议校验未通过（{manifest.get('id')}）：{err}"
+            raise RegistryError(msg) from err
+
     cmd = [
         str(runtime.plugin_check),
         str(target_dir),

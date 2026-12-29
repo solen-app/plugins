@@ -73,6 +73,14 @@ jobs:
         with:
           working-directory: solen-core
 
+      - name: 配置 Node.js 22（@solen/plugin-sdk 检查与单文件构建）
+        if: runner.os == 'Linux' && hashFiles('repo/packages/plugin-sdk/package-lock.json') != ''
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: repo/packages/plugin-sdk/package-lock.json
+
       - name: 缓存随应用带的 CPython 与 QuickJS-NG
         id: runtime-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

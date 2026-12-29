@@ -1,0 +1,46 @@
+{
+  "name": "@solen/plugin-sdk",
+  "version": "0.1.0",
+  "description": "Solen QuickJS-NG 插件协议第 3 版 TypeScript SDK 与单文件构建工具",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
+    },
+    "./bundler": {
+      "types": "./dist/bundler.d.ts",
+      "import": "./dist/bundler.js"
+    }
+  },
+  "bin": {
+    "solen-plugin-build": "./bin/solen-plugin-build.mjs"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md"
+  ],
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.runtime.json --noEmit",
+    "build": "tsc",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -31,4 +31,9 @@ check "压掉了警告" git grep --untracked -nE \
   -e '(mark|warnings)\.(filterwarnings|simplefilter)[[:space:]]*\(' -- \
   'scripts/*.py' 'tests/*.py' 'plugins/*.py'
 
+check "在 TypeScript/JS 中用了注释压制检查" git grep --untracked -niE \
+  -e '@ts-(ignore|expect-error|nocheck)' \
+  -e 'eslint-disable' -- \
+  'packages/*.ts' 'packages/*.mjs' 'examples/*.ts'
+
 exit "$found"

@@ -1,0 +1,18 @@
+[
+  {
+    "url": "https://demo-media.example/work/solen-001",
+    "expect": "claim"
+  },
+  {
+    "url": "https://sub.demo-media.example/direct/clip-42",
+    "expect": "claim"
+  },
+  {
+    "url": "https://demo-media.example/about",
+    "expect": "none"
+  },
+  {
+    "url": "https://unrelated.example.invalid/work/solen-001",
+    "expect": "none"
+  }
+]

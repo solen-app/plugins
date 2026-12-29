@@ -1,0 +1,79 @@
+{
+  "protocol": 3,
+  "id": "ts-multi-instance",
+  "min_solen_version": "0.9.0",
+  "name": "TypeScript 多源示例",
+  "name_i18n": {
+    "zh-Hant": "TypeScript 多源範例",
+    "en": "TypeScript Multi-Instance Demo"
+  },
+  "badge": "TS",
+  "version": "0.1.0",
+  "description": "演示使用 @solen/plugin-sdk 与 QuickJS-NG 编写协议第 3 版多源实例、探活、搜索、浏览与解析插件（仅作教学示例）",
+  "description_i18n": {
+    "zh-Hant": "示範使用 @solen/plugin-sdk 與 QuickJS-NG 編寫協議第 3 版多源實例、探活、搜尋、瀏覽與解析外掛（僅作教學範例）",
+    "en": "Educational QuickJS-NG protocol v3 plugin showcasing @solen/plugin-sdk multi-instance validation, search, browse, detail, and resolve"
+  },
+  "author": "solen",
+  "entry": "main.js",
+  "ops": [
+    "claims.resolve_url",
+    "video.categories",
+    "video.search",
+    "video.browse",
+    "video.detail",
+    "video.resolve",
+    "video.validate_instance"
+  ],
+  "runtimes": ["quickjs"],
+  "network": ["api.demo-media.example", "*.demo-media.example"],
+  "permissions": [],
+  "provides": {
+    "claims": {
+      "version": 1,
+      "hosts": ["demo-media.example", "*.demo-media.example"],
+      "patterns": [
+        "^https://(?:[a-z0-9-]+\\.)*demo-media\\.example/(?:work|direct)/[a-zA-Z0-9_-]+"
+      ]
+    },
+    "video": {
+      "version": 1,
+      "search": true,
+      "browse": true,
+      "instances": {
+        "import": "lines",
+        "fields": [
+          {
+            "type": "text",
+            "key": "api",
+            "label": "接口地址",
+            "label_i18n": {
+              "zh-Hant": "介面位址",
+              "en": "API endpoint"
+            },
+            "placeholder": "https://api.demo-media.example/v1",
+            "required": true
+          },
+          {
+            "type": "text",
+            "key": "name",
+            "label": "来源名称",
+            "label_i18n": {
+              "zh-Hant": "來源名稱",
+              "en": "Source name"
+            }
+          },
+          {
+            "type": "toggle",
+            "key": "adult",
+            "label": "成人内容",
+            "label_i18n": {
+              "zh-Hant": "成人內容",
+              "en": "Adult content"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

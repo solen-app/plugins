@@ -16,7 +16,7 @@
 | [**AI 媒体工作流连接器**](plugins/ai-workflow/README.md) | `ai-workflow` | 协议 3（`provides.postprocess`，`>= 0.8.1`） | 纯协议轻量后处理桥接（零模型权重依赖），连接本机/局域网自建 ComfyUI 工作流与 OpenAI 兼容 Whisper 语音转 `.srt` 字幕接口，严格只读源件并输出至临时沙盒 |
 | [**Torznab 协议连接器**](plugins/torznab/README.md) | `torznab` | 协议 3（`provides.torrent`，`>= 0.9.0`） | 100% 零内置第三方站点的纯标准库 Torznab XML 连接器，对接用户自建 Prowlarr / Jackett / Bitmagnet 实例，支持 `?t=caps` 探活、防 XXE 解析与 Base32/Hex `infohash` 规范化 |
 
-- [**示例插件**](examples/example/README.md) 位于 `examples/` 目录，面向开发者演示网址认领、媒体解析与断点续传（参与 CI 沙盒校验，不进入公开索引）。
+- [**Python 示例插件**](examples/example/README.md) 与 [**TypeScript 多源示例插件**](examples/ts-multi-instance/README.md) 位于 `examples/` 目录，分别演示 Python 协议第 1 版与 QuickJS-NG / `@solen/plugin-sdk` 协议第 3 版多源实例开发（参与 CI 沙盒与真实 QuickJS-NG 校验，绝不进入公开索引）。
 
 ## 收录范围与合规边界
 
@@ -29,7 +29,27 @@
 - **`provides.claims`**：声明式网址认领与粘贴解析，返回下载项或带类型容器引用；
 - **`provides.storage`**：接入原生「浏览」工作台的文件与频道存储源（支持游标分批整目录下载与账号隔离 `cache://` 缩略图）；
 - **`provides.generic`**：接入原生「浏览」与 `⌘K` 统一搜索的结构化列表、筛选与账户列表；
-- **`provides.postprocess`**（宿主 `>= 0.8.1`）：向「媒体处理」工作台注册沙盒成品后处理步骤（单输入文件只读保护、专属 `.solen-pp-tmp-*` 临时输出、不占下载并发名额且永不覆盖原文件）。
+- **`provides.postprocess`**（宿主 `>= 0.8.1`）：向「媒体处理」工作台注册沙盒成品后处理步骤（单输入文件只读保护、专属 `.solen-pp-tmp-*` 临时输出、不占下载并发名额且永不覆盖原文件）；
+- **`provides.video` / `provides.torrent` / `provides.cloud` 与 QuickJS-NG 运行时**（宿主 `>= 0.9.0`）：支持多源实例（`instances` + `validate_instance` 健康探活）、`runtimes: ["quickjs"]`、受控 `globalThis.host`（`http` / `crypto` / `kv`）与 `network` 域名白名单。
+
+### `@solen/plugin-sdk`（TypeScript SDK 与单文件构建模板）
+
+本仓库在 [`packages/plugin-sdk/`](packages/plugin-sdk/README.md) 提供零原生依赖的协议第 3 版 TypeScript SDK、离线协议测试驱动器（`createTestHarness`）与基于 `esbuild` 的单文件确定性打包工具 `solen-plugin-build`：
+
+```bash
+# 初始化 QuickJS-NG TypeScript 插件模板
+uv run python scripts/plugin_dev.py init my-source --runtime quickjs --dir examples --host api.example.com
+
+# 单文件打包（target: es2023，零外部依赖，可直接被 QuickJS-NG 0.18.0 加载）
+node packages/plugin-sdk/bin/solen-plugin-build.mjs build \
+  --entry examples/ts-multi-instance/src/index.ts \
+  --out examples/ts-multi-instance/main.js
+
+# 核验构建产物确定性一致
+node packages/plugin-sdk/bin/solen-plugin-build.mjs check \
+  --entry examples/ts-multi-instance/src/index.ts \
+  --out examples/ts-multi-instance/main.js
+```
 
 `index-v2.json` 按 `(protocol, min_solen_version, ui_version)` 兼容基线为每条渠道保留多版历史包：升级到协议第 3 版的插件仍可让旧版 Solen 自动获取其兼容的最新协议第 1 / 2 版发布包。
 
