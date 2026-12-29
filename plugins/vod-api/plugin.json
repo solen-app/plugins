@@ -1,0 +1,96 @@
+{
+  "protocol": 3,
+  "id": "vod-api",
+  "min_solen_version": "0.9.0",
+  "name": "通用影视接口",
+  "badge": "VOD",
+  "icon": "icon.png",
+  "name_i18n": {
+    "zh-Hans": "通用影视接口",
+    "zh-Hant": "通用影視介面",
+    "en": "Generic Video Catalog API"
+  },
+  "version": "0.1.0",
+  "description": "纯标准库零内置站点的通用视频目录协议连接器，支持标准 JSON 与 XML 双格式、一二级分类映射、分页浏览、跨源搜索与直链线路优选。",
+  "description_i18n": {
+    "zh-Hans": "纯标准库零内置站点的通用视频目录协议连接器，支持标准 JSON 与 XML 双格式、一二级分类映射、分页浏览、跨源搜索与直链线路优选。",
+    "zh-Hant": "純標準函式庫零內建站點的通用視訊目錄協定連接器，支援標準 JSON 與 XML 雙格式、一二級分類映射、分頁瀏覽、跨源搜尋與直連線路優選。",
+    "en": "Pure-stdlib generic video catalog protocol connector with zero built-in sites, supporting JSON/XML auto-detection, category mapping, pagination, search, and direct stream line prioritization."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": [
+    "video.categories",
+    "video.search",
+    "video.browse",
+    "video.detail",
+    "video.resolve",
+    "video.validate_instance"
+  ],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "stateless"
+  },
+  "provides": {
+    "video": {
+      "version": 1,
+      "search": true,
+      "browse": true,
+      "instances": {
+        "import": "lines",
+        "fields": [
+          {
+            "type": "text",
+            "key": "api",
+            "required": true,
+            "label": "接口地址",
+            "label_i18n": {
+              "zh-Hans": "接口地址",
+              "zh-Hant": "介面位址",
+              "en": "API Endpoint URL"
+            },
+            "placeholder": "https://catalog.example/vod",
+            "placeholder_i18n": {
+              "zh-Hans": "https://catalog.example/vod",
+              "zh-Hant": "https://catalog.example/vod",
+              "en": "https://catalog.example/vod"
+            }
+          },
+          {
+            "type": "text",
+            "key": "name",
+            "label": "片源名称（可选）",
+            "label_i18n": {
+              "zh-Hans": "片源名称（可选）",
+              "zh-Hant": "片源名稱（可選）",
+              "en": "Source Name (Optional)"
+            }
+          },
+          {
+            "type": "password",
+            "key": "api_key",
+            "label": "访问令牌 / Key（可选）",
+            "label_i18n": {
+              "zh-Hans": "访问令牌 / Key（可选）",
+              "zh-Hant": "存取權杖 / Key（可選）",
+              "en": "API Token / Key (Optional)"
+            }
+          },
+          {
+            "type": "toggle",
+            "key": "adult",
+            "label": "包含成人内容（默认隐藏）",
+            "label_i18n": {
+              "zh-Hans": "包含成人内容（默认隐藏）",
+              "zh-Hant": "包含成人內容（預設隱藏）",
+              "en": "Adult Content (Hidden by default)"
+            }
+          }
+        ]
+      }
+    }
+  }
+}
