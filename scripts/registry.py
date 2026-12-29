@@ -759,6 +759,9 @@ def _build_v2_release_record(
     provides = built.provides or (as_dict(manifest.get("provides")) or {})
     if provides:
         record["provides"] = provides
+    network = [str(h) for h in as_list(manifest.get("network")) if isinstance(h, str)]
+    if network:
+        record["network"] = network
     return record
 
 

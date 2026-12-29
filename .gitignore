@@ -9,3 +9,7 @@ __pycache__/
 # 构建与打包产物目录
 dist/
 build/
+
+# Node.js / TypeScript SDK 依赖与编译产物
+node_modules/
+packages/plugin-sdk/dist/

@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "noEmit": true
+  },
+  "include": [
+    "src/abort.ts",
+    "src/errors.ts",
+    "src/index.ts",
+    "src/json.ts",
+    "src/runtime.ts",
+    "src/testing.ts",
+    "src/types.ts",
+    "src/ui.ts"
+  ]
+}

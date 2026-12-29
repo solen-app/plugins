@@ -32,12 +32,14 @@ from plugin_ui_preview import (
     render_view_terminal,
     validate_ui_view,
 )
+from qjs_check import QjsCheckError, QjsPluginSession, find_quickjs_binary
 from registry_pack import (
     RegistryError,
     as_dict,
     as_list,
     assert_no_binaries_or_symlinks,
     build_deterministic_zip_bytes,
+    is_quickjs_only_manifest,
     load_manifest,
     validate_manifest_compat,
     validate_plugin_source_tree,
@@ -69,10 +71,11 @@ class ScaffoldOptions:
     host: str
     author: str = "solen-community"
     with_login: bool = False
+    runtime: str = "python"
 
 
 def scaffold_plugin(opts: ScaffoldOptions) -> Path:
-    """在目标目录生成符合协议第 2 版与 `ui.version = 2` 的三语最小可运行插件骨架。"""
+    """在目标目录生成符合三语规范的最小可运行插件骨架（支持 Python 与 QuickJS-NG TypeScript）。"""
     if not PLUGIN_ID_RE.match(opts.plugin_id):
         msg = f"插件编号 {opts.plugin_id!r} 不合法（须匹配 ^[a-z0-9][a-z0-9-]{{0,31}}$）"
         raise DevToolsError(msg)
@@ -84,6 +87,11 @@ def scaffold_plugin(opts: ScaffoldOptions) -> Path:
     plugin_dir = opts.target_dir / opts.plugin_id
     if plugin_dir.exists() and any(plugin_dir.iterdir()):
         msg = f"目标目录已存在且非空：{plugin_dir}"
+        raise DevToolsError(msg)
+    if opts.runtime == "quickjs":
+        return _scaffold_quickjs_plugin(opts, plugin_dir, host)
+    if opts.runtime != "python":
+        msg = f"不支持的脚手架运行时：{opts.runtime!r}（仅支持 python / quickjs）"
         raise DevToolsError(msg)
     plugin_dir.mkdir(parents=True, exist_ok=True)
 
@@ -171,6 +179,46 @@ def scaffold_plugin(opts: ScaffoldOptions) -> Path:
         encoding="utf-8",
     )
     return plugin_dir
+
+
+def _scaffold_quickjs_plugin(opts: ScaffoldOptions, plugin_dir: Path, host: str) -> Path:
+    """通过 `@solen/plugin-sdk` 生成协议第 3 版 QuickJS-NG TypeScript 插件模板并打包 `main.js`。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    cli_script = repo_root / "packages/plugin-sdk/bin/solen-plugin-build.mjs"
+    dist_cli = repo_root / "packages/plugin-sdk/dist/cli.js"
+    node_bin = shutil.which("node")
+    if cli_script.is_file() and dist_cli.is_file() and node_bin is not None:
+        completed = subprocess.run(
+            [
+                node_bin,
+                str(cli_script),
+                "init",
+                opts.plugin_id,
+                "--dir",
+                str(opts.target_dir),
+                "--host",
+                host,
+                "--name",
+                opts.name_zh,
+                "--name-zh-hant",
+                opts.name_zh_hant,
+                "--name-en",
+                opts.name_en,
+                "--author",
+                opts.author,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.strip() or completed.stdout.strip()
+            msg = f"初始化 TypeScript 插件模板失败：{detail}"
+            raise DevToolsError(msg)
+        return plugin_dir
+
+    msg = "未找到已编译的 @solen/plugin-sdk CLI，请先在 packages/plugin-sdk 下运行 npm run build"
+    raise DevToolsError(msg)
 
 
 def _render_main_py(plugin_id: str, host: str, *, with_login: bool) -> str:
@@ -448,6 +496,7 @@ class IsolatedPluginProcess:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._next_id = 1
         self._proc: subprocess.Popen[str] | None = None
+        self._qjs_session: QjsPluginSession | None = None
         self._stderr_chunks: list[str] = []
         self._stderr_bytes = 0
         self._stderr_thread: threading.Thread | None = None
@@ -479,6 +528,8 @@ class IsolatedPluginProcess:
         try:
             manifest = load_manifest(self.plugin_dir)
             protocol, _, ui_version, _ = validate_manifest_compat(manifest)
+            if is_quickjs_only_manifest(manifest):
+                return self._start_quickjs(manifest)
             entry_path = self._resolve_entry_path(manifest)
 
             env = {
@@ -553,8 +604,50 @@ class IsolatedPluginProcess:
         self.hello_ack = ok_body
         return ok_body
 
+    def _start_quickjs(self, manifest: Mapping[str, object]) -> dict[str, object]:
+        qjs_bin = find_quickjs_binary()
+        if qjs_bin is None:
+            msg = "未找到 QuickJS-NG 可执行文件，请设置 SOLEN_QJS_BIN 或 SOLEN_CORE_DIR"
+            raise DevToolsError(msg)
+        network = [str(h) for h in as_list(manifest.get("network")) if isinstance(h, str)]
+        session = QjsPluginSession(
+            self.plugin_dir,
+            qjs_bin=qjs_bin,
+            entry_rel=str(manifest["entry"]),
+            network_allowlist=network,
+        )
+        self._qjs_session = session
+        try:
+            session.start()
+            hello_res = session.hello()
+        except QjsCheckError as err:
+            raise DevToolsError(str(err)) from err
+        self._record_log("tx", {"id": 0, "op": "hello", "protocol": 3})
+        if hello_res.ok is None:
+            msg = f"QuickJS 插件 hello 握手失败：{redact_log_text(json.dumps(hello_res.error, ensure_ascii=False))}"
+            raise DevToolsError(msg)
+        self._record_log("rx", {"id": 0, "ok": hello_res.ok})
+        self.hello_ack = hello_res.ok
+        return hello_res.ok
+
     def request(self, payload: Mapping[str, object]) -> dict[str, object]:
         """发送单条业务协议请求并返回终态响应（自动记录脱敏日志）。"""
+        if self._qjs_session is not None:
+            req = dict(payload)
+            req_id = self._next_id
+            self._next_id += 1
+            self._record_log("tx", {**req, "id": req_id})
+            try:
+                res = self._qjs_session.request(req, req_id=req_id)
+            except QjsCheckError as err:
+                raise DevToolsError(str(err)) from err
+            wire: dict[str, object] = {"id": res.req_id}
+            if res.ok is not None:
+                wire["ok"] = res.ok
+            if res.error is not None:
+                wire["error"] = res.error
+            self._record_log("rx", wire)
+            return wire
         req = dict(payload)
         req["id"] = self._next_id
         self._next_id += 1
@@ -625,6 +718,10 @@ class IsolatedPluginProcess:
 
     def stop(self) -> None:
         """优雅发送 `shutdown` 并在超时后终止进程组、关闭全部管道并清理隔离临时目录。"""
+        qjs_session = self._qjs_session
+        self._qjs_session = None
+        if qjs_session is not None:
+            qjs_session.shutdown_and_close()
         proc = self._proc
         self._proc = None
         try:
@@ -632,12 +729,13 @@ class IsolatedPluginProcess:
                 try:
                     self._terminate_proc(proc)
                 finally:
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
                     if self._stderr_thread is not None:
                         self._stderr_thread.join(timeout=1.0)
                         self._stderr_thread = None
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            with contextlib.suppress(OSError):
+                                pipe.close()
         finally:
             self._tmp.cleanup()
 
@@ -1007,6 +1105,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             host=args.host,
             author=args.author,
             with_login=bool(args.with_login),
+            runtime=str(args.runtime),
         )
     )
     sys.stdout.write(f"已初始化插件脚手架：{created}\n")
@@ -1099,6 +1198,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_init.add_argument("--name-en", default=None, help="英文显示名称")
     p_init.add_argument("--author", default="solen-community", help="作者标识")
     p_init.add_argument("--with-login", action="store_true", help="同时生成原生 login/logout 账号会话模板")
+    p_init.add_argument(
+        "--runtime",
+        default="python",
+        choices=["python", "quickjs"],
+        help="插件运行时模板（python 或 quickjs TypeScript SDK）",
+    )
 
     p_prev = sub.add_parser("preview", help="校验并预览插件原生 ui.version=1/2 声明式视图")
     p_prev.add_argument("plugin_dir", nargs="?", default=".", help="本地插件目录")
