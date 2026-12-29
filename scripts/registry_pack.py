@@ -746,6 +746,9 @@ def _validate_single_instance_field(raw_field: object, seen_keys: set[str], pref
     if not isinstance(label, str) or not label.strip() or any(unicodedata.category(ch) == "Cc" for ch in label):
         msg = f"{prefix}.fields[{fkey}].label 不能为空或含控制字符"
         raise RegistryError(msg)
+    if "required" in field_obj and not isinstance(field_obj["required"], bool):
+        msg = f"{prefix}.fields[{fkey}].required 须为布尔值"
+        raise RegistryError(msg)
 
 
 def _validate_instances_spec(raw: object, prefix: str) -> None:

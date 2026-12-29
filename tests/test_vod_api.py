@@ -1,0 +1,913 @@
+"""通用影视接口（`vod-api`）零内置站点协议连接器离线单测、双格式解析、SSRF 与安全回归测试。"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import queue
+import threading
+import urllib.parse
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from plugin_loader import load_plugin_module
+from plugin_review import review_plugin_dir
+from registry import PublishOptions, build_and_publish_index
+from registry_minisign import HostCompatProfile, select_compatible_release
+from registry_pack import (
+    BuiltChannel,
+    RegistryError,
+    as_dict,
+    as_list,
+    build_deterministic_zip_bytes,
+    compute_wheels_summary,
+    validate_manifest_compat,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
+    import solen_plugin
+
+vod_mod: Any = load_plugin_module("vod-api", "main")
+vod_parser: Any = load_plugin_module("vod-api", "vod_parser")
+vod_http: Any = load_plugin_module("vod-api", "vod_http")
+
+EXPECTED_PROTOCOL_V3 = 3
+EXPECTED_MIN_CATEGORIES = 6
+EXPECTED_ADULT_CATEGORIES = 7
+EXPECTED_DETAIL_LINES = 2
+EXPECTED_EPISODES_COUNT = 2
+EXPECTED_YEAR_2026 = 2026
+EXPECTED_YEAR_2025 = 2025
+EXPECTED_EPISODES_TOTAL = 24
+EXPECTED_MAX_EP_ID_BYTES = 256
+SHUTDOWN_REQ_ID = 9999
+TEST_API_KEY = "vod-secret-token-xyz987"
+LONG_STREAM_URL = (
+    "https://cdn.example.org/hls/2026/ultra-long-signed-path/"
+    + "segment-signature-" * 14
+    + "index.m3u8?exp=1893456000&sig=abcdef0123456789"
+)
+
+
+def _obj(value: object) -> dict[str, object]:
+    return as_dict(value) or {}
+
+
+def _items(value: object) -> list[dict[str, object]]:
+    return [_obj(item) for item in as_list(value)]
+
+
+class _PipeSession:
+    def __init__(self, app: solen_plugin.Plugin) -> None:
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        self._req_r = os.fdopen(in_r, "r", encoding="utf-8", buffering=1)
+        self._req_w = os.fdopen(in_w, "w", encoding="utf-8", buffering=1)
+        self._rep_r = os.fdopen(out_r, "r", encoding="utf-8", buffering=1)
+        self._rep_w = os.fdopen(out_w, "w", encoding="utf-8", buffering=1)
+        self._messages: queue.Queue[dict[str, object] | None] = queue.Queue()
+        self._t_srv = threading.Thread(target=self._serve, args=(app,), daemon=True)
+        self._t_rd = threading.Thread(target=self._read, daemon=True)
+        self._t_srv.start()
+        self._t_rd.start()
+
+    def _serve(self, app: solen_plugin.Plugin) -> None:
+        try:
+            app.serve_streams(self._req_r, self._rep_w, exit_on_abort=False)
+        finally:
+            self._rep_w.close()
+            self._req_r.close()
+
+    def _read(self) -> None:
+        try:
+            for line in self._rep_r:
+                if line.strip():
+                    self._messages.put(_obj(json.loads(line)))
+        finally:
+            self._messages.put(None)
+            self._rep_r.close()
+
+    def call(self, frame: Mapping[str, object]) -> dict[str, object]:
+        self._req_w.write(json.dumps(dict(frame), ensure_ascii=True) + "\n")
+        self._req_w.flush()
+        target_id = frame["id"]
+        while True:
+            msg = self._messages.get(timeout=10.0)
+            assert msg is not None, "vod-api 插件响应管道意外关闭"
+            if msg.get("id") == target_id and ("ok" in msg or "error" in msg):
+                return msg
+
+    def close(self) -> None:
+        if not self._req_w.closed:
+            self._req_w.close()
+        self._t_srv.join(timeout=3.0)
+        self._t_rd.join(timeout=3.0)
+
+
+def test_manifest_compliance_xxe_and_parser_guards() -> None:
+    plugin_dir = Path(vod_mod.MANIFEST_PATH).parent
+    manifest = _obj(json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8")))
+    assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.9.0", None, False)
+    assert manifest["id"] == "vod-api"
+    assert manifest["badge"] == "VOD"
+    assert manifest["icon"] == "icon.png"
+    assert manifest["min_solen_version"] == "0.9.0"
+    assert manifest["ops"] == [
+        "video.categories",
+        "video.search",
+        "video.browse",
+        "video.detail",
+        "video.resolve",
+        "video.validate_instance",
+    ]
+    video_spec = _obj(_obj(manifest["provides"])["video"])
+    assert video_spec["search"] is True
+    assert video_spec["browse"] is True
+    inst_spec = _obj(video_spec["instances"])
+    assert inst_spec["import"] == "lines"
+    field_keys = [str(_obj(f)["key"]) for f in as_list(inst_spec["fields"])]
+    assert field_keys == ["api", "name", "api_key", "adult"]
+
+    # 自动化安全与零内置站点合规审查零 error/high
+    findings = review_plugin_dir(plugin_dir)
+    severe = [f for f in findings if f.severity in {"error", "high"}]
+    assert severe == [], f"vod-api 审查发现高危或错误项：{severe}"
+
+    # XXE 与 Billion Laughs / 超深嵌套 XML 防护
+    xxe_payloads = [
+        b'<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><rss/>',
+        b'<?xml version="1.0"?><!ENTITY lol "lol"><rss><list/></rss>',
+    ]
+    for payload in xxe_payloads:
+        with pytest.raises(vod_parser.solen_plugin.PluginError) as exc_info:
+            vod_parser.parse_catalog_response(payload)
+        assert exc_info.value.kind == "other"
+        assert "DOCTYPE" in exc_info.value.detail
+
+    deep_xml = (b"<rss>" * 70) + (b"</rss>" * 70)
+    with pytest.raises(vod_parser.solen_plugin.PluginError, match="嵌套深度"):
+        vod_parser.parse_catalog_response(deep_xml)
+
+    # 海报仅接受无凭据 https://，其余安全过滤为 None
+    assert vod_parser.normalize_poster_url("https://cdn.example/p.jpg") == "https://cdn.example/p.jpg"
+    assert vod_parser.normalize_poster_url("//cdn.example/p.jpg") == "https://cdn.example/p.jpg"
+    assert (
+        vod_parser.normalize_poster_url("/img/poster.jpg", base_url="https://catalog.example/vod")
+        == "https://catalog.example/img/poster.jpg"
+    )
+    assert vod_parser.normalize_poster_url("http://insecure.example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://user:pass@cdn.example/p.jpg") is None
+
+    # HTML 简介清洗
+    cleaned = vod_parser.clean_html_summary("<p>第一段&amp;剧情</p><script>alert(1)</script><br/><div>第二段</div>")
+    assert cleaned == "第一段&剧情\n第二段"
+
+    # SSRF 非公网与危险协议拦截
+    assert vod_http.validate_stream_url("https://cdn.example.org/hls/index.m3u8") == (
+        "https://cdn.example.org/hls/index.m3u8"
+    )
+    for bad_url in (
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://cdn.example/video.mp4",
+        "https://user:pass@cdn.example/index.m3u8",
+        "http://127.0.0.1:8080/internal.m3u8",
+        "http://169.254.169.254/latest/meta-data/index.m3u8",
+        "http://192.168.1.10/stream.m3u8",
+        "http://10.0.0.2/stream.m3u8",
+        "http://[::1]/stream.m3u8",
+        "http://[::ffff:127.0.0.1]/stream.m3u8",
+        "http://metadata.google.internal/a.m3u8",
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError):
+            vod_http.validate_stream_url(bad_url, allowed_local_host="catalog.example")
+
+    # 自建本地实例同主机流允许播放，但云元数据永不允许
+    assert (
+        vod_http.validate_stream_url("http://127.0.0.1:9000/live.m3u8", allowed_local_host="127.0.0.1")
+        == "http://127.0.0.1:9000/live.m3u8"
+    )
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url("http://169.254.169.254/a.m3u8", allowed_local_host="169.254.169.254")
+
+
+def _json_list_payload() -> dict[str, object]:
+    return {
+        "code": 1,
+        "msg": "ok",
+        "site_name": "示例开放片库",
+        "page": 1,
+        "pagecount": 2,
+        "limit": 2,
+        "total": 3,
+        "class": [
+            {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+            {"type_id": 6, "type_pid": 1, "type_name": "科幻片"},
+            {"type_id": 2, "type_pid": 0, "type_name": "连续剧"},
+            {"type_id": 13, "type_pid": 2, "type_name": "国产剧"},
+            {"type_id": 4, "type_pid": 0, "type_name": "动漫"},
+            {"type_id": 5, "type_pid": 0, "type_name": "纪录片"},
+            {"type_id": 99, "type_pid": 0, "type_name": "伦理片"},
+        ],
+        "list": [{"vod_id": 101, "vod_name": "星际漫游", "type_id": 6, "type_name": "科幻片"}],
+    }
+
+
+def _json_search_payload(pg: int) -> dict[str, object]:
+    return {
+        "code": 1,
+        "page": pg,
+        "pagecount": 1,
+        "total": 2,
+        "limit": 20,
+        "list": [
+            {
+                "vod_id": 101,
+                "vod_name": "星际漫游",
+                "type_id": 6,
+                "type_name": "科幻片",
+                "vod_year": "2026",
+                "vod_area": "中国大陆",
+                "vod_lang": "国语",
+                "vod_pic": "https://cdn.example/posters/101.jpg",
+                "vod_remarks": "HD中字",
+                "vod_douban_score": "8.9",
+                "vod_score": "7.1",
+                "vod_douban_id": 36123456,
+                "vod_blurb": "<p>跨星系探索<b>纪实</b></p>",
+                "vod_sub": "IMDb tt1234567",
+            },
+            {
+                "vod_id": 999,
+                "vod_name": "隐藏成人条目",
+                "type_id": 99,
+                "type_name": "伦理片",
+                "vod_year": "2026",
+            },
+        ],
+    }
+
+
+def _json_browse_payload(pg: int, tid: str) -> dict[str, object]:
+    if pg == 1:
+        return {
+            "code": 1,
+            "page": 1,
+            "pagecount": 2,
+            "total": 3,
+            "limit": 2,
+            "list": [
+                {
+                    "vod_id": 101,
+                    "vod_name": "星际漫游",
+                    "type_id": 6,
+                    "type_name": "科幻片" if tid in {"", "1", "6"} else "电影",
+                    "vod_year": "2026",
+                    "vod_area": "美国",
+                    "vod_lang": "英语",
+                    "vod_pic": "https://cdn.example/posters/101.jpg",
+                    "vod_remarks": "4K中字",
+                    "vod_douban_score": "0.0",
+                    "vod_score": "8.4",
+                    "vod_douban_id": 0,
+                    "vod_content": "<p>硬科幻&nbsp;史诗</p>",
+                },
+                {
+                    "vod_id": 102,
+                    "vod_name": "深海回声",
+                    "type_id": 13,
+                    "type_name": "国产剧",
+                    "vod_year": "2025",
+                    "vod_area": "中国大陆",
+                    "vod_pic": "http://insecure.example/ignored.jpg",
+                    "vod_remarks": "全24集",
+                    "vod_douban_score": "0.0",
+                    "vod_score": "0.0",
+                },
+            ],
+        }
+    return {
+        "code": 1,
+        "page": 2,
+        "pagecount": 2,
+        "total": 3,
+        "limit": 2,
+        "list": [
+            {
+                "vod_id": 103,
+                "vod_name": "极地观测站",
+                "type_id": 5,
+                "type_name": "纪录片",
+                "vod_year": "2026",
+                "vod_pic": "https://cdn.example/posters/103.jpg",
+            }
+        ],
+    }
+
+
+def _json_detail_payload(ids: str) -> dict[str, object]:
+    if ids == "200":
+        return {
+            "code": 1,
+            "list": [
+                {
+                    "vod_id": 200,
+                    "vod_name": "超长直链测试片",
+                    "type_id": 6,
+                    "type_name": "科幻片",
+                    "vod_play_from": "longm3u8",
+                    "vod_play_url": f"正片${LONG_STREAM_URL}",
+                }
+            ],
+        }
+    return {
+        "code": 1,
+        "list": [
+            {
+                "vod_id": 101,
+                "vod_name": "星际漫游",
+                "type_id": 6,
+                "type_name": "科幻片",
+                "vod_year": "2026",
+                "vod_area": "美国",
+                "vod_lang": "英语",
+                "vod_pic": "https://cdn.example/posters/101.jpg",
+                "vod_remarks": "更新至2集",
+                "vod_douban_score": "8.9",
+                "vod_douban_id": 36123456,
+                "vod_content": "<p>第一行</p><p>第二行</p>",
+                "vod_play_from": "webshare$$$fastmp4$$$hls1080m3u8",
+                "vod_play_url": (
+                    "第1集$https://share.example/player/101.html#第2集$https://share.example/player/102.html"
+                    "$$$"
+                    "第1集$https://cdn.example/v/ep1.mp4#第2集$https://cdn.example/v/ep2.mp4"
+                    "$$$"
+                    "第1集$https://cdn.example/hls/ep1/index.m3u8?token=ok"
+                    "#第2集$https://cdn.example/hls/ep2/index.m3u8"
+                ),
+            }
+        ],
+    }
+
+
+def _xml_payload(ac: str) -> str:
+    if ac == "list":
+        return (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<rss version="5.1" title="XML 开放目录">'
+            "<class>"
+            '<ty id="1">电影</ty>'
+            '<ty id="2">日漫番剧</ty>'
+            '<ty id="3">综艺晚会</ty>'
+            "</class>"
+            '<list page="1" pagecount="1" pagesize="20" recordcount="1">'
+            "<video><id>501</id><tid>2</tid><name><![CDATA[星辰物语]]></name><type>日漫番剧</type></video>"
+            "</list>"
+            "</rss>"
+        )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<rss version="5.1">'
+        '<list page="1" pagecount="1" pagesize="20" recordcount="1">'
+        "<video>"
+        "<id>501</id>"
+        "<tid>2</tid>"
+        "<name><![CDATA[星辰物语]]></name>"
+        "<type>日漫番剧</type>"
+        "<pic>https://cdn.example/posters/501.jpg</pic>"
+        "<year>2026</year>"
+        "<area>日本</area>"
+        "<lang>日语</lang>"
+        "<note>全12集</note>"
+        "<des><![CDATA[<p>动画<b>简介</b></p>]]></des>"
+        "<dl>"
+        '<dd flag="webplay"><![CDATA[第1话$https://web.example/watch/1.html]]></dd>'
+        '<dd flag="xmlm3u8"><![CDATA[第1话$https://cdn.example/anime/1.m3u8#第2话$https://cdn.example/anime/2.m3u8]]></dd>'
+        "</dl>"
+        "</video>"
+        "</list>"
+        "</rss>"
+    )
+
+
+class _MockVodHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+
+        if parsed.path == "/redirect-evil":
+            self.send_response(302)
+            self.send_header("Location", "https://evil-other.example/steal")
+            self.end_headers()
+            return
+        if parsed.path == "/json-auth" and qs.get("apikey") != TEST_API_KEY:
+            self._send_json(401, {"code": 401, "msg": "unauthorized"})
+            return
+        if parsed.path in {"/json", "/json-auth"}:
+            self._dispatch_json(qs, fallback_only=False)
+            return
+        if parsed.path == "/json-detail-only":
+            self._dispatch_json(qs, fallback_only=True)
+            return
+        if parsed.path == "/xml":
+            self._send_xml(200, _xml_payload(qs.get("ac", "")))
+            return
+        self._send_json(404, {"code": 404, "msg": "not found"})
+
+    def _dispatch_json(self, qs: dict[str, str], *, fallback_only: bool) -> None:
+        ac = qs.get("ac", "")
+        if ac == "list":
+            self._send_json(200, _json_list_payload())
+            return
+        if ac == "videolist" and fallback_only:
+            self._send_json(404, {"code": 404, "msg": "videolist unsupported"})
+            return
+        if ac not in {"videolist", "detail"}:
+            self._send_json(400, {"code": 0, "msg": "bad ac"})
+            return
+        if qs.get("ids"):
+            self._send_json(200, _json_detail_payload(qs["ids"]))
+            return
+        pg = int(qs.get("pg", "1"))
+        if qs.get("wd"):
+            self._send_json(200, _json_search_payload(pg))
+            return
+        self._send_json(200, _json_browse_payload(pg, qs.get("t", "")))
+
+    def _send_json(self, status: int, data: Mapping[str, object]) -> None:
+        raw = json.dumps(dict(data), ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_xml(self, status: int, xml: str) -> None:
+        raw = xml.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+@pytest.fixture
+def vod_server() -> Iterator[str]:
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockVodHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield base_url
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _hello(pipe: _PipeSession, tmp_path: Path) -> None:
+    ack = pipe.call(
+        {
+            "id": 0,
+            "op": "hello",
+            "protocol": 3,
+            "contracts": {"video": [1]},
+            "runtimes": {"python": "python3"},
+            "data_dir": str(tmp_path / "data"),
+            "cache_dir": str(tmp_path / "cache"),
+            "settings": {},
+            "proxy": "",
+        }
+    )
+    assert "ok" in ack
+
+
+def test_vod_api_json_validate_categories_browse_and_search(vod_server: str, tmp_path: Path) -> None:
+    api_url = f"{vod_server}/json-auth"
+    app, _ = vod_mod.create_plugin()
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+
+        bad_val = _obj(
+            pipe.call(
+                {
+                    "id": 1,
+                    "op": "video.validate_instance",
+                    "fields": {"api": api_url, "name": "", "api_key": "wrong-vod-secret", "adult": False},
+                }
+            )["ok"]
+        )
+        assert bad_val["ok"] is False
+        assert "wrong-vod-secret" not in json.dumps(bad_val)
+
+        redir_val = _obj(
+            pipe.call(
+                {
+                    "id": 2,
+                    "op": "video.validate_instance",
+                    "fields": {"api": f"{vod_server}/redirect-evil", "name": "", "api_key": TEST_API_KEY},
+                }
+            )["ok"]
+        )
+        assert redir_val["ok"] is False
+        assert TEST_API_KEY not in json.dumps(redir_val)
+
+        good_val = _obj(
+            pipe.call(
+                {
+                    "id": 3,
+                    "op": "video.validate_instance",
+                    "fields": {"api": api_url, "name": "", "api_key": TEST_API_KEY, "adult": False},
+                }
+            )["ok"]
+        )
+        assert good_val == {"ok": True, "name": "示例开放片库"}
+
+        inst_default = {"fields": {"api": api_url, "api_key": TEST_API_KEY, "adult": False}}
+        cats = _items(
+            _obj(pipe.call({"id": 4, "op": "video.categories", "instance": inst_default})["ok"])["categories"]
+        )
+        assert len(cats) == EXPECTED_MIN_CATEGORIES
+        by_id = {str(c["id"]): c for c in cats}
+        assert by_id["6"] == {"id": "6", "label": "科幻片", "kind": "movie"}
+        assert by_id["13"] == {"id": "13", "label": "国产剧", "kind": "series"}
+        assert "99" not in by_id
+
+        inst_adult = {"fields": {"api": api_url, "api_key": TEST_API_KEY, "adult": True}}
+        cats_adult = _items(
+            _obj(pipe.call({"id": 5, "op": "video.categories", "instance": inst_adult})["ok"])["categories"]
+        )
+        assert len(cats_adult) == EXPECTED_ADULT_CATEGORIES
+
+        browse_p1 = _obj(
+            pipe.call(
+                {
+                    "id": 6,
+                    "op": "video.browse",
+                    "instance": inst_default,
+                    "category": "movie",
+                    "year": "2026",
+                }
+            )["ok"]
+        )
+        w1 = _items(browse_p1["works"])[0]
+        assert (w1["id"], w1["kind"], w1["year"], w1["rating"]) == ("101", "科幻片", EXPECTED_YEAR_2026, "8.4")
+        assert w1["poster"] == "https://cdn.example/posters/101.jpg"
+        assert w1["summary"] == "硬科幻 史诗"
+        assert browse_p1["next"] == "2"
+
+        browse_all = _obj(pipe.call({"id": 7, "op": "video.browse", "instance": inst_default})["ok"])
+        w2 = _items(browse_all["works"])[1]
+        assert (w2["id"], w2["year"], w2["episodes_total"]) == ("102", EXPECTED_YEAR_2025, EXPECTED_EPISODES_TOTAL)
+        assert "poster" not in w2
+        assert "rating" not in w2
+
+        browse_p2 = _obj(
+            pipe.call({"id": 8, "op": "video.browse", "instance": inst_default, "cursor": browse_p1["next"]})["ok"]
+        )
+        assert len(_items(browse_p2["works"])) == 1
+        assert "next" not in browse_p2
+
+        search_res = _obj(pipe.call({"id": 9, "op": "video.search", "instance": inst_default, "q": "星际"})["ok"])
+        s_works = _items(search_res["works"])
+        assert len(s_works) == 1
+        assert s_works[0]["rating"] == "8.9"
+        assert s_works[0]["identities"] == {"douban": "36123456", "imdb": "tt1234567"}
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def test_vod_api_json_detail_resolve_and_long_url_ref(vod_server: str, tmp_path: Path) -> None:
+    inst_default = {"fields": {"api": f"{vod_server}/json-auth", "api_key": TEST_API_KEY, "adult": False}}
+    app, _ = vod_mod.create_plugin()
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+
+        detail_res = _obj(pipe.call({"id": 10, "op": "video.detail", "instance": inst_default, "work_id": "101"})["ok"])
+        assert _obj(detail_res["work"])["summary"] == "第一行\n第二行"
+        lines = _items(detail_res["lines"])
+        assert len(lines) == EXPECTED_DETAIL_LINES
+        assert (lines[0]["id"], lines[0]["format"], lines[0]["quality"]) == ("hls1080m3u8", "m3u8", "1080P")
+        assert len(_items(lines[0]["episodes"])) == EXPECTED_EPISODES_COUNT
+        assert (lines[1]["id"], lines[1]["format"]) == ("fastmp4", "mp4")
+
+        hls_ep_id = str(_items(lines[0]["episodes"])[0]["id"])
+        assert hls_ep_id.startswith("u:h:")
+        assert len(hls_ep_id.encode("utf-8")) <= EXPECTED_MAX_EP_ID_BYTES
+        resolved_hls = _obj(
+            pipe.call({"id": 11, "op": "video.resolve", "instance": inst_default, "episode_id": hls_ep_id})["ok"]
+        )
+        assert resolved_hls["url"] == "https://cdn.example/hls/ep1/index.m3u8?token=ok"
+        assert resolved_hls["kind"] == "hls"
+
+        mp4_ep_id = str(_items(lines[1]["episodes"])[1]["id"])
+        resolved_mp4 = _obj(
+            pipe.call({"id": 12, "op": "video.resolve", "instance": inst_default, "episode_id": mp4_ep_id})["ok"]
+        )
+        assert resolved_mp4["url"] == "https://cdn.example/v/ep2.mp4"
+        assert resolved_mp4["kind"] == "file"
+
+        long_detail = _obj(
+            pipe.call({"id": 13, "op": "video.detail", "instance": inst_default, "work_id": "200"})["ok"]
+        )
+        long_ep_id = str(_items(_items(long_detail["lines"])[0]["episodes"])[0]["id"])
+        assert long_ep_id.startswith("r:200:")
+        assert len(long_ep_id.encode("utf-8")) <= EXPECTED_MAX_EP_ID_BYTES
+        resolved_long = _obj(
+            pipe.call({"id": 14, "op": "video.resolve", "instance": inst_default, "episode_id": long_ep_id})["ok"]
+        )
+        assert resolved_long["url"] == LONG_STREAM_URL
+        assert resolved_long["kind"] == "hls"
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def test_vod_api_xml_format_and_videolist_fallback(vod_server: str, tmp_path: Path) -> None:
+    app, _ = vod_mod.create_plugin()
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+
+        # 1. XML 双格式自动识别：validate / categories / browse / detail / resolve 全链路
+        xml_inst = {"fields": {"api": f"{vod_server}/xml", "name": "", "api_key": "", "adult": False}}
+        xml_val = _obj(pipe.call({"id": 1, "op": "video.validate_instance", "fields": xml_inst["fields"]})["ok"])
+        assert xml_val == {"ok": True, "name": "XML 开放目录"}
+
+        xml_cats = _items(
+            _obj(pipe.call({"id": 2, "op": "video.categories", "instance": xml_inst})["ok"])["categories"]
+        )
+        assert {str(c["id"]): c["kind"] for c in xml_cats} == {"1": "movie", "2": "anime", "3": "variety"}
+
+        xml_detail = _obj(pipe.call({"id": 3, "op": "video.detail", "instance": xml_inst, "work_id": "501"})["ok"])
+        assert _obj(xml_detail["work"])["summary"] == "动画简介"
+        xml_lines = _items(xml_detail["lines"])
+        # 纯网页 webplay 线路已被剔除，仅保留 xmlm3u8
+        assert len(xml_lines) == 1
+        assert xml_lines[0]["id"] == "xmlm3u8"
+        assert xml_lines[0]["format"] == "m3u8"
+        ep_id = str(_items(xml_lines[0]["episodes"])[0]["id"])
+        xml_res = _obj(pipe.call({"id": 4, "op": "video.resolve", "instance": xml_inst, "episode_id": ep_id})["ok"])
+        assert xml_res["url"] == "https://cdn.example/anime/1.m3u8"
+        assert xml_res["kind"] == "hls"
+
+        # 2. 不支持 ac=videolist 时自动平滑回退 ac=detail
+        fb_inst = {"fields": {"api": f"{vod_server}/json-detail-only", "name": "", "api_key": "", "adult": False}}
+        fb_browse = _obj(pipe.call({"id": 5, "op": "video.browse", "instance": fb_inst})["ok"])
+        assert len(_items(fb_browse["works"])) == EXPECTED_EPISODES_COUNT
+        assert _items(fb_browse["works"])[0]["poster"] == "https://cdn.example/posters/101.jpg"
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    dst = repo / "plugins" / "vod-api"
+    dst.mkdir(parents=True)
+    src_dir = Path(vod_mod.MANIFEST_PATH).parent
+    for fname in ("plugin.json", "main.py", "vod_parser.py", "vod_http.py", "icon.png", "README.md"):
+        (dst / fname).write_bytes((src_dir / fname).read_bytes())
+
+    manifest = _obj(json.loads((dst / "plugin.json").read_text(encoding="utf-8")))
+    zip_bytes = build_deterministic_zip_bytes(dst, "stable")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    zip_path = artifacts / "vod-api-stable-0.1.0.zip"
+    zip_path.write_bytes(zip_bytes)
+    built = BuiltChannel(
+        plugin_id="vod-api",
+        channel="stable",
+        prerelease=False,
+        manifest_version="0.1.0",
+        published_version="0.1.0",
+        package_version=None,
+        tag="vod-api-stable-0.1.0",
+        asset_name="vod-api-stable-0.1.0.zip",
+        zip_path=zip_path,
+        size=len(zip_bytes),
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        wheels=compute_wheels_summary(None),
+        claims=[],
+        isolated=True,
+        isolation="隔离",
+        total_rules=0,
+        ask_rules=0,
+        tested_urls=0,
+        protocol=3,
+        min_solen_version="0.9.0",
+        ui_version=None,
+        legacy_compatible=False,
+        ops=[str(op) for op in as_list(manifest["ops"])],
+        runtimes=["python"],
+        permissions=[],
+        name=str(manifest["name"]),
+        provides=_obj(manifest["provides"]),
+    )
+    (artifacts / "vod-api-stable.meta.json").write_text(json.dumps(built.to_json_dict()), encoding="utf-8")
+
+    out_v1 = tmp_path / "dist" / "index.json"
+    out_v2 = tmp_path / "dist" / "index-v2.json"
+    v1_doc = build_and_publish_index(
+        PublishOptions(
+            repo_dir=repo,
+            repository="solen-app/plugins",
+            commit="b" * 40,
+            artifacts_dir=artifacts,
+            out_index=out_v1,
+            out_index_v2=out_v2,
+            prev_index=None,
+            prev_index_v2=None,
+            upload=False,
+            now_ts=1796600000,
+        )
+    )
+    v2_doc = json.loads(out_v2.read_text(encoding="utf-8"))
+
+    # 0.6.x 旧索引绝不含 vod-api；0.7.12 / 0.8.2 跳过 0.9.0；0.9.0 精准命中
+    assert as_list(v1_doc["plugins"]) == []
+    assert (
+        select_compatible_release(
+            v2_doc, "vod-api", "stable", HostCompatProfile(solen_version="0.7.12", max_protocol=3)
+        )
+        is None
+    )
+    assert (
+        select_compatible_release(v2_doc, "vod-api", "stable", HostCompatProfile(solen_version="0.8.2", max_protocol=3))
+        is None
+    )
+    picked = select_compatible_release(
+        v2_doc, "vod-api", "stable", HostCompatProfile(solen_version="0.9.0", max_protocol=3)
+    )
+    assert picked is not None
+    assert picked["version"] == "0.1.0"
+    assert picked["min_solen_version"] == "0.9.0"
+
+    # registry_pack 校验 required 非布尔时拒绝
+    bad_manifest = json.loads(json.dumps(manifest))
+    bad_manifest["provides"]["video"]["instances"]["fields"][0]["required"] = "yes"
+    with pytest.raises(RegistryError, match="required 须为布尔值"):
+        validate_manifest_compat(bad_manifest)
+
+
+def test_vod_api_security_and_contract_edge_regressions(tmp_path: Path) -> None:
+    # 1. SSRF 深度绕过拦截：非规范 IPv4、CGNAT、IPv4-mapped 元数据、AWS IPv6 元数据与 DNS 重绑定
+    for bypass_url in (
+        "http://127.1/a.m3u8",
+        "http://0x7f.0.0.1/a.m3u8",
+        "http://0177.0.0.1/a.m3u8",
+        "http://169.254.43518/latest/meta-data/",
+        "http://2130706433/a.m3u8",
+        "http://[::ffff:100.100.100.200]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://100.64.0.1/internal.m3u8",
+        "https://foo bar.example/a.m3u8",
+        "https://cdn.example:99999/a.m3u8",
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError):
+            vod_http.validate_stream_url(bypass_url, allowed_local_host="catalog.example", resolve_dns=False)
+
+    def _rebind_dns(_host: str) -> list[str]:
+        return ["169.254.169.254"]
+
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "https://rebind.example/stream.m3u8",
+            allowed_local_host="catalog.example",
+            dns_resolver=_rebind_dns,
+        )
+
+    # 2. 分类关键词优先级与父子继承：剧情片/喜剧片/欧美电影/电影->欧美 均精准映射为 movie
+    cat_doc = json.dumps(
+        {
+            "code": 1,
+            "class": [
+                {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+                {"type_id": 11, "type_pid": 1, "type_name": "剧情片"},
+                {"type_id": 12, "type_pid": 1, "type_name": "喜剧片"},
+                {"type_id": 13, "type_pid": 1, "type_name": "欧美电影"},
+                {"type_id": 14, "type_pid": 1, "type_name": "欧美"},
+                {"type_id": 2, "type_pid": 0, "type_name": "连续剧"},
+                {"type_id": 21, "type_pid": 2, "type_name": "欧美"},
+            ],
+            "list": [],
+        }
+    ).encode("utf-8")
+    parsed_cats = {c.id: c.kind for c in vod_parser.parse_catalog_response(cat_doc).categories}
+    assert parsed_cats == {
+        "1": "movie",
+        "11": "movie",
+        "12": "movie",
+        "13": "movie",
+        "14": "movie",
+        "2": "series",
+        "21": "series",
+    }
+
+    # 3. 重复线路名碰撞（m3u8 / m3u8-3 / m3u8）、C1 控制字符 \u0085、超大 episodes_total 与非法端口海报
+    edge_doc = json.dumps(
+        {
+            "code": 1,
+            "list": [
+                {
+                    "vod_id": "urn:vod:301",
+                    "vod_name": "边缘&#133;标题",
+                    "type_id": 1,
+                    "type_name": "电影",
+                    "vod_pic": "https://cdn.example:99999/bad.jpg",
+                    "vod_total": 999999999999,
+                    "vod_play_from": "m3u8$$$m3u8-3$$$m3u8",
+                    "vod_play_url": (
+                        f"正片$https://cdn.example/1.m3u8$$$正片$https://cdn.example/2.m3u8$$$正片${LONG_STREAM_URL}"
+                    ),
+                }
+            ],
+        }
+    ).encode("utf-8")
+    edge_page = vod_parser.parse_catalog_response(b" \xef\xbb\xbf" + edge_doc)
+    edge_work = edge_page.works[0]
+    assert "\u0085" not in edge_work.title
+    assert edge_work.poster is None
+    assert edge_work.episodes_total is None
+    edge_lines = vod_parser.parse_play_lines(edge_work)
+    assert len({line.id for line in edge_lines}) == len(edge_lines)
+
+    # 4. 错误码伴随空 list: [] 拒绝 + validate_instance 超长/多行失败 reason 截断清洗
+    #    + 多 api_key 缓存隔离 + 含冒号 work_id 的 r: 回源解析与非 ASCII 索引拒绝
+    class _EdgeTransport:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            url = str(getattr(req, "url", ""))
+            self.calls.append(url)
+            if "err-empty" in url:
+                return vod_http.HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps({"code": 401, "msg": "invalid\n" + "x" * 400, "list": []}).encode("utf-8"),
+                )
+            if "ids=urn%3Avod%3A301" in url:
+                return vod_http.HttpResponse(status=200, headers={}, body=edge_doc)
+            if "keyA" in url:
+                return vod_http.HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps({"code": 1, "class": [{"type_id": 1, "type_pid": 0, "type_name": "电影"}]}).encode(
+                        "utf-8"
+                    ),
+                )
+            return vod_http.HttpResponse(
+                status=200,
+                headers={},
+                body=json.dumps({"code": 1, "class": [{"type_id": 2, "type_pid": 0, "type_name": "动漫"}]}).encode(
+                    "utf-8"
+                ),
+            )
+
+    transport = _EdgeTransport()
+    app, _ = vod_mod.create_plugin(transport_factory=lambda: transport)
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+        bad_res = _obj(
+            pipe.call(
+                {
+                    "id": 1,
+                    "op": "video.validate_instance",
+                    "fields": {"api": "https://catalog.example/err-empty", "api_key": ""},
+                }
+            )["ok"]
+        )
+        assert bad_res["ok"] is False
+        reason = str(bad_res["reason"])
+        assert "\n" not in reason
+        assert len(reason.encode("utf-8")) <= EXPECTED_MAX_EP_ID_BYTES
+
+        # 不同 api_key 同 URL 不串分类缓存
+        inst_a = {"fields": {"api": "https://catalog.example/vod", "api_key": "keyA"}}
+        inst_b = {"fields": {"api": "https://catalog.example/vod", "api_key": "keyB"}}
+        cats_a = _items(_obj(pipe.call({"id": 2, "op": "video.categories", "instance": inst_a})["ok"])["categories"])
+        cats_b = _items(_obj(pipe.call({"id": 3, "op": "video.categories", "instance": inst_b})["ok"])["categories"])
+        assert cats_a[0]["id"] == "1"
+        assert cats_b[0]["id"] == "2"
+
+        # 含冒号 work_id 的 r: 引用回源解析成功；非 ASCII 数字索引返回结构化错误
+        resolved_colon = _obj(
+            pipe.call({"id": 4, "op": "video.resolve", "instance": inst_a, "episode_id": "r:urn:vod:301:2:0"})["ok"]
+        )
+        assert resolved_colon["url"] == LONG_STREAM_URL
+        bad_idx = pipe.call({"id": 5, "op": "video.resolve", "instance": inst_a, "episode_id": "r:101:²:0"})
+        assert "error" in bad_idx
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
