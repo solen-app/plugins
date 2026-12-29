@@ -2,7 +2,7 @@
 
 [Solen](https://github.com/solen-app/solen) 官方公开合规插件仓库。可在 [官网插件目录](https://solenapp.org/plugins) 在线浏览全部官方插件，或在 Solen 应用「插件」页核对来源、权限与沙盒隔离状态后一键安装启用（应用会自动安装所需运行时与经 SHA-256 校验的离线依赖）。从零开发与提交插件请参见 [Solen 插件开发者文档](https://solenapp.org/plugins/develop) 与主仓库 [PLUGINS.md](https://github.com/solen-app/solen/blob/dev/PLUGINS.md)。
 
-## 官方公开合规插件（6 款）
+## 官方公开合规插件（9 款）
 
 | 插件 | ID | 协议与契约 | 核心能力 |
 |---|---|---|---|
@@ -11,7 +11,10 @@
 | [**GitHub**](plugins/github/README.md) | `github` | 协议 3（`provides.claims` / `provides.generic`） | 在原生「浏览」与 `⌘K` 中搜索和浏览仓库发行版、分支、标签及目录树，按操作系统与架构筛选安装包，支持仓库单文件与 Git LFS 直下并自动核验 SHA-256 |
 | [**Hugging Face**](plugins/huggingface/README.md) | `huggingface` | 协议 3（`provides.claims` / `provides.generic`） | 搜索与高速续传开源及已获授权的 Gated 模型与数据集，按 GGUF 量化精度筛选，锁定 40 位提交 SHA、支持 `hf-mirror.com` 换源并自动核验 Git LFS SHA-256 |
 | [**WebDAV / OpenList**](plugins/webdav/README.md) | `webdav` | 协议 3（`provides.claims` / `provides.storage`） | 纯 Python 标准库零依赖，只读直连 OpenList、AList、Nextcloud、群晖 DSM 与标准 RFC 4918 WebDAV，支持多账号位置浏览、跨目录多选与短期直链过期自动刷新续传 |
+| [**S3 对象存储**](plugins/s3/README.md) | `s3` | 协议 3（`provides.storage`） | 纯 Python 标准库 AWS SigV4 只读对象存储连接器，兼容 AWS S3、Cloudflare R2、阿里云 OSS、腾讯云 COS 与 MinIO，通过短期预签名 GET 直链交由宿主高速多连接分段下载 |
 | [**图文与播客合集 / Galleries & Podcasts**](plugins/gallery/README.md) | `gallery` | 协议 3（`provides.claims`） | 纯 Python 标准库零依赖，解析 Wikimedia Commons 图集（`Category:` / `File:`）、Podcast RSS / Atom 与 JSON Feed 1.1 媒体合集，一键展开批量下载 |
+| [**AI 媒体工作流连接器**](plugins/ai-workflow/README.md) | `ai-workflow` | 协议 3（`provides.postprocess`，`>= 0.8.1`） | 纯协议轻量后处理桥接（零模型权重依赖），连接本机/局域网自建 ComfyUI 工作流与 OpenAI 兼容 Whisper 语音转 `.srt` 字幕接口，严格只读源件并输出至临时沙盒 |
+| [**Torznab 协议连接器**](plugins/torznab/README.md) | `torznab` | 协议 3（`provides.torrent`，`>= 0.9.0`） | 100% 零内置第三方站点的纯标准库 Torznab XML 连接器，对接用户自建 Prowlarr / Jackett / Bitmagnet 实例，支持 `?t=caps` 探活、防 XXE 解析与 Base32/Hex `infohash` 规范化 |
 
 - [**示例插件**](examples/example/README.md) 位于 `examples/` 目录，面向开发者演示网址认领、媒体解析与断点续传（参与 CI 沙盒校验，不进入公开索引）。
 
@@ -74,11 +77,12 @@ registry.pub              # 官方仓库双索引离线验签 minisign 公钥
 
 ## 本地开发工具链与 Agent Skill
 
-本仓库内置免宿主改动的本地插件开发工具链（`scripts/plugin_dev.py` 与 `scripts/plugin_ui_preview.py`）以及配套 Agent Skill（[solen-plugin-dev](skills/solen-plugin-dev/SKILL.md)）：
+本仓库内置免宿主改动的本地插件开发工具链（`scripts/plugin_dev.py`、`scripts/plugin_ui_preview.py` 与 `scripts/plugin_review.py`）以及配套 Agent Skill（[solen-plugin-dev](skills/solen-plugin-dev/SKILL.md)、[solen-plugin-review](skills/solen-plugin-review/SKILL.md)）：
 
 - **一键脚手架**：`uv run python scripts/plugin_dev.py init <id> --dir plugins --host <domain>` 生成符合三语规范的最小插件骨架。
 - **隔离热重载与脱敏日志**：`uv run python scripts/plugin_dev.py dev plugins/<id>` 在隔离临时目录运行插件，源码变更时自动热重载新代进程且不中断旧代在途传输，所有凭据与令牌字段自动脱敏。
 - **原生视图校验与预览**：`uv run python scripts/plugin_dev.py preview plugins/<id> --locale zh-Hans --html-out dist/preview.html` 对 `ui.version = 1/2` 声明式视图执行严格白名单校验并输出终端/静态 HTML 预览。
+- **安全与合规自动化审查**：`uv run python scripts/plugin_review.py plugins/<id> --prev-index-v2-file dist/index-v2.json` 核查清单契约、合规红线、权限增量、锁包哈希、三语覆盖与凭据脱敏。
 - **确定性打包与上架自检**：`uv run python scripts/plugin_dev.py pack plugins/<id>` 校验源码树并双打确定性 `.zip`，提交 PR 前运行 `SOLEN_CORE_DIR=<solen路径> bash scripts/check.sh`。
 
 ## 许可证

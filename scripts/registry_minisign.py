@@ -61,6 +61,27 @@ KNOWN_OPS: frozenset[str] = frozenset(
         "cleanup",
     }
 )
+V3_KNOWN_OPS: frozenset[str] = frozenset(
+    {
+        "claims.resolve_url",
+        "storage.roots",
+        "storage.list",
+        "storage.resolve",
+        "generic.search",
+        "generic.list",
+        "postprocess.run",
+        "video.categories",
+        "video.search",
+        "video.browse",
+        "video.detail",
+        "video.resolve",
+        "video.validate_instance",
+        "torrent.search",
+        "torrent.files",
+        "torrent.validate_instance",
+    }
+)
+PROTOCOL_V3 = 3
 KNOWN_PERMISSIONS: frozenset[str] = frozenset({"any-host", "browser-cookies"})
 _REPO_PARTS = 2
 _ASCII_CTRL_LIMIT = 0x20
@@ -686,6 +707,7 @@ def _is_release_compatible(
     runtimes = _strict_str_list(rel.get("runtimes", ["python"]), allow_empty=False)
     ops = _strict_str_list(rel.get("ops"), allow_empty=True)
     perms = _strict_str_list(rel.get("permissions"), allow_empty=True)
+    allowed_ops = KNOWN_OPS | V3_KNOWN_OPS if profile.max_protocol >= PROTOCOL_V3 else KNOWN_OPS
     return (
         _min_version_ok(rel.get("min_solen_version"), host_ver)
         and proto_ok
@@ -694,7 +716,7 @@ def _is_release_compatible(
         and ops is not None
         and perms is not None
         and all(rt in profile.supported_runtimes for rt in runtimes)
-        and all(op in KNOWN_OPS for op in ops)
+        and all(op in allowed_ops for op in ops)
         and all(perm in KNOWN_PERMISSIONS for perm in perms)
     )
 

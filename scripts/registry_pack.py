@@ -40,6 +40,8 @@ HTTP_NOT_FOUND = 404
 DEFAULT_MAX_ASK = 30
 MIN_CAPABILITY_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 0)
 MIN_V3_SOLEN_VERSION: tuple[int, int, int] = (0, 7, 12)
+MIN_POSTPROCESS_SOLEN_VERSION: tuple[int, int, int] = (0, 8, 1)
+MIN_TORRENT_INSTANCES_SOLEN_VERSION: tuple[int, int, int] = (0, 9, 0)
 SOLEN_VERSION_PARTS = 3
 PROTOCOL_V2 = 2
 PROTOCOL_V3 = 3
@@ -61,6 +63,7 @@ V3_ONLY_OPS: frozenset[str] = frozenset(
         "storage.resolve",
         "generic.search",
         "generic.list",
+        "postprocess.run",
         "video.categories",
         "video.search",
         "video.browse",
@@ -69,17 +72,43 @@ V3_ONLY_OPS: frozenset[str] = frozenset(
         "video.validate_instance",
         "torrent.search",
         "torrent.files",
+        "torrent.validate_instance",
     }
 )
-PROVIDES_ALLOWED_KEYS: frozenset[str] = frozenset({"claims", "video", "torrent", "storage", "generic"})
+PROVIDES_ALLOWED_KEYS: frozenset[str] = frozenset({"claims", "video", "torrent", "storage", "generic", "postprocess"})
 PROVIDES_CLAIMS_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "hosts", "patterns", "any_host", "refuse", "ask"})
 PROVIDES_STORAGE_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "accounts"})
 PROVIDES_GENERIC_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "lists"})
 PROVIDES_GENERIC_LIST_ALLOWED_KEYS: frozenset[str] = frozenset({"id", "title", "title_i18n", "requires_account"})
 PROVIDES_VIDEO_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "browse", "instances"})
-PROVIDES_VIDEO_INSTANCES_ALLOWED_KEYS: frozenset[str] = frozenset({"import", "fields"})
-PROVIDES_VIDEO_IMPORT_MODES: frozenset[str] = frozenset({"lines", "json"})
-PROVIDES_TORRENT_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "files"})
+PROVIDES_INSTANCES_ALLOWED_KEYS: frozenset[str] = frozenset({"import", "fields"})
+PROVIDES_IMPORT_MODES: frozenset[str] = frozenset({"lines", "json"})
+PROVIDES_INSTANCE_FIELD_TYPES: frozenset[str] = frozenset({"text", "password", "bool", "toggle", "enum"})
+PROVIDES_TORRENT_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "files", "instances"})
+PROVIDES_POSTPROCESS_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "actions"})
+PROVIDES_POSTPROCESS_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "title",
+        "title_i18n",
+        "description",
+        "description_i18n",
+        "badge",
+        "badge_i18n",
+        "input_kinds",
+        "extensions",
+        "mime_types",
+        "lossless",
+        "output_ext",
+        "params",
+    }
+)
+POSTPROCESS_INPUT_KINDS: frozenset[str] = frozenset({"video", "audio", "subtitle", "any"})
+POSTPROCESS_PARAM_TYPES: frozenset[str] = frozenset({"select", "bool", "int", "float", "string"})
+MAX_POSTPROCESS_ACTIONS = 16
+MAX_POSTPROCESS_PARAMS = 16
+MAX_POSTPROCESS_PARAM_OPTIONS = 32
+MAX_POSTPROCESS_EXT_LEN = 12
 SUPPORTED_CONTRACT_VERSION = 1
 MAX_GENERIC_LISTS = 16
 SESSION_MODES: frozenset[str] = frozenset({"stateless", "multiplex"})
@@ -154,6 +183,40 @@ def parse_solen_version(raw: str) -> tuple[int, int, int]:
     return (nums[0], nums[1], nums[2])
 
 
+def _instances_use_i18n(contract_obj: Mapping[str, object] | None) -> bool:
+    inst_obj = as_dict(contract_obj.get("instances")) if contract_obj is not None else None
+    if inst_obj is None:
+        return False
+    for raw_field in as_list(inst_obj.get("fields")):
+        field_obj = as_dict(raw_field)
+        if field_obj is not None and "label_i18n" in field_obj:
+            return True
+    return False
+
+
+def _postprocess_uses_i18n(postprocess_obj: Mapping[str, object] | None) -> bool:
+    if postprocess_obj is None:
+        return False
+    for raw_act in as_list(postprocess_obj.get("actions")):
+        act = as_dict(raw_act)
+        if act is None:
+            continue
+        if any(k in act for k in ("title_i18n", "description_i18n", "badge_i18n")):
+            return True
+        for raw_param in as_list(act.get("params")):
+            param = as_dict(raw_param)
+            if param is None:
+                continue
+            if "label_i18n" in param or "placeholder_i18n" in param:
+                return True
+            if any(
+                (opt := as_dict(raw_opt)) is not None and "label_i18n" in opt
+                for raw_opt in as_list(param.get("options"))
+            ):
+                return True
+    return False
+
+
 def _provides_uses_i18n(manifest: Mapping[str, object]) -> bool:
     provides_obj = as_dict(manifest.get("provides"))
     if provides_obj is None:
@@ -164,14 +227,11 @@ def _provides_uses_i18n(manifest: Mapping[str, object]) -> bool:
             item_obj = as_dict(raw_list_item)
             if item_obj is not None and "title_i18n" in item_obj:
                 return True
-    video_obj = as_dict(provides_obj.get("video"))
-    inst_obj = as_dict(video_obj.get("instances")) if video_obj is not None else None
-    if inst_obj is not None:
-        for raw_field in as_list(inst_obj.get("fields")):
-            field_obj = as_dict(raw_field)
-            if field_obj is not None and "label_i18n" in field_obj:
-                return True
-    return False
+    return (
+        _instances_use_i18n(as_dict(provides_obj.get("video")))
+        or _instances_use_i18n(as_dict(provides_obj.get("torrent")))
+        or _postprocess_uses_i18n(as_dict(provides_obj.get("postprocess")))
+    )
 
 
 def _settings_use_i18n(manifest: Mapping[str, object]) -> bool:
@@ -561,6 +621,52 @@ def _validate_provides_generic(raw: object) -> tuple[bool, bool]:
     return has_search, any_list_requires_account
 
 
+def _validate_single_instance_field(raw_field: object, seen_keys: set[str], prefix: str) -> None:
+    field_obj = as_dict(raw_field)
+    if field_obj is None:
+        msg = f"{prefix}.fields[] 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    ftype = field_obj.get("type")
+    if not isinstance(ftype, str) or ftype not in PROVIDES_INSTANCE_FIELD_TYPES:
+        msg = f"{prefix}.fields[].type 不受支持：{ftype!r}"
+        raise RegistryError(msg)
+    fkey = field_obj.get("key")
+    if not isinstance(fkey, str) or not UI_KEY_RE.match(fkey):
+        msg = f"{prefix}.fields[].key 不合法：{fkey!r}"
+        raise RegistryError(msg)
+    if fkey in seen_keys:
+        msg = f"{prefix}.fields 中 key 重复：{fkey}"
+        raise RegistryError(msg)
+    seen_keys.add(fkey)
+    label = field_obj.get("label")
+    if not isinstance(label, str) or not label.strip() or any(unicodedata.category(ch) == "Cc" for ch in label):
+        msg = f"{prefix}.fields[{fkey}].label 不能为空或含控制字符"
+        raise RegistryError(msg)
+
+
+def _validate_instances_spec(raw: object, prefix: str) -> None:
+    inst_obj = as_dict(raw)
+    if inst_obj is None:
+        msg = f"{prefix} 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown_inst = set(inst_obj) - PROVIDES_INSTANCES_ALLOWED_KEYS
+    if unknown_inst:
+        msg = f"{prefix} 包含未知字段：{sorted(unknown_inst)}"
+        raise RegistryError(msg)
+    if "import" in inst_obj:
+        imp = inst_obj["import"]
+        if not isinstance(imp, str) or imp not in PROVIDES_IMPORT_MODES:
+            msg = f"{prefix}.import 仅支持 {sorted(PROVIDES_IMPORT_MODES)}，收到 {imp!r}"
+            raise RegistryError(msg)
+    raw_fields = inst_obj.get("fields")
+    if not isinstance(raw_fields, list) or not raw_fields:
+        msg = f"{prefix}.fields 须为非空数组"
+        raise RegistryError(msg)
+    seen_keys: set[str] = set()
+    for raw_field in cast("list[object]", raw_fields):
+        _validate_single_instance_field(raw_field, seen_keys, prefix)
+
+
 def _validate_provides_video(raw: object) -> tuple[bool, bool, bool]:
     obj = as_dict(raw)
     if obj is None:
@@ -578,28 +684,12 @@ def _validate_provides_video(raw: object) -> tuple[bool, bool, bool]:
         raise RegistryError(msg)
     has_instances = False
     if "instances" in obj:
-        inst_obj = as_dict(obj["instances"])
-        if inst_obj is None:
-            msg = "provides.video.instances 须为 JSON 对象"
-            raise RegistryError(msg)
-        unknown_inst = set(inst_obj) - PROVIDES_VIDEO_INSTANCES_ALLOWED_KEYS
-        if unknown_inst:
-            msg = f"provides.video.instances 包含未知字段：{sorted(unknown_inst)}"
-            raise RegistryError(msg)
-        if "import" in inst_obj:
-            imp = inst_obj["import"]
-            if not isinstance(imp, str) or imp not in PROVIDES_VIDEO_IMPORT_MODES:
-                msg = f"provides.video.instances.import 仅支持 {sorted(PROVIDES_VIDEO_IMPORT_MODES)}，收到 {imp!r}"
-                raise RegistryError(msg)
-        raw_fields = inst_obj.get("fields")
-        if not isinstance(raw_fields, list) or not raw_fields:
-            msg = "provides.video.instances.fields 须为非空数组"
-            raise RegistryError(msg)
+        _validate_instances_spec(obj["instances"], "provides.video.instances")
         has_instances = True
     return search_flag, browse_flag, has_instances
 
 
-def _validate_provides_torrent(raw: object) -> bool:
+def _validate_provides_torrent(raw: object) -> tuple[bool, bool, bool]:
     obj = as_dict(raw)
     if obj is None:
         msg = "provides.torrent 须为 JSON 对象"
@@ -609,11 +699,164 @@ def _validate_provides_torrent(raw: object) -> bool:
         msg = f"provides.torrent 包含未知字段：{sorted(unknown)}"
         raise RegistryError(msg)
     _validate_contract_version(obj, "torrent")
+    search_flag = obj.get("search", True)
     files_flag = obj.get("files", False)
+    if not isinstance(search_flag, bool):
+        msg = f"provides.torrent.search 须为布尔值，收到 {search_flag!r}"
+        raise RegistryError(msg)
     if not isinstance(files_flag, bool):
         msg = f"provides.torrent.files 须为布尔值，收到 {files_flag!r}"
         raise RegistryError(msg)
-    return files_flag
+    has_instances = False
+    if "instances" in obj:
+        _validate_instances_spec(obj["instances"], "provides.torrent.instances")
+        has_instances = True
+    return search_flag, files_flag, has_instances
+
+
+def _validate_postprocess_ext(raw: object, what: str) -> None:
+    if (
+        not isinstance(raw, str)
+        or not raw.strip()
+        or raw.startswith(".")
+        or len(raw) > MAX_POSTPROCESS_EXT_LEN
+        or not raw.isascii()
+        or not raw.isalnum()
+    ):
+        msg = f"{what} 须为不含点号的 1–{MAX_POSTPROCESS_EXT_LEN} 位 ASCII 字母数字扩展名，收到 {raw!r}"
+        raise RegistryError(msg)
+
+
+def _validate_select_param_options(param: Mapping[str, object], prefix: str, pkey: str) -> None:
+    raw_opts = param.get("options")
+    opts_list = cast("list[object]", raw_opts) if isinstance(raw_opts, list) else None
+    if opts_list is None or not (1 <= len(opts_list) <= MAX_POSTPROCESS_PARAM_OPTIONS):
+        msg = f"{prefix}[{pkey}].options 须包含 1–{MAX_POSTPROCESS_PARAM_OPTIONS} 项"
+        raise RegistryError(msg)
+    opt_values: set[str] = set()
+    for raw_opt in opts_list:
+        opt = as_dict(raw_opt)
+        if opt is None or not isinstance(opt.get("value"), str) or not str(opt["value"]).strip():
+            msg = f"{prefix}[{pkey}].options[] 缺少有效 value"
+            raise RegistryError(msg)
+        opt_values.add(str(opt["value"]))
+    default_val = param.get("default")
+    if not isinstance(default_val, str) or default_val not in opt_values:
+        msg = f"{prefix}[{pkey}].default ({default_val!r}) 不在 options 中"
+        raise RegistryError(msg)
+
+
+def _validate_postprocess_param(raw: object, seen_keys: set[str], prefix: str) -> None:
+    param = as_dict(raw)
+    if param is None:
+        msg = f"{prefix} 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    pkey = param.get("key")
+    if not isinstance(pkey, str) or not UI_KEY_RE.match(pkey):
+        msg = f"{prefix}.key 不合法：{pkey!r}"
+        raise RegistryError(msg)
+    if pkey in seen_keys:
+        msg = f"{prefix} 中 key 重复：{pkey}"
+        raise RegistryError(msg)
+    seen_keys.add(pkey)
+    ptype = param.get("type")
+    if not isinstance(ptype, str) or ptype not in POSTPROCESS_PARAM_TYPES:
+        msg = f"{prefix}[{pkey}].type 不受支持：{ptype!r}"
+        raise RegistryError(msg)
+    label = param.get("label")
+    if (
+        not isinstance(label, str)
+        or not label.strip()
+        or len(label.encode("utf-8")) > MAX_UI_ENTRY_LABEL_BYTES
+        or any(unicodedata.category(ch) == "Cc" for ch in label)
+    ):
+        msg = f"{prefix}[{pkey}].label 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_BYTES} 字节"
+        raise RegistryError(msg)
+    if ptype == "select":
+        _validate_select_param_options(param, prefix, pkey)
+
+
+def _validate_postprocess_action_io(act: Mapping[str, object], aid: str) -> None:
+    if "input_kinds" in act:
+        raw_kinds = act["input_kinds"]
+        kinds_list = cast("list[object]", raw_kinds) if isinstance(raw_kinds, list) else None
+        if not kinds_list:
+            msg = f"provides.postprocess.actions[{aid}].input_kinds 须为非空数组"
+            raise RegistryError(msg)
+        for kind in kinds_list:
+            if not isinstance(kind, str) or kind not in POSTPROCESS_INPUT_KINDS:
+                msg = f"provides.postprocess.actions[{aid}].input_kinds 包含不支持的类型：{kind!r}"
+                raise RegistryError(msg)
+    if "extensions" in act:
+        raw_exts = act["extensions"]
+        if not isinstance(raw_exts, list):
+            msg = f"provides.postprocess.actions[{aid}].extensions 须为数组"
+            raise RegistryError(msg)
+        for ext in cast("list[object]", raw_exts):
+            _validate_postprocess_ext(ext, f"provides.postprocess.actions[{aid}].extensions[]")
+    if "output_ext" in act and act["output_ext"] is not None:
+        _validate_postprocess_ext(act["output_ext"], f"provides.postprocess.actions[{aid}].output_ext")
+
+
+def _validate_postprocess_action(raw: object, seen_ids: set[str]) -> None:
+    act = as_dict(raw)
+    if act is None:
+        msg = "provides.postprocess.actions[] 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(act) - PROVIDES_POSTPROCESS_ACTION_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.postprocess.actions[] 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    aid = act.get("id")
+    if not isinstance(aid, str) or not UI_KEY_RE.match(aid):
+        msg = f"provides.postprocess.actions[].id 不合法：{aid!r}"
+        raise RegistryError(msg)
+    if aid in seen_ids:
+        msg = f"provides.postprocess.actions 中 id 重复：{aid}"
+        raise RegistryError(msg)
+    seen_ids.add(aid)
+    title = act.get("title")
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or len(title.encode("utf-8")) > MAX_UI_ENTRY_LABEL_BYTES
+        or any(unicodedata.category(ch) == "Cc" for ch in title)
+    ):
+        msg = (
+            f"provides.postprocess.actions[{aid}].title 不能为空、不能含控制字符且不超过 "
+            f"{MAX_UI_ENTRY_LABEL_BYTES} 字节"
+        )
+        raise RegistryError(msg)
+    _validate_postprocess_action_io(act, aid)
+    if "params" in act:
+        raw_params = act["params"]
+        params_list = cast("list[object]", raw_params) if isinstance(raw_params, list) else None
+        if params_list is None or len(params_list) > MAX_POSTPROCESS_PARAMS:
+            msg = f"provides.postprocess.actions[{aid}].params 须为不超过 {MAX_POSTPROCESS_PARAMS} 项的数组"
+            raise RegistryError(msg)
+        seen_keys: set[str] = set()
+        for raw_param in params_list:
+            _validate_postprocess_param(raw_param, seen_keys, f"provides.postprocess.actions[{aid}].params")
+
+
+def _validate_provides_postprocess(raw: object) -> None:
+    obj = as_dict(raw)
+    if obj is None:
+        msg = "provides.postprocess 须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(obj) - PROVIDES_POSTPROCESS_ALLOWED_KEYS
+    if unknown:
+        msg = f"provides.postprocess 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    _validate_contract_version(obj, "postprocess")
+    raw_actions = obj.get("actions")
+    actions_list = cast("list[object]", raw_actions) if isinstance(raw_actions, list) else None
+    if actions_list is None or not (1 <= len(actions_list) <= MAX_POSTPROCESS_ACTIONS):
+        msg = f"provides.postprocess.actions 须包含 1–{MAX_POSTPROCESS_ACTIONS} 项"
+        raise RegistryError(msg)
+    seen_ids: set[str] = set()
+    for raw_act in actions_list:
+        _validate_postprocess_action(raw_act, seen_ids)
 
 
 def _check_required_ops(contract: str, required: set[str], op_set: set[str]) -> None:
@@ -655,11 +898,20 @@ def _check_provides_video_ops(raw: object, op_set: set[str]) -> None:
 
 
 def _check_provides_torrent_ops(raw: object, op_set: set[str]) -> None:
-    t_files = _validate_provides_torrent(raw)
-    req_torrent = {"torrent.search"}
+    t_search, t_files, t_instances = _validate_provides_torrent(raw)
+    req_torrent: set[str] = set()
+    if t_search:
+        req_torrent.add("torrent.search")
     if t_files:
         req_torrent.add("torrent.files")
+    if t_instances:
+        req_torrent.add("torrent.validate_instance")
     _check_required_ops("torrent", req_torrent, op_set)
+
+
+def _check_provides_postprocess_ops(raw: object, op_set: set[str]) -> None:
+    _validate_provides_postprocess(raw)
+    _check_required_ops("postprocess", {"postprocess.run"}, op_set)
 
 
 def _parse_manifest_provides(manifest: Mapping[str, object], ops: Sequence[str]) -> dict[str, object]:
@@ -684,7 +936,50 @@ def _parse_manifest_provides(manifest: Mapping[str, object], ops: Sequence[str])
         _check_provides_video_ops(provides_obj["video"], op_set)
     if "torrent" in provides_obj:
         _check_provides_torrent_ops(provides_obj["torrent"], op_set)
+    if "postprocess" in provides_obj:
+        _check_provides_postprocess_ops(provides_obj["postprocess"], op_set)
     return provides_obj
+
+
+def _check_min_version_floors(
+    protocol: int,
+    min_ver_str: str | None,
+    provides_obj: Mapping[str, object],
+    ops: Sequence[str],
+    *,
+    requires_cap_floor: tuple[bool, bool, bool],
+) -> None:
+    has_ui_key, has_session_key, uses_i18n = requires_cap_floor
+    min_label = ".".join(str(x) for x in MIN_CAPABILITY_SOLEN_VERSION)
+    if min_ver_str is None and (protocol >= PROTOCOL_V2 or has_ui_key or has_session_key or uses_i18n):
+        if protocol >= PROTOCOL_V2:
+            reason = f"插件协议第 {protocol} 版"
+        elif has_ui_key or has_session_key:
+            reason = "清单声明了 ui 或 session"
+        else:
+            reason = "清单使用了多语言译文字段"
+        msg = f"{reason}，必须声明 min_solen_version（不低于 {min_label}）"
+        raise RegistryError(msg)
+    if protocol >= PROTOCOL_V3 and (min_ver_str is None or parse_solen_version(min_ver_str) < MIN_V3_SOLEN_VERSION):
+        v3_label = ".".join(str(x) for x in MIN_V3_SOLEN_VERSION)
+        msg = f"插件协议第 {protocol} 版必须声明 min_solen_version 不低于 {v3_label}"
+        raise RegistryError(msg)
+    if "postprocess" in provides_obj and (
+        min_ver_str is None or parse_solen_version(min_ver_str) < MIN_POSTPROCESS_SOLEN_VERSION
+    ):
+        pp_label = ".".join(str(x) for x in MIN_POSTPROCESS_SOLEN_VERSION)
+        msg = f"声明 provides.postprocess 时 min_solen_version 不能低于 {pp_label}"
+        raise RegistryError(msg)
+    torrent_obj = as_dict(provides_obj.get("torrent"))
+    uses_torrent_instances = (
+        torrent_obj is not None and "instances" in torrent_obj
+    ) or "torrent.validate_instance" in ops
+    if uses_torrent_instances and (
+        min_ver_str is None or parse_solen_version(min_ver_str) < MIN_TORRENT_INSTANCES_SOLEN_VERSION
+    ):
+        ti_label = ".".join(str(x) for x in MIN_TORRENT_INSTANCES_SOLEN_VERSION)
+        msg = f"声明 provides.torrent.instances 或 torrent.validate_instance 时 min_solen_version 不能低于 {ti_label}"
+        raise RegistryError(msg)
 
 
 def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str | None, int | None, bool]:
@@ -709,28 +1004,18 @@ def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str |
 
     min_ver_str = _parse_manifest_min_version(manifest)
     ui_info = _parse_manifest_ui(manifest)
-    ui_version = ui_info[0]
     session_info = _parse_manifest_session(manifest)
     ops = _parse_manifest_ops(manifest, protocol)
     _validate_v2_capability_matrix(ops, ui_info, session_info)
-    if protocol >= PROTOCOL_V3:
-        _parse_manifest_provides(manifest, ops)
-
+    provides_obj = _parse_manifest_provides(manifest, ops) if protocol >= PROTOCOL_V3 else {}
     uses_i18n = manifest_uses_i18n(manifest)
-    min_label = ".".join(str(x) for x in MIN_CAPABILITY_SOLEN_VERSION)
-    if min_ver_str is None and (protocol >= PROTOCOL_V2 or has_ui_key or has_session_key or uses_i18n):
-        if protocol >= PROTOCOL_V2:
-            reason = f"插件协议第 {protocol} 版"
-        elif has_ui_key or has_session_key:
-            reason = "清单声明了 ui 或 session"
-        else:
-            reason = "清单使用了多语言译文字段"
-        msg = f"{reason}，必须声明 min_solen_version（不低于 {min_label}）"
-        raise RegistryError(msg)
-    if protocol >= PROTOCOL_V3 and (min_ver_str is None or parse_solen_version(min_ver_str) < MIN_V3_SOLEN_VERSION):
-        v3_label = ".".join(str(x) for x in MIN_V3_SOLEN_VERSION)
-        msg = f"插件协议第 {protocol} 版必须声明 min_solen_version 不低于 {v3_label}"
-        raise RegistryError(msg)
+    _check_min_version_floors(
+        protocol,
+        min_ver_str,
+        provides_obj,
+        ops,
+        requires_cap_floor=(has_ui_key, has_session_key, uses_i18n),
+    )
 
     legacy_compatible = (
         protocol == 1
@@ -740,7 +1025,7 @@ def validate_manifest_compat(manifest: Mapping[str, object]) -> tuple[int, str |
         and not has_provides_key
         and not uses_i18n
     )
-    return protocol, min_ver_str, ui_version, legacy_compatible
+    return protocol, min_ver_str, ui_info[0], legacy_compatible
 
 
 @dataclass(frozen=True)
@@ -1324,6 +1609,116 @@ def _rewrite_manifest_version(staged_dir: Path, published_version: str) -> None:
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _is_forward_host_capability_error(manifest: Mapping[str, object], detail: str) -> bool:
+    raw_min = manifest.get("min_solen_version")
+    if not isinstance(raw_min, str):
+        return False
+    if parse_solen_version(raw_min) < MIN_TORRENT_INSTANCES_SOLEN_VERSION:
+        return False
+    return "需要当前版本不支持的插件能力" in detail or "unknown field" in detail
+
+
+def _run_forward_compat_python_check(
+    target_dir: Path,
+    site_dir: Path,
+    runtime: RuntimeEnv,
+    manifest: Mapping[str, object],
+) -> dict[str, object]:
+    """针对 `min_solen_version >= 0.9.0` 且旧版 `plugin-check` 尚不识别的新能力，以随带 Python 验证握手。"""
+    entry_rel = str(manifest.get("entry") or "main.py")
+    cmd = [
+        str(runtime.python),
+        "-I",
+        "-X",
+        "utf8",
+        str(runtime.sdk_file),
+        "--boot",
+        str(target_dir),
+        entry_rel,
+    ]
+    if site_dir.is_dir():
+        cmd.append(str(site_dir))
+
+    with tempfile.TemporaryDirectory(prefix="solen-fwd-check-") as tmp_str:
+        tmp_root = Path(tmp_str)
+        data_dir = tmp_root / "data"
+        cache_dir = tmp_root / "cache"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        hello_frame: dict[str, object] = {
+            "id": 0,
+            "op": "hello",
+            "protocol": manifest.get("protocol", PROTOCOL_V3),
+            "ui_versions": [1, 2],
+            "contracts": {
+                "claims": [1],
+                "storage": [1],
+                "generic": [1],
+                "postprocess": [1],
+                "video": [1],
+                "torrent": [1],
+            },
+            "runtimes": {"python": str(runtime.python)},
+            "data_dir": str(data_dir),
+            "cache_dir": str(cache_dir),
+            "settings": {},
+            "proxy": "",
+            "speed_limit": None,
+        }
+        shutdown_frame: dict[str, object] = {"id": 1, "op": "shutdown"}
+        stdin_payload = json.dumps(hello_frame) + "\n" + json.dumps(shutdown_frame) + "\n"
+        completed = subprocess.run(
+            cmd,
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.strip() or completed.stdout.strip()
+            msg = f"前向协议 Python 握手自检失败（{manifest.get('id')}）：\n{detail}"
+            raise RegistryError(msg)
+
+        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+        if not lines:
+            msg = f"前向协议 Python 握手自检未输出响应（{manifest.get('id')}）"
+            raise RegistryError(msg)
+        ack_msg = as_dict(json.loads(lines[0]))
+        ack_ok = as_dict(ack_msg.get("ok")) if ack_msg is not None else None
+        if ack_ok is None:
+            msg = f"前向协议 hello 握手失败（{manifest.get('id')}）：{lines[0]}"
+            raise RegistryError(msg)
+
+        expected_id = str(manifest.get("id") or "")
+        expected_ver = str(manifest.get("version") or "")
+        if str(ack_ok.get("id") or "") != expected_id or str(ack_ok.get("version") or "") != expected_ver:
+            msg = f"前向协议 hello 回报 id/version 与清单不一致：{ack_ok!r}"
+            raise RegistryError(msg)
+
+        declared_ops = {str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)}
+        reported_ops = {str(op) for op in as_list(ack_ok.get("ops")) if isinstance(op, str)}
+        missing_ops = sorted(declared_ops - reported_ops)
+        if missing_ops:
+            msg = f"前向协议 hello 回报缺少清单声明的操作：{missing_ops}"
+            raise RegistryError(msg)
+
+        claims = read_resolved_claims(target_dir)
+        expanded = expand_provides_claims(manifest)
+        return {
+            "plugin_id": expected_id,
+            "version": expected_ver,
+            "legacy_compatible": False,
+            "isolated": False,
+            "isolation": f"前向协议 {manifest.get('min_solen_version')}+（已通过随带 Python 隔离握手自检）",
+            "total_rules": len(claims) + len(expanded),
+            "ask_rules": 0,
+            "tested_urls": 0,
+            "forward_compat_checked": True,
+        }
+
+
 def _run_plugin_check(
     target_dir: Path,
     site_dir: Path,
@@ -1346,6 +1741,8 @@ def _run_plugin_check(
     completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip()
+        if _is_forward_host_capability_error(manifest, detail):
+            return _run_forward_compat_python_check(target_dir, site_dir, runtime, manifest)
         msg = f"plugin-check 未通过（{manifest.get('id')}）：\n{detail}"
         raise RegistryError(msg)
     report = as_dict(json.loads(completed.stdout))
