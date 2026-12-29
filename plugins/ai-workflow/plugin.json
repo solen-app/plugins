@@ -1,0 +1,381 @@
+{
+  "protocol": 3,
+  "id": "ai-workflow",
+  "min_solen_version": "0.8.1",
+  "name": "AI 媒体工作流连接器",
+  "badge": "AI",
+  "icon": "icon.png",
+  "name_i18n": {
+    "zh-Hans": "AI 媒体工作流连接器",
+    "zh-Hant": "AI 媒體工作流連接器",
+    "en": "AI Media Workflow Connector"
+  },
+  "version": "0.1.0",
+  "description": "轻量纯协议后处理桥接，对接本机或局域网 ComfyUI 工作流与 OpenAI 兼容 Whisper 语音转字幕服务，零模型权重依赖。",
+  "description_i18n": {
+    "zh-Hans": "轻量纯协议后处理桥接，对接本机或局域网 ComfyUI 工作流与 OpenAI 兼容 Whisper 语音转字幕服务，零模型权重依赖。",
+    "zh-Hant": "輕量純協定後處理橋接，對接本機或區域網路 ComfyUI 工作流與 OpenAI 相容 Whisper 語音轉字幕服務，零模型權重依賴。",
+    "en": "Lightweight protocol-only postprocess bridge for local/LAN ComfyUI workflows and OpenAI-compatible Whisper speech-to-SRT services."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["postprocess.run"],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "multiplex",
+    "scope": "plugin"
+  },
+  "settings": [
+    {
+      "key": "comfyui_url",
+      "title": "默认 ComfyUI 服务地址",
+      "title_i18n": {
+        "zh-Hans": "默认 ComfyUI 服务地址",
+        "zh-Hant": "預設 ComfyUI 服務位址",
+        "en": "Default ComfyUI Server URL"
+      },
+      "type": "string",
+      "default": "http://127.0.0.1:8188"
+    },
+    {
+      "key": "comfyui_token",
+      "title": "ComfyUI 访问令牌（可选，Bearer Token）",
+      "title_i18n": {
+        "zh-Hans": "ComfyUI 访问令牌（可选，Bearer Token）",
+        "zh-Hant": "ComfyUI 存取權杖（可選，Bearer Token）",
+        "en": "ComfyUI Access Token (Optional Bearer Token)"
+      },
+      "type": "secret"
+    },
+    {
+      "key": "whisper_url",
+      "title": "默认语音转写服务地址（OpenAI 兼容）",
+      "title_i18n": {
+        "zh-Hans": "默认语音转写服务地址（OpenAI 兼容）",
+        "zh-Hant": "預設語音轉寫服務位址（OpenAI 相容）",
+        "en": "Default Whisper API Base URL (OpenAI-Compatible)"
+      },
+      "type": "string",
+      "default": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "whisper_api_key",
+      "title": "语音转写 API Key（可选）",
+      "title_i18n": {
+        "zh-Hans": "语音转写 API Key（可选）",
+        "zh-Hant": "語音轉寫 API Key（可選）",
+        "en": "Whisper API Key (Optional)"
+      },
+      "type": "secret"
+    },
+    {
+      "key": "bypass_local_proxy",
+      "title": "访问本机与局域网服务时自动绕过全局代理",
+      "title_i18n": {
+        "zh-Hans": "访问本机与局域网服务时自动绕过全局代理",
+        "zh-Hant": "存取本機與區域網路服務時自動繞過全域代理",
+        "en": "Bypass global proxy for loopback and LAN servers"
+      },
+      "type": "bool",
+      "default": true
+    }
+  ],
+  "provides": {
+    "postprocess": {
+      "version": 1,
+      "actions": [
+        {
+          "id": "comfyui_video_workflow",
+          "title": "ComfyUI 媒体工作流",
+          "title_i18n": {
+            "zh-Hans": "ComfyUI 媒体工作流",
+            "zh-Hant": "ComfyUI 媒體工作流",
+            "en": "ComfyUI Media Workflow"
+          },
+          "description": "连接自建 ComfyUI 服务运行画质增强、超分、风格转绘或自定义 API JSON 工作流，只读源件并输出到临时沙盒。",
+          "description_i18n": {
+            "zh-Hans": "连接自建 ComfyUI 服务运行画质增强、超分、风格转绘或自定义 API JSON 工作流，只读源件并输出到临时沙盒。",
+            "zh-Hant": "連線自建 ComfyUI 服務執行畫質增強、超分、風格轉繪或自訂 API JSON 工作流，唯讀原檔並輸出至臨時沙盒。",
+            "en": "Runs enhancement, upscaling, style transfer, or custom API JSON workflows on a self-hosted ComfyUI server."
+          },
+          "badge": "ComfyUI",
+          "badge_i18n": {
+            "zh-Hans": "ComfyUI",
+            "zh-Hant": "ComfyUI",
+            "en": "ComfyUI"
+          },
+          "input_kinds": ["video", "any"],
+          "extensions": ["mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg", "webp"],
+          "lossless": false,
+          "output_ext": "mp4",
+          "params": [
+            {
+              "type": "string",
+              "key": "endpoint",
+              "label": "ComfyUI 地址",
+              "label_i18n": {
+                "zh-Hans": "ComfyUI 地址",
+                "zh-Hant": "ComfyUI 位址",
+                "en": "ComfyUI URL"
+              },
+              "default": "",
+              "placeholder": "留空使用插件设置默认地址（如 http://127.0.0.1:8188）",
+              "placeholder_i18n": {
+                "zh-Hans": "留空使用插件设置默认地址（如 http://127.0.0.1:8188）",
+                "zh-Hant": "留空使用外掛設定預設位址（如 http://127.0.0.1:8188）",
+                "en": "Leave blank to use default setting (e.g. http://127.0.0.1:8188)"
+              }
+            },
+            {
+              "type": "select",
+              "key": "workflow_preset",
+              "label": "工作流模板",
+              "label_i18n": {
+                "zh-Hans": "工作流模板",
+                "zh-Hant": "工作流範本",
+                "en": "Workflow Template"
+              },
+              "default": "video_enhance",
+              "options": [
+                {
+                  "value": "video_enhance",
+                  "label": "通用画质增强",
+                  "label_i18n": {
+                    "zh-Hans": "通用画质增强",
+                    "zh-Hant": "通用畫質增強",
+                    "en": "General Enhancement"
+                  }
+                },
+                {
+                  "value": "frame_upscale",
+                  "label": "画面超分辨率",
+                  "label_i18n": {
+                    "zh-Hans": "画面超分辨率",
+                    "zh-Hant": "畫面超解析度",
+                    "en": "Frame Upscaling"
+                  }
+                },
+                {
+                  "value": "style_transfer",
+                  "label": "视觉风格转绘",
+                  "label_i18n": {
+                    "zh-Hans": "视觉风格转绘",
+                    "zh-Hant": "視覺風格轉繪",
+                    "en": "Style Transfer"
+                  }
+                },
+                {
+                  "value": "custom_json",
+                  "label": "自定义 API JSON",
+                  "label_i18n": {
+                    "zh-Hans": "自定义 API JSON",
+                    "zh-Hant": "自訂 API JSON",
+                    "en": "Custom API JSON"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "string",
+              "key": "workflow_file",
+              "label": "工作流 JSON 路径",
+              "label_i18n": {
+                "zh-Hans": "工作流 JSON 路径",
+                "zh-Hant": "工作流 JSON 路徑",
+                "en": "Workflow JSON Path"
+              },
+              "default": "",
+              "placeholder": "选择「自定义 API JSON」时填写只读 JSON 路径",
+              "placeholder_i18n": {
+                "zh-Hans": "选择「自定义 API JSON」时填写只读 JSON 路径",
+                "zh-Hant": "選擇「自訂 API JSON」時填寫唯讀 JSON 路徑",
+                "en": "Path to exported ComfyUI API JSON (for Custom preset)"
+              }
+            },
+            {
+              "type": "select",
+              "key": "input_mode",
+              "label": "输入传递方式",
+              "label_i18n": {
+                "zh-Hans": "输入传递方式",
+                "zh-Hant": "輸入傳遞方式",
+                "en": "Input Transfer Mode"
+              },
+              "default": "upload",
+              "options": [
+                {
+                  "value": "upload",
+                  "label": "上传至 /upload/image",
+                  "label_i18n": {
+                    "zh-Hans": "上传至 /upload/image",
+                    "zh-Hant": "上傳至 /upload/image",
+                    "en": "Upload to /upload/image"
+                  }
+                },
+                {
+                  "value": "local_path",
+                  "label": "传递本地只读路径",
+                  "label_i18n": {
+                    "zh-Hans": "传递本地只读路径",
+                    "zh-Hant": "傳遞本機唯讀路徑",
+                    "en": "Pass Local Read-Only Path"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "string",
+              "key": "prompt",
+              "label": "正向提示词",
+              "label_i18n": {
+                "zh-Hans": "正向提示词",
+                "zh-Hant": "正向提示詞",
+                "en": "Positive Prompt"
+              },
+              "default": "high quality, crisp details, natural lighting"
+            },
+            {
+              "type": "string",
+              "key": "negative_prompt",
+              "label": "负向提示词",
+              "label_i18n": {
+                "zh-Hans": "负向提示词",
+                "zh-Hant": "負向提示詞",
+                "en": "Negative Prompt"
+              },
+              "default": "blurry, low quality, artifacts"
+            },
+            {
+              "type": "float",
+              "key": "strength",
+              "label": "处理强度",
+              "label_i18n": {
+                "zh-Hans": "处理强度",
+                "zh-Hant": "處理強度",
+                "en": "Strength"
+              },
+              "default": 0.35,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.05
+            },
+            {
+              "type": "int",
+              "key": "timeout_minutes",
+              "label": "超时分钟数",
+              "label_i18n": {
+                "zh-Hans": "超时分钟数",
+                "zh-Hant": "逾時分鐘數",
+                "en": "Timeout (Minutes)"
+              },
+              "default": 30,
+              "min": 1,
+              "max": 240,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "speech_to_srt",
+          "title": "AI 语音转字幕 (.srt)",
+          "title_i18n": {
+            "zh-Hans": "AI 语音转字幕 (.srt)",
+            "zh-Hant": "AI 語音轉字幕 (.srt)",
+            "en": "AI Speech to SRT"
+          },
+          "description": "对接 OpenAI 兼容 /v1/audio/transcriptions 接口（faster-whisper-server / LocalAI / Whisper.cpp），输出 UTF-8 字幕。",
+          "description_i18n": {
+            "zh-Hans": "对接 OpenAI 兼容 /v1/audio/transcriptions 接口（faster-whisper-server / LocalAI / Whisper.cpp），输出 UTF-8 字幕。",
+            "zh-Hant": "對接 OpenAI 相容 /v1/audio/transcriptions 介面（faster-whisper-server / LocalAI / Whisper.cpp），輸出 UTF-8 字幕。",
+            "en": "Transcribes video/audio via OpenAI-compatible /v1/audio/transcriptions into UTF-8 .srt subtitles."
+          },
+          "badge": "SRT",
+          "badge_i18n": {
+            "zh-Hans": "SRT",
+            "zh-Hant": "SRT",
+            "en": "SRT"
+          },
+          "input_kinds": ["video", "audio"],
+          "extensions": ["mp4", "mkv", "mov", "webm", "mp3", "m4a", "wav", "flac", "ogg", "opus", "aac"],
+          "lossless": true,
+          "output_ext": "srt",
+          "params": [
+            {
+              "type": "string",
+              "key": "endpoint",
+              "label": "转写服务地址",
+              "label_i18n": {
+                "zh-Hans": "转写服务地址",
+                "zh-Hant": "轉寫服務位址",
+                "en": "API Base URL"
+              },
+              "default": "",
+              "placeholder": "留空使用插件设置默认地址（如 http://127.0.0.1:8000）",
+              "placeholder_i18n": {
+                "zh-Hans": "留空使用插件设置默认地址（如 http://127.0.0.1:8000）",
+                "zh-Hant": "留空使用外掛設定預設位址（如 http://127.0.0.1:8000）",
+                "en": "Leave blank to use default setting (e.g. http://127.0.0.1:8000)"
+              }
+            },
+            {
+              "type": "string",
+              "key": "model",
+              "label": "模型名称",
+              "label_i18n": {
+                "zh-Hans": "模型名称",
+                "zh-Hant": "模型名稱",
+                "en": "Model Name"
+              },
+              "default": "whisper-1"
+            },
+            {
+              "type": "string",
+              "key": "language",
+              "label": "语言代码",
+              "label_i18n": {
+                "zh-Hans": "语言代码",
+                "zh-Hant": "語言代碼",
+                "en": "Language Code"
+              },
+              "default": "",
+              "placeholder": "ISO-639-1 如 zh / en / ja，留空自动检测",
+              "placeholder_i18n": {
+                "zh-Hans": "ISO-639-1 如 zh / en / ja，留空自动检测",
+                "zh-Hant": "ISO-639-1 如 zh / en / ja，留空自動偵測",
+                "en": "ISO-639-1 e.g. zh / en / ja (blank for auto-detect)"
+              }
+            },
+            {
+              "type": "string",
+              "key": "prompt",
+              "label": "词表引导提示",
+              "label_i18n": {
+                "zh-Hans": "词表引导提示",
+                "zh-Hant": "詞表引導提示",
+                "en": "Context Prompt"
+              },
+              "default": ""
+            },
+            {
+              "type": "int",
+              "key": "timeout_minutes",
+              "label": "超时分钟数",
+              "label_i18n": {
+                "zh-Hans": "超时分钟数",
+                "zh-Hant": "逾時分鐘數",
+                "en": "Timeout (Minutes)"
+              },
+              "default": 15,
+              "min": 1,
+              "max": 120,
+              "step": 1
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

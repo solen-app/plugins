@@ -1,0 +1,47 @@
+{
+  "protocol": 3,
+  "id": "s3",
+  "min_solen_version": "0.7.12",
+  "name": "S3 对象存储",
+  "badge": "S3",
+  "icon": "icon.png",
+  "name_i18n": {
+    "zh-Hans": "S3 对象存储",
+    "zh-Hant": "S3 物件儲存",
+    "en": "S3 Object Storage"
+  },
+  "version": "0.1.0",
+  "description": "纯标准库 AWS SigV4 只读连接器，兼容 AWS S3、Cloudflare R2、阿里云 OSS、腾讯云 COS 与 MinIO，预签名直链多连接下载。",
+  "description_i18n": {
+    "zh-Hans": "纯标准库 AWS SigV4 只读连接器，兼容 AWS S3、Cloudflare R2、阿里云 OSS、腾讯云 COS 与 MinIO，预签名直链多连接下载。",
+    "zh-Hant": "純標準函式庫 AWS SigV4 唯讀連接器，相容 AWS S3、Cloudflare R2、阿里雲 OSS、騰訊雲 COS 與 MinIO，預簽章直連多連線下載。",
+    "en": "Pure-stdlib AWS SigV4 read-only connector for AWS S3, Cloudflare R2, Alibaba OSS, Tencent COS, and MinIO with presigned multi-connection downloads."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": [
+    "login",
+    "logout",
+    "storage.roots",
+    "storage.list",
+    "storage.resolve"
+  ],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "multiplex",
+    "scope": "account"
+  },
+  "ui": {
+    "version": 2,
+    "entries": []
+  },
+  "provides": {
+    "storage": {
+      "version": 1,
+      "accounts": true
+    }
+  }
+}

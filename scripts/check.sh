@@ -33,4 +33,5 @@ for plugin_dir in plugins/* examples/*; do
   fi
 done
 uv run --no-sync basedpyright
+uv run --no-sync python scripts/plugin_review.py
 uv run --no-sync pytest

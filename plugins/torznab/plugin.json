@@ -1,0 +1,72 @@
+{
+  "protocol": 3,
+  "id": "torznab",
+  "min_solen_version": "0.9.0",
+  "name": "Torznab 协议连接器",
+  "badge": "TZ",
+  "icon": "icon.png",
+  "name_i18n": {
+    "zh-Hans": "Torznab 协议连接器",
+    "zh-Hant": "Torznab 協定連接器",
+    "en": "Torznab Protocol Connector"
+  },
+  "version": "0.1.0",
+  "description": "纯标准库零内置站点的 Torznab XML 协议连接器，对接用户自建 Prowlarr、Jackett 与 Bitmagnet 标准索引实例。",
+  "description_i18n": {
+    "zh-Hans": "纯标准库零内置站点的 Torznab XML 协议连接器，对接用户自建 Prowlarr、Jackett 与 Bitmagnet 标准索引实例。",
+    "zh-Hant": "純標準函式庫零內建站點的 Torznab XML 協定連接器，對接使用者自建 Prowlarr、Jackett 與 Bitmagnet 標準索引實例。",
+    "en": "Pure-stdlib Torznab XML protocol connector with zero built-in sites for self-hosted Prowlarr, Jackett, and Bitmagnet instances."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": ["torrent.search", "torrent.validate_instance"],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "stateless"
+  },
+  "provides": {
+    "torrent": {
+      "version": 1,
+      "search": true,
+      "files": false,
+      "instances": {
+        "import": "lines",
+        "fields": [
+          {
+            "type": "text",
+            "key": "api",
+            "label": "Torznab 接口地址",
+            "label_i18n": {
+              "zh-Hans": "Torznab 接口地址",
+              "zh-Hant": "Torznab 介面位址",
+              "en": "Torznab API URL"
+            }
+          },
+          {
+            "type": "text",
+            "key": "name",
+            "label": "实例名称（可选）",
+            "label_i18n": {
+              "zh-Hans": "实例名称（可选）",
+              "zh-Hant": "實例名稱（可選）",
+              "en": "Instance Name (Optional)"
+            }
+          },
+          {
+            "type": "password",
+            "key": "api_key",
+            "label": "API Key（可选）",
+            "label_i18n": {
+              "zh-Hans": "API Key（可选）",
+              "zh-Hant": "API Key（可選）",
+              "en": "API Key (Optional)"
+            }
+          }
+        ]
+      }
+    }
+  }
+}
