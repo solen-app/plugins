@@ -61,7 +61,7 @@ KNOWN_OPS: frozenset[str] = frozenset(
         "cleanup",
     }
 )
-V3_KNOWN_OPS: frozenset[str] = frozenset(
+V3_BASE_OPS: frozenset[str] = frozenset(
     {
         "claims.resolve_url",
         "storage.roots",
@@ -69,7 +69,6 @@ V3_KNOWN_OPS: frozenset[str] = frozenset(
         "storage.resolve",
         "generic.search",
         "generic.list",
-        "postprocess.run",
         "video.categories",
         "video.search",
         "video.browse",
@@ -78,9 +77,14 @@ V3_KNOWN_OPS: frozenset[str] = frozenset(
         "video.validate_instance",
         "torrent.search",
         "torrent.files",
-        "torrent.validate_instance",
     }
 )
+V3_POSTPROCESS_OPS: frozenset[str] = frozenset({"postprocess.run"})
+V3_TORRENT_V090_OPS: frozenset[str] = frozenset({"torrent.validate_instance"})
+V3_KNOWN_OPS: frozenset[str] = V3_BASE_OPS | V3_POSTPROCESS_OPS | V3_TORRENT_V090_OPS
+MIN_V3_HOST_VERSION: tuple[int, int, int] = (0, 7, 12)
+MIN_POSTPROCESS_HOST_VERSION: tuple[int, int, int] = (0, 8, 1)
+MIN_TORRENT_V090_HOST_VERSION: tuple[int, int, int] = (0, 9, 0)
 PROTOCOL_V3 = 3
 KNOWN_PERMISSIONS: frozenset[str] = frozenset({"any-host", "browser-cookies"})
 _REPO_PARTS = 2
@@ -693,6 +697,17 @@ def _strict_str_list(raw: object, *, allow_empty: bool) -> list[str] | None:
     return result
 
 
+def _allowed_ops_for_host(host_ver: tuple[int, int, int], max_protocol: int) -> frozenset[str]:
+    allowed = set(KNOWN_OPS)
+    if max_protocol >= PROTOCOL_V3 and host_ver >= MIN_V3_HOST_VERSION:
+        allowed |= V3_BASE_OPS
+    if max_protocol >= PROTOCOL_V3 and host_ver >= MIN_POSTPROCESS_HOST_VERSION:
+        allowed |= V3_POSTPROCESS_OPS
+    if max_protocol >= PROTOCOL_V3 and host_ver >= MIN_TORRENT_V090_HOST_VERSION:
+        allowed |= V3_TORRENT_V090_OPS
+    return frozenset(allowed)
+
+
 def _is_release_compatible(
     rel: Mapping[str, object],
     host_ver: tuple[int, int, int],
@@ -707,7 +722,7 @@ def _is_release_compatible(
     runtimes = _strict_str_list(rel.get("runtimes", ["python"]), allow_empty=False)
     ops = _strict_str_list(rel.get("ops"), allow_empty=True)
     perms = _strict_str_list(rel.get("permissions"), allow_empty=True)
-    allowed_ops = KNOWN_OPS | V3_KNOWN_OPS if profile.max_protocol >= PROTOCOL_V3 else KNOWN_OPS
+    allowed_ops = _allowed_ops_for_host(host_ver, profile.max_protocol)
     return (
         _min_version_ok(rel.get("min_solen_version"), host_ver)
         and proto_ok

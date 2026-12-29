@@ -7,6 +7,7 @@ import difflib
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -84,6 +85,9 @@ PROVIDES_VIDEO_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "b
 PROVIDES_INSTANCES_ALLOWED_KEYS: frozenset[str] = frozenset({"import", "fields"})
 PROVIDES_IMPORT_MODES: frozenset[str] = frozenset({"lines", "json"})
 PROVIDES_INSTANCE_FIELD_TYPES: frozenset[str] = frozenset({"text", "password", "bool", "toggle", "enum"})
+PROVIDES_INSTANCE_FIELD_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"type", "key", "label", "label_i18n", "placeholder", "placeholder_i18n", "default", "options", "required"}
+)
 PROVIDES_TORRENT_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "files", "instances"})
 PROVIDES_POSTPROCESS_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "actions"})
 PROVIDES_POSTPROCESS_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -105,6 +109,48 @@ PROVIDES_POSTPROCESS_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
 )
 POSTPROCESS_INPUT_KINDS: frozenset[str] = frozenset({"video", "audio", "subtitle", "any"})
 POSTPROCESS_PARAM_TYPES: frozenset[str] = frozenset({"select", "bool", "int", "float", "string"})
+POSTPROCESS_PARAM_OPTION_ALLOWED_KEYS: frozenset[str] = frozenset({"value", "label", "label_i18n"})
+POSTPROCESS_PARAM_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "select": frozenset({"type", "key", "label", "label_i18n", "options", "default"}),
+    "bool": frozenset({"type", "key", "label", "label_i18n", "default"}),
+    "int": frozenset({"type", "key", "label", "label_i18n", "default", "min", "max", "step"}),
+    "float": frozenset({"type", "key", "label", "label_i18n", "default", "min", "max", "step"}),
+    "string": frozenset({"type", "key", "label", "label_i18n", "default", "placeholder", "placeholder_i18n"}),
+}
+POSTPROCESS_UNSAFE_EXTS: frozenset[str] = frozenset(
+    {
+        "app",
+        "bash",
+        "bat",
+        "cmd",
+        "com",
+        "command",
+        "dll",
+        "dmg",
+        "dylib",
+        "exe",
+        "hta",
+        "jar",
+        "js",
+        "jse",
+        "lnk",
+        "msi",
+        "pif",
+        "pkg",
+        "pl",
+        "ps1",
+        "py",
+        "rb",
+        "reg",
+        "scr",
+        "sh",
+        "so",
+        "vbs",
+        "wsf",
+        "wsh",
+        "zsh",
+    }
+)
 MAX_POSTPROCESS_ACTIONS = 16
 MAX_POSTPROCESS_PARAMS = 16
 MAX_POSTPROCESS_PARAM_OPTIONS = 32
@@ -626,6 +672,10 @@ def _validate_single_instance_field(raw_field: object, seen_keys: set[str], pref
     if field_obj is None:
         msg = f"{prefix}.fields[] 元素须为 JSON 对象"
         raise RegistryError(msg)
+    unknown = set(field_obj) - PROVIDES_INSTANCE_FIELD_ALLOWED_KEYS
+    if unknown:
+        msg = f"{prefix}.fields[] 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
     ftype = field_obj.get("type")
     if not isinstance(ftype, str) or ftype not in PROVIDES_INSTANCE_FIELD_TYPES:
         msg = f"{prefix}.fields[].type 不受支持：{ftype!r}"
@@ -707,6 +757,9 @@ def _validate_provides_torrent(raw: object) -> tuple[bool, bool, bool]:
     if not isinstance(files_flag, bool):
         msg = f"provides.torrent.files 须为布尔值，收到 {files_flag!r}"
         raise RegistryError(msg)
+    if not search_flag and not files_flag:
+        msg = "provides.torrent 的 search 与 files 不能同时为 false"
+        raise RegistryError(msg)
     has_instances = False
     if "instances" in obj:
         _validate_instances_spec(obj["instances"], "provides.torrent.instances")
@@ -714,7 +767,7 @@ def _validate_provides_torrent(raw: object) -> tuple[bool, bool, bool]:
     return search_flag, files_flag, has_instances
 
 
-def _validate_postprocess_ext(raw: object, what: str) -> None:
+def _validate_postprocess_ext(raw: object, what: str, *, reject_executable: bool = False) -> None:
     if (
         not isinstance(raw, str)
         or not raw.strip()
@@ -724,6 +777,9 @@ def _validate_postprocess_ext(raw: object, what: str) -> None:
         or not raw.isalnum()
     ):
         msg = f"{what} 须为不含点号的 1–{MAX_POSTPROCESS_EXT_LEN} 位 ASCII 字母数字扩展名，收到 {raw!r}"
+        raise RegistryError(msg)
+    if reject_executable and raw.lower() in POSTPROCESS_UNSAFE_EXTS:
+        msg = f"{what} 禁止使用可执行或脚本扩展名：{raw!r}"
         raise RegistryError(msg)
 
 
@@ -736,13 +792,87 @@ def _validate_select_param_options(param: Mapping[str, object], prefix: str, pke
     opt_values: set[str] = set()
     for raw_opt in opts_list:
         opt = as_dict(raw_opt)
-        if opt is None or not isinstance(opt.get("value"), str) or not str(opt["value"]).strip():
+        if opt is None:
+            msg = f"{prefix}[{pkey}].options[] 须为 JSON 对象"
+            raise RegistryError(msg)
+        unknown_opt = set(opt) - POSTPROCESS_PARAM_OPTION_ALLOWED_KEYS
+        if unknown_opt:
+            msg = f"{prefix}[{pkey}].options[] 包含未知字段：{sorted(unknown_opt)}"
+            raise RegistryError(msg)
+        val = opt.get("value")
+        lbl = opt.get("label")
+        if not isinstance(val, str) or not val.strip() or any(unicodedata.category(ch) == "Cc" for ch in val):
             msg = f"{prefix}[{pkey}].options[] 缺少有效 value"
             raise RegistryError(msg)
-        opt_values.add(str(opt["value"]))
+        if not isinstance(lbl, str) or not lbl.strip() or any(unicodedata.category(ch) == "Cc" for ch in lbl):
+            msg = f"{prefix}[{pkey}].options[{val}] 缺少有效 label"
+            raise RegistryError(msg)
+        if val in opt_values:
+            msg = f"{prefix}[{pkey}].options 中 value 重复：{val}"
+            raise RegistryError(msg)
+        opt_values.add(val)
     default_val = param.get("default")
     if not isinstance(default_val, str) or default_val not in opt_values:
         msg = f"{prefix}[{pkey}].default ({default_val!r}) 不在 options 中"
+        raise RegistryError(msg)
+
+
+def _as_numeric_bound(raw: object, *, is_int: bool, field_label: str) -> float:
+    if isinstance(raw, bool):
+        msg = f"{field_label} 须为数值，不能为布尔值"
+        raise RegistryError(msg)
+    if is_int:
+        if not isinstance(raw, int):
+            msg = f"{field_label} 须为整数，收到 {raw!r}"
+            raise RegistryError(msg)
+        return float(raw)
+    if not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        msg = f"{field_label} 须为有限浮点数，收到 {raw!r}"
+        raise RegistryError(msg)
+    return float(raw)
+
+
+def _validate_numeric_param(param: Mapping[str, object], prefix: str, pkey: str, *, is_int: bool) -> None:
+    if "default" not in param:
+        msg = f"{prefix}[{pkey}] 缺少 default"
+        raise RegistryError(msg)
+    default_num = _as_numeric_bound(param["default"], is_int=is_int, field_label=f"{prefix}[{pkey}].default")
+    min_num = (
+        _as_numeric_bound(param["min"], is_int=is_int, field_label=f"{prefix}[{pkey}].min")
+        if param.get("min") is not None
+        else None
+    )
+    max_num = (
+        _as_numeric_bound(param["max"], is_int=is_int, field_label=f"{prefix}[{pkey}].max")
+        if param.get("max") is not None
+        else None
+    )
+    if min_num is not None and max_num is not None and min_num > max_num:
+        msg = f"{prefix}[{pkey}] 的 min 不能大于 max"
+        raise RegistryError(msg)
+    if min_num is not None and default_num < min_num:
+        msg = f"{prefix}[{pkey}] 的 default 小于 min"
+        raise RegistryError(msg)
+    if max_num is not None and default_num > max_num:
+        msg = f"{prefix}[{pkey}] 的 default 大于 max"
+        raise RegistryError(msg)
+    if param.get("step") is not None:
+        step_num = _as_numeric_bound(param["step"], is_int=is_int, field_label=f"{prefix}[{pkey}].step")
+        if step_num <= 0:
+            msg = f"{prefix}[{pkey}] 的 step 须大于 0"
+            raise RegistryError(msg)
+
+
+def _validate_postprocess_param_value(param: Mapping[str, object], ptype: str, prefix: str, pkey: str) -> None:
+    if ptype == "select":
+        _validate_select_param_options(param, prefix, pkey)
+    elif ptype in {"int", "float"}:
+        _validate_numeric_param(param, prefix, pkey, is_int=ptype == "int")
+    elif ptype == "bool" and "default" in param and not isinstance(param["default"], bool):
+        msg = f"{prefix}[{pkey}].default 须为布尔值"
+        raise RegistryError(msg)
+    elif ptype == "string" and "default" in param and not isinstance(param["default"], str):
+        msg = f"{prefix}[{pkey}].default 须为字符串"
         raise RegistryError(msg)
 
 
@@ -750,6 +880,14 @@ def _validate_postprocess_param(raw: object, seen_keys: set[str], prefix: str) -
     param = as_dict(raw)
     if param is None:
         msg = f"{prefix} 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    ptype = param.get("type")
+    if not isinstance(ptype, str) or ptype not in POSTPROCESS_PARAM_TYPES:
+        msg = f"{prefix}.type 不受支持：{ptype!r}"
+        raise RegistryError(msg)
+    unknown = set(param) - POSTPROCESS_PARAM_ALLOWED_KEYS[ptype]
+    if unknown:
+        msg = f"{prefix} ({ptype}) 包含未知字段：{sorted(unknown)}"
         raise RegistryError(msg)
     pkey = param.get("key")
     if not isinstance(pkey, str) or not UI_KEY_RE.match(pkey):
@@ -759,10 +897,6 @@ def _validate_postprocess_param(raw: object, seen_keys: set[str], prefix: str) -
         msg = f"{prefix} 中 key 重复：{pkey}"
         raise RegistryError(msg)
     seen_keys.add(pkey)
-    ptype = param.get("type")
-    if not isinstance(ptype, str) or ptype not in POSTPROCESS_PARAM_TYPES:
-        msg = f"{prefix}[{pkey}].type 不受支持：{ptype!r}"
-        raise RegistryError(msg)
     label = param.get("label")
     if (
         not isinstance(label, str)
@@ -772,8 +906,7 @@ def _validate_postprocess_param(raw: object, seen_keys: set[str], prefix: str) -
     ):
         msg = f"{prefix}[{pkey}].label 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_BYTES} 字节"
         raise RegistryError(msg)
-    if ptype == "select":
-        _validate_select_param_options(param, prefix, pkey)
+    _validate_postprocess_param_value(param, ptype, prefix, pkey)
 
 
 def _validate_postprocess_action_io(act: Mapping[str, object], aid: str) -> None:
@@ -795,7 +928,11 @@ def _validate_postprocess_action_io(act: Mapping[str, object], aid: str) -> None
         for ext in cast("list[object]", raw_exts):
             _validate_postprocess_ext(ext, f"provides.postprocess.actions[{aid}].extensions[]")
     if "output_ext" in act and act["output_ext"] is not None:
-        _validate_postprocess_ext(act["output_ext"], f"provides.postprocess.actions[{aid}].output_ext")
+        _validate_postprocess_ext(
+            act["output_ext"],
+            f"provides.postprocess.actions[{aid}].output_ext",
+            reject_executable=True,
+        )
 
 
 def _validate_postprocess_action(raw: object, seen_ids: set[str]) -> None:
@@ -971,14 +1108,17 @@ def _check_min_version_floors(
         msg = f"声明 provides.postprocess 时 min_solen_version 不能低于 {pp_label}"
         raise RegistryError(msg)
     torrent_obj = as_dict(provides_obj.get("torrent"))
-    uses_torrent_instances = (
-        torrent_obj is not None and "instances" in torrent_obj
+    uses_torrent_v090 = (
+        torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj)
     ) or "torrent.validate_instance" in ops
-    if uses_torrent_instances and (
+    if uses_torrent_v090 and (
         min_ver_str is None or parse_solen_version(min_ver_str) < MIN_TORRENT_INSTANCES_SOLEN_VERSION
     ):
         ti_label = ".".join(str(x) for x in MIN_TORRENT_INSTANCES_SOLEN_VERSION)
-        msg = f"声明 provides.torrent.instances 或 torrent.validate_instance 时 min_solen_version 不能低于 {ti_label}"
+        msg = (
+            f"声明 provides.torrent 的 search/instances 或 torrent.validate_instance 时 "
+            f"min_solen_version 不能低于 {ti_label}"
+        )
         raise RegistryError(msg)
 
 
@@ -1609,13 +1749,33 @@ def _rewrite_manifest_version(staged_dir: Path, published_version: str) -> None:
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _declares_v090_torrent_capability(manifest: Mapping[str, object]) -> bool:
+    provides = as_dict(manifest.get("provides")) or {}
+    torrent_obj = as_dict(provides.get("torrent"))
+    ops = {str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)}
+    return (
+        torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj)
+    ) or "torrent.validate_instance" in ops
+
+
 def _is_forward_host_capability_error(manifest: Mapping[str, object], detail: str) -> bool:
     raw_min = manifest.get("min_solen_version")
     if not isinstance(raw_min, str):
         return False
     if parse_solen_version(raw_min) < MIN_TORRENT_INSTANCES_SOLEN_VERSION:
         return False
-    return "需要当前版本不支持的插件能力" in detail or "unknown field" in detail
+    if not _declares_v090_torrent_capability(manifest):
+        return False
+    known_forward_markers = (
+        "unknown field `instances`",
+        "unknown field `search`",
+        "torrent.validate_instance",
+        "torrent.search",
+        "torrent",
+    )
+    if "unknown field `instances`" in detail or "unknown field `search`" in detail:
+        return True
+    return "需要当前版本不支持的插件能力" in detail and any(m in detail for m in known_forward_markers)
 
 
 def _run_forward_compat_python_check(
@@ -1624,7 +1784,13 @@ def _run_forward_compat_python_check(
     runtime: RuntimeEnv,
     manifest: Mapping[str, object],
 ) -> dict[str, object]:
-    """针对 `min_solen_version >= 0.9.0` 且旧版 `plugin-check` 尚不识别的新能力，以随带 Python 验证握手。"""
+    """针对 `min_solen_version >= 0.9.0` 且旧版 `plugin-check` 尚不识别的 torrent 新能力，以随带 Python 验证握手。"""
+    claims = read_resolved_claims(target_dir)
+    expanded = expand_provides_claims(manifest)
+    if claims or expanded or (target_dir / "claims.tests.json").exists():
+        msg = f"插件 {manifest.get('id')} 声明了 claims 或携带 claims.tests.json，前向回退模式不跳过认领沙盒测试"
+        raise RegistryError(msg)
+
     entry_rel = str(manifest.get("entry") or "main.py")
     cmd = [
         str(runtime.python),
@@ -1638,6 +1804,12 @@ def _run_forward_compat_python_check(
     ]
     if site_dir.is_dir():
         cmd.append(str(site_dir))
+
+    clean_env = {
+        k: v for k, v in os.environ.items() if k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    }
+    clean_env["PYTHONNOUSERSITE"] = "1"
+    clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     with tempfile.TemporaryDirectory(prefix="solen-fwd-check-") as tmp_str:
         tmp_root = Path(tmp_str)
@@ -1671,6 +1843,7 @@ def _run_forward_compat_python_check(
         completed = subprocess.run(
             cmd,
             input=stdin_payload,
+            env=clean_env,
             capture_output=True,
             text=True,
             timeout=30,
@@ -1704,15 +1877,13 @@ def _run_forward_compat_python_check(
             msg = f"前向协议 hello 回报缺少清单声明的操作：{missing_ops}"
             raise RegistryError(msg)
 
-        claims = read_resolved_claims(target_dir)
-        expanded = expand_provides_claims(manifest)
         return {
             "plugin_id": expected_id,
             "version": expected_ver,
             "legacy_compatible": False,
             "isolated": False,
             "isolation": f"前向协议 {manifest.get('min_solen_version')}+（已通过随带 Python 隔离握手自检）",
-            "total_rules": len(claims) + len(expanded),
+            "total_rules": 0,
             "ask_rules": 0,
             "tested_urls": 0,
             "forward_compat_checked": True,

@@ -183,7 +183,7 @@ class TorznabService:
     def handle_validate_instance(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """调用 `?t=caps` 校验 Torznab 实例有效性并返回默认实例名称。"""
         api_url, custom_name, api_key = _extract_instance_fields(req)
-        secret_values = (api_key,) if api_key else ()
+        all_secrets: tuple[str, ...] = (api_key,) if api_key else ()
         try:
             caps_url, all_secrets = _build_torznab_url(api_url, api_key=api_key, params=(("t", "caps"),))
             resp = self._transport.get(
@@ -203,7 +203,7 @@ class TorznabService:
                 return {"ok": False, "reason": f"Torznab 实例返回异常状态码 HTTP {resp.status}"}
             caps = parse_caps_xml(resp.body)
         except solen_plugin.PluginError as err:
-            return {"ok": False, "reason": redact_secrets(err.detail, secret_values)}
+            return {"ok": False, "reason": redact_secrets(err.detail, all_secrets)}
 
         host_fallback = urllib.parse.urlsplit(api_url).hostname or "Torznab"
         final_name = custom_name or caps.server_title or host_fallback
@@ -247,7 +247,15 @@ class TorznabService:
         if resp.status != HTTP_OK:
             solen_plugin.fail("network", f"Torznab 搜索接口返回 HTTP {resp.status}")
 
-        feed = parse_search_feed(resp.body)
+        try:
+            feed = parse_search_feed(resp.body)
+        except solen_plugin.PluginError as err:
+            raise solen_plugin.PluginError(
+                err.kind,
+                redact_secrets(err.detail, secret_values),
+                reason=err.reason,
+                account_id=err.account_id,
+            ) from err
         torrents = _dedupe_and_sort(feed.items, sort_mode)
         out: dict[str, object] = {"torrents": [_item_to_wire(item) for item in torrents]}
 

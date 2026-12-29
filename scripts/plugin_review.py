@@ -90,10 +90,16 @@ SUPPRESSION_COMMENT_RE = re.compile(
 )
 
 DANGEROUS_BUILTINS: frozenset[str] = frozenset({"eval", "exec", "compile", "__import__"})
+DANGEROUS_BUILTIN_FQNS: frozenset[str] = frozenset({f"builtins.{name}" for name in DANGEROUS_BUILTINS}) | frozenset(
+    {"importlib.__import__"}
+)
 DANGEROUS_OS_CALLS: frozenset[str] = frozenset(
     {"system", "popen", "execl", "execle", "execlp", "execv", "execve", "execvp", "spawnl", "spawnv"}
 )
 DANGEROUS_SUBPROCESS_CALLS: frozenset[str] = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+DANGEROUS_ASYNCIO_SUBPROCESS_CALLS: frozenset[str] = frozenset(
+    {"asyncio.create_subprocess_shell", "asyncio.create_subprocess_exec"}
+)
 UNSAFE_DESERIALIZE_MODULES: frozenset[str] = frozenset({"pickle", "_pickle", "marshal"})
 UNSAFE_XML_MODULES: frozenset[str] = frozenset(
     {
@@ -104,6 +110,12 @@ UNSAFE_XML_MODULES: frozenset[str] = frozenset(
         "xml.sax",
         "xmlrpc.client",
     }
+)
+DANGEROUS_REFLECTIVE_IMPORT_EXACT: frozenset[str] = frozenset({"importlib", "importlib.util", "importlib.machinery"})
+DANGEROUS_REFLECTIVE_IMPORT_TARGETS: frozenset[str] = (
+    frozenset({"os", "posix", "nt", "subprocess", "builtins", "pty", "ctypes", "cffi"})
+    | UNSAFE_DESERIALIZE_MODULES
+    | UNSAFE_XML_MODULES
 )
 
 SENSITIVE_VAR_NAMES: frozenset[str] = frozenset(
@@ -116,6 +128,7 @@ SENSITIVE_VAR_NAMES: frozenset[str] = frozenset(
         "secret_access_key",
         "api_key",
         "apikey",
+        "token",
         "access_token",
         "refresh_token",
         "auth_token",
@@ -273,18 +286,27 @@ def _audit_manifest_i18n(col: _AuditCollector, manifest: Mapping[str, object]) -
     _audit_provides_i18n(col, as_dict(manifest.get("provides")) or {})
 
 
+def _is_trusted_wheel_url(url: str, filename: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname != "files.pythonhosted.org":
+        return False
+    if parsed.query or parsed.fragment or ".." in parsed.path.split("/"):
+        return False
+    return parsed.path.startswith("/packages/") and (not filename or parsed.path.endswith(f"/{filename}"))
+
+
 def _audit_single_wheel_entry(col: _AuditCollector, entry: Mapping[str, object], loc: str, rel_path: str) -> None:
     filename = str(entry.get("filename") or "")
     url = str(entry.get("url") or "")
     sha256 = str(entry.get("sha256") or "")
     size = entry.get("size")
-    if not filename.endswith(".whl"):
-        col.add("error", "lock-non-wheel", f"{loc} 仅允许预编译 .whl，收到 {filename!r}", path=rel_path)
-    if not url.startswith(ALLOWED_WHEEL_PREFIX):
+    if not filename.endswith(".whl") or "/" in filename or "\\" in filename:
+        col.add("error", "lock-non-wheel", f"{loc} 仅允许纯文件名预编译 .whl，收到 {filename!r}", path=rel_path)
+    if not _is_trusted_wheel_url(url, filename):
         col.add(
             "error",
             "lock-untrusted-source",
-            f"{loc} 下载地址不在官方 PyPI 白名单前缀（{ALLOWED_WHEEL_PREFIX}）：{url!r}",
+            f"{loc} 下载地址不在官方 PyPI 白名单前缀（{ALLOWED_WHEEL_PREFIX}）或文件名不匹配：{url!r}",
             path=rel_path,
         )
     if len(sha256) != SHA256_HEX_LEN or not HEX64_RE.fullmatch(sha256):
@@ -305,13 +327,17 @@ def _audit_lockfile_doc(col: _AuditCollector, plugin_dir: Path, lock_file: Path)
     if doc is None:
         col.add("error", "corrupt-lockfile", "锁包顶层须为 JSON 对象", path=rel)
         return
+    total_entries = 0
     for bucket in ("any", *TARGET_TRIPLES):
         for idx, raw_entry in enumerate(as_list(doc.get(bucket))):
+            total_entries += 1
             entry = as_dict(raw_entry)
             if entry is None:
                 col.add("error", "invalid-lock-entry", f"{bucket}[{idx}] 须为对象", path=rel)
                 continue
             _audit_single_wheel_entry(col, entry, f"{bucket}[{idx}]", rel)
+    if total_entries == 0:
+        col.add("error", "lock-empty", "声明了 requires 但锁定文件未包含任何 wheel 条目", path=rel)
 
 
 def _audit_lockfiles(col: _AuditCollector, plugin_dir: Path, manifest: Mapping[str, object]) -> None:
@@ -331,10 +357,16 @@ def _audit_lockfiles(col: _AuditCollector, plugin_dir: Path, manifest: Mapping[s
             )
         return
 
+    if root_lock.exists():
+        col.add(
+            "error",
+            "unexpected-root-lockfile",
+            "源码目录应按渠道存放 locks/<channel>.json，不应直接提交根目录 requirements.lock.json",
+            path="requirements.lock.json",
+        )
     for ch_name in channels_of(manifest):
         ch_lock = locks_dir / f"{ch_name}.json"
-        target = ch_lock if ch_lock.is_file() else (root_lock if root_lock.is_file() else None)
-        if target is None:
+        if not ch_lock.is_file():
             col.add(
                 "error",
                 "missing-lockfile",
@@ -342,7 +374,7 @@ def _audit_lockfiles(col: _AuditCollector, plugin_dir: Path, manifest: Mapping[s
                 path=f"locks/{ch_name}.json",
             )
             continue
-        _audit_lockfile_doc(col, plugin_dir, target)
+        _audit_lockfile_doc(col, plugin_dir, ch_lock)
 
 
 def _merge_effective_claims(claims: Sequence[object], provides: Mapping[str, object] | None) -> list[object]:
@@ -378,9 +410,22 @@ def _prev_scope_from_indexes(
     return None
 
 
-def _safe_source_claims(plugin_dir: Path, manifest: Mapping[str, object]) -> list[dict[str, object]]:
+def _safe_source_claims(
+    col: _AuditCollector,
+    plugin_dir: Path,
+    manifest: Mapping[str, object],
+) -> list[dict[str, object]]:
     raw_claims = manifest.get("claims")
     if isinstance(raw_claims, str) and not (plugin_dir / raw_claims).is_file():
+        if manifest.get("build"):
+            col.add(
+                "info",
+                "build-generated-claims-deferred",
+                f"认领规则文件 {raw_claims} 由构建脚本生成，源码静态检查阶段跳过增量比对（由 registry verify 复核）",
+                path="plugin.json",
+            )
+        else:
+            col.add("error", "missing-claims-file", f"清单声明的认领文件不存在：{raw_claims}", path="plugin.json")
         return []
     return read_resolved_claims(plugin_dir)
 
@@ -393,7 +438,7 @@ def _audit_permission_delta(
 ) -> None:
     perms = [str(p) for p in as_list(manifest.get("permissions")) if isinstance(p, str)]
     provides = as_dict(manifest.get("provides")) or {}
-    claims = _merge_effective_claims(_safe_source_claims(plugin_dir, manifest), provides)
+    claims = _merge_effective_claims(_safe_source_claims(col, plugin_dir, manifest), provides)
 
     if opts.prev_index is not None or opts.prev_index_v2 is not None:
         for ch_name in channels_of(manifest):
@@ -576,47 +621,112 @@ def _check_imported_module(
         col.add("error", "unsafe-ffi", f"无原生锁包依赖的插件禁止导入 {mod_name}", path=rel, line=lineno)
 
 
-def _audit_ast_imports(col: _AuditCollector, tree: ast.AST, rel: str, *, has_requires: bool) -> None:
+def _audit_ast_imports(col: _AuditCollector, tree: ast.AST, rel: str, *, has_requires: bool) -> dict[str, str]:
+    """审查导入语句并构建 `本地别名 -> 规范全限定名` 映射表以防范别名绕过。"""
+    alias_map: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 _check_imported_module(col, alias.name, rel, node.lineno, has_requires=has_requires)
+                local_name = alias.asname or alias.name.split(".", 1)[0]
+                alias_map[local_name] = alias.name if alias.asname else local_name
         elif isinstance(node, ast.ImportFrom) and node.module:
             _check_imported_module(col, node.module, rel, node.lineno, has_requires=has_requires)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                full_target = f"{node.module}.{alias.name}"
+                _check_imported_module(col, full_target, rel, node.lineno, has_requires=has_requires)
+                alias_map[alias.asname or alias.name] = full_target
+    return alias_map
+
+
+def _resolve_call_fqn(qual: str, alias_map: Mapping[str, str]) -> str:
+    if not qual:
+        return ""
+    head, *rest = qual.split(".")
+    mapped = alias_map.get(head)
+    if mapped is None:
+        return qual
+    return ".".join([mapped, *rest])
+
+
+def _check_subprocess_call(
+    col: _AuditCollector,
+    node: ast.Call,
+    fqn: str,
+    rel: str,
+    *,
+    flags: tuple[bool, bool],
+) -> None:
+    is_build_script, has_quickjs_runtime = flags
+    shell_true = any(
+        kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords
+    )
+    if shell_true or fqn == "asyncio.create_subprocess_shell":
+        col.add("error", "subprocess-shell-true", f"严禁以 shell 模式执行外部命令：{fqn}()", path=rel, line=node.lineno)
+    elif not is_build_script and not has_quickjs_runtime:
+        col.add(
+            "error",
+            "dangerous-subprocess",
+            f"运行期插件脚本禁止拉起外部子进程：{fqn}()",
+            path=rel,
+            line=node.lineno,
+        )
+
+
+def _check_importlib_call(col: _AuditCollector, node: ast.Call, rel: str) -> None:
+    if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+        col.add(
+            "error",
+            "dangerous-builtin",
+            "禁止以动态非常量参数调用 importlib.import_module()",
+            path=rel,
+            line=node.lineno,
+        )
+        return
+    target = node.args[0].value.strip()
+    top = target.split(".", 1)[0]
+    if (
+        target in DANGEROUS_REFLECTIVE_IMPORT_EXACT
+        or target in DANGEROUS_REFLECTIVE_IMPORT_TARGETS
+        or top in DANGEROUS_REFLECTIVE_IMPORT_TARGETS
+    ):
+        col.add(
+            "error",
+            "dangerous-builtin",
+            f"禁止通过 importlib.import_module() 反射导入敏感模块：{target!r}",
+            path=rel,
+            line=node.lineno,
+        )
 
 
 def _audit_single_call(
     col: _AuditCollector,
     node: ast.Call,
     rel: str,
+    alias_map: Mapping[str, str],
     *,
     flags: tuple[bool, bool],
 ) -> None:
-    is_build_script, has_quickjs_runtime = flags
     qual, short = _call_name(node)
-    if short in DANGEROUS_BUILTINS and qual == short:
-        col.add("error", "dangerous-builtin", f"禁止调用动态执行/反射内置函数：{short}()", path=rel, line=node.lineno)
+    fqn = _resolve_call_fqn(qual, alias_map)
+    if fqn == "importlib.import_module":
+        _check_importlib_call(col, node, rel)
         return
-    if qual.startswith("os.") and short in DANGEROUS_OS_CALLS:
-        col.add("error", "dangerous-os-exec", f"禁止直接执行系统命令：{qual}()", path=rel, line=node.lineno)
+    if (short in DANGEROUS_BUILTINS and qual == short) or fqn in DANGEROUS_BUILTIN_FQNS:
+        col.add("error", "dangerous-builtin", f"禁止调用动态执行/反射函数：{fqn}()", path=rel, line=node.lineno)
         return
-    if qual.startswith("subprocess.") and short in DANGEROUS_SUBPROCESS_CALLS:
-        shell_true = any(
-            kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords
-        )
-        if shell_true:
-            col.add("error", "subprocess-shell-true", f"严禁以 shell=True 调用 {qual}()", path=rel, line=node.lineno)
-        elif not is_build_script and not has_quickjs_runtime:
-            col.add(
-                "error",
-                "dangerous-subprocess",
-                f"运行期插件脚本禁止拉起外部子进程：{qual}()",
-                path=rel,
-                line=node.lineno,
-            )
+    if fqn.startswith("os.") and fqn.rsplit(".", 1)[-1] in DANGEROUS_OS_CALLS:
+        col.add("error", "dangerous-os-exec", f"禁止直接执行系统命令：{fqn}()", path=rel, line=node.lineno)
+        return
+    if (
+        fqn.startswith("subprocess.") and fqn.rsplit(".", 1)[-1] in DANGEROUS_SUBPROCESS_CALLS
+    ) or fqn in DANGEROUS_ASYNCIO_SUBPROCESS_CALLS:
+        _check_subprocess_call(col, node, fqn, rel, flags=flags)
         return
     if short in LOG_OR_ERROR_FUNCS:
-        for arg in node.args:
+        for arg in [*node.args, *(kw.value for kw in node.keywords)]:
             leaked = _expr_contains_unredacted_secret(arg)
             if leaked is not None:
                 col.add(
@@ -629,7 +739,14 @@ def _audit_single_call(
                 break
 
 
-def _audit_ast_calls(col: _AuditCollector, tree: ast.AST, rel: str, *, flags: tuple[bool, bool]) -> None:
+def _audit_ast_calls(
+    col: _AuditCollector,
+    tree: ast.AST,
+    rel: str,
+    alias_map: Mapping[str, str],
+    *,
+    flags: tuple[bool, bool],
+) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
             leaked_key = _check_dict_for_account_secrets(node.value)
@@ -642,7 +759,7 @@ def _audit_ast_calls(col: _AuditCollector, tree: ast.AST, rel: str, *, flags: tu
                     line=node.lineno,
                 )
         elif isinstance(node, ast.Call):
-            _audit_single_call(col, node, rel, flags=flags)
+            _audit_single_call(col, node, rel, alias_map, flags=flags)
 
 
 def _audit_python_ast(col: _AuditCollector, plugin_dir: Path, manifest: Mapping[str, object]) -> None:
@@ -661,8 +778,8 @@ def _audit_python_ast(col: _AuditCollector, plugin_dir: Path, manifest: Mapping[
         except (OSError, SyntaxError, UnicodeDecodeError) as err:
             col.add("error", "python-syntax-error", f"Python 语法解析失败：{err}", path=rel)
             continue
-        _audit_ast_imports(col, tree, rel, has_requires=has_requires)
-        _audit_ast_calls(col, tree, rel, flags=(bool(build_rel) and rel == build_rel, has_quickjs))
+        alias_map = _audit_ast_imports(col, tree, rel, has_requires=has_requires)
+        _audit_ast_calls(col, tree, rel, alias_map, flags=(bool(build_rel) and rel == build_rel, has_quickjs))
 
 
 def review_plugin_dir(plugin_dir: Path, opts: ReviewOptions | None = None) -> list[ReviewFinding]:

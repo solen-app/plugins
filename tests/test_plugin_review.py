@@ -204,3 +204,56 @@ def test_review_blocks_secret_leaks_dangerous_calls_unsafe_xml_and_missing_i18n(
     (pdir / "payload.bin").write_bytes(b"\x7fELF\x02\x01\x01\x00")
     bin_findings = review_plugin_dir(pdir)
     assert any(f.code == "manifest-or-tree-invalid" for f in bin_findings)
+
+
+def test_review_blocks_import_alias_bypasses_kwarg_leaks_and_empty_lock(tmp_path: Path) -> None:
+    pdir = _make_clean_v3_plugin(tmp_path, "alias-bypass")
+    (pdir / "main.py").write_text(
+        "import asyncio\n"
+        "import builtins\n"
+        "import importlib\n"
+        "import os as o\n"
+        "from subprocess import Popen\n"
+        "from xml.etree import ElementTree\n"
+        "import solen_plugin\n\n"
+        "async def bypass(token: str) -> None:\n"
+        "    _ = ElementTree\n"
+        "    builtins.eval('1')\n"
+        "    importlib.import_module('os')\n"
+        "    o.system('id')\n"
+        "    Popen(['ls'])\n"
+        "    await asyncio.create_subprocess_shell('id')\n"
+        "    solen_plugin.fail(kind='other', detail=f'leak {token}')\n",
+        encoding="utf-8",
+    )
+    findings = review_plugin_dir(pdir)
+    codes = {f.code for f in findings if f.severity == "error"}
+    assert "unsafe-xml-parser" in codes
+    assert "dangerous-builtin" in codes
+    assert "dangerous-os-exec" in codes
+    assert "dangerous-subprocess" in codes
+    assert "subprocess-shell-true" in codes
+    assert "unredacted-secret-leak" in codes
+
+    # 空锁包、根目录 requirements.lock.json 及文件名不匹配的 wheel URL 均应被拦截
+    pdir2 = _make_clean_v3_plugin(tmp_path, "empty-lock")
+    manifest2 = json.loads((pdir2 / "plugin.json").read_text(encoding="utf-8"))
+    manifest2["requires"] = ["example-pkg>=1.0"]
+    (pdir2 / "plugin.json").write_text(json.dumps(manifest2, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (pdir2 / "locks").mkdir()
+    (pdir2 / "locks" / "stable.json").write_text(
+        json.dumps(
+            {
+                "any": [],
+                "aarch64-apple-darwin": [],
+                "x86_64-unknown-linux-gnu": [],
+                "x86_64-pc-windows-msvc": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pdir2 / "requirements.lock.json").write_text("{}", encoding="utf-8")
+    lock_findings = review_plugin_dir(pdir2)
+    lock_codes = {f.code for f in lock_findings if f.severity == "error"}
+    assert "lock-empty" in lock_codes
+    assert "unexpected-root-lockfile" in lock_codes

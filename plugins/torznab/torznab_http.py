@@ -272,23 +272,31 @@ def _tunnel_over_tls_proxy(
     host, port = target_addr
     authority = _format_host_port(host, port)
     raw_ps = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
-    ps = p_ssl.wrap_socket(raw_ps, server_hostname=proxy.host)
-    lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
-    for k, v in _proxy_basic_auth(proxy).items():
-        lines.append(f"{k}: {v}")
-    ps.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
-    buf = bytearray()
-    while b"\r\n\r\n" not in buf:
-        chunk = ps.recv(1024)
-        if not chunk or len(buf) > MAX_CONNECT_HEADER_BYTES:
-            solen_plugin.fail("proxy", "HTTPS 代理 CONNECT 响应异常")
-        buf.extend(chunk)
-    st_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-    if " 407 " in st_line:
-        solen_plugin.fail("proxy", "HTTPS 代理要求认证（407）")
-    if " 200 " not in st_line:
-        solen_plugin.fail("proxy", f"HTTPS 代理 CONNECT 失败：{st_line}")
-    return target_ssl.wrap_socket(ps, server_hostname=host)
+    try:
+        ps = p_ssl.wrap_socket(raw_ps, server_hostname=proxy.host)
+    except BaseException:
+        raw_ps.close()
+        raise
+    try:
+        lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+        for k, v in _proxy_basic_auth(proxy).items():
+            lines.append(f"{k}: {v}")
+        ps.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = ps.recv(1024)
+            if not chunk or len(buf) > MAX_CONNECT_HEADER_BYTES:
+                solen_plugin.fail("proxy", "HTTPS 代理 CONNECT 响应异常")
+            buf.extend(chunk)
+        st_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        if " 407 " in st_line:
+            solen_plugin.fail("proxy", "HTTPS 代理要求认证（407）")
+        if " 200 " not in st_line:
+            solen_plugin.fail("proxy", f"HTTPS 代理 CONNECT 失败：{st_line}")
+        return target_ssl.wrap_socket(ps, server_hostname=host)
+    except BaseException:
+        ps.close()
+        raise
 
 
 def _open_http_proxy_conn(

@@ -6,6 +6,7 @@ import contextlib
 import json
 import mimetypes
 import secrets
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from workflow_http import (
     MultipartUploadSpec,
     WorkflowTransport,
     effective_proxy_for,
+    has_control_char,
     normalize_service_url,
     redact_secrets,
 )
@@ -139,25 +141,41 @@ def build_builtin_workflow(preset: str) -> dict[str, object]:
     }
 
 
+def _read_custom_workflow_file(spec: ComfyUiRunSpec) -> dict[str, object]:
+    raw_path = spec.workflow_file.strip()
+    if not raw_path:
+        solen_plugin.fail("other", "选择「自定义 API JSON」时必须填写工作流 JSON 文件路径")
+    if has_control_char(raw_path):
+        solen_plugin.fail("other", "工作流 JSON 文件路径包含非法控制字符")
+    raw_cand = type(spec.input_path)(raw_path)
+    if ".." in raw_cand.parts:
+        solen_plugin.fail("other", "工作流 JSON 文件路径不允许包含 '..'")
+    wf_path = raw_cand if raw_cand.is_absolute() else (spec.input_path.parent / raw_cand)
+    if wf_path.suffix.lower() != ".json":
+        solen_plugin.fail("other", "自定义 ComfyUI 工作流文件须为 .json 后缀")
+    if wf_path.is_symlink():
+        solen_plugin.fail("other", "禁止读取符号链接作为 ComfyUI 工作流模板")
+    if not wf_path.is_file():
+        solen_plugin.fail("unavailable", f"找不到指定的 ComfyUI 工作流 JSON 文件：{wf_path.name}")
+    try:
+        if wf_path.stat().st_size > MAX_WORKFLOW_JSON_BYTES:
+            solen_plugin.fail("other", f"工作流 JSON 文件体积超过上限（{MAX_WORKFLOW_JSON_BYTES} 字节）")
+        with wf_path.open("rb") as rf:
+            raw_bytes = rf.read(MAX_WORKFLOW_JSON_BYTES + 1)
+    except OSError as err:
+        solen_plugin.fail("disk", f"读取 ComfyUI 工作流 JSON 失败：{err}", cause=err)
+    if len(raw_bytes) > MAX_WORKFLOW_JSON_BYTES:
+        solen_plugin.fail("other", f"工作流 JSON 文件体积超过上限（{MAX_WORKFLOW_JSON_BYTES} 字节）")
+    return _parse_json_obj(raw_bytes, step="读取工作流模板")
+
+
 def load_workflow_template(spec: ComfyUiRunSpec) -> dict[str, object]:
     """加载内置通用工作流模板或用户指定的只读自定义 ComfyUI API JSON 文件。"""
     if spec.workflow_preset not in _VALID_PRESETS:
         solen_plugin.fail("other", f"未知的工作流模板：{spec.workflow_preset!r}")
     if spec.workflow_preset != "custom_json":
         return build_builtin_workflow(spec.workflow_preset)
-    raw_path = spec.workflow_file.strip()
-    if not raw_path:
-        solen_plugin.fail("other", "选择「自定义 API JSON」时必须填写工作流 JSON 文件路径")
-    wf_path = spec.input_path.parent / raw_path if not raw_path.startswith("/") else type(spec.input_path)(raw_path)
-    if not wf_path.is_file():
-        solen_plugin.fail("unavailable", f"找不到指定的 ComfyUI 工作流 JSON 文件：{wf_path.name}")
-    try:
-        raw_bytes = wf_path.read_bytes()
-    except OSError as err:
-        solen_plugin.fail("disk", f"读取 ComfyUI 工作流 JSON 失败：{err}", cause=err)
-    if len(raw_bytes) > MAX_WORKFLOW_JSON_BYTES:
-        solen_plugin.fail("other", f"工作流 JSON 文件体积超过上限（{MAX_WORKFLOW_JSON_BYTES} 字节）")
-    return _parse_json_obj(raw_bytes, step="读取工作流模板")
+    return _read_custom_workflow_file(spec)
 
 
 def substitute_placeholders(
@@ -202,13 +220,16 @@ def _extract_first_output_asset(history_item: dict[str, object]) -> tuple[str, s
     return None
 
 
-def _check_history_error(history_item: dict[str, object]) -> None:
+def check_history_status(history_item: dict[str, object], *, has_asset: bool) -> None:
+    """校验 ComfyUI `/history` 状态：报错或无输出完成时立即失败。"""
     status_map = solen_plugin.as_mapping(history_item.get("status"))
     if status_map is None:
         return
     status_str = str(status_map.get("status_str") or "").lower()
     if status_str == "error":
         solen_plugin.fail("other", "ComfyUI 执行工作流失败，请检查 ComfyUI 服务端节点与模型配置")
+    if status_map.get("completed") is True and not has_asset:
+        solen_plugin.fail("other", "ComfyUI 工作流已完成但未产出任何媒体文件，请检查输出节点配置")
 
 
 def _choose_output_path(spec: ComfyUiRunSpec, remote_filename: str) -> Path:
@@ -230,20 +251,39 @@ class _ComfySession:
     secret_values: tuple[str, ...]
 
 
-def _send_interrupt(session: _ComfySession) -> None:
-    with contextlib.suppress(Exception):
-        session.transport.request(
-            HttpRequest(
-                url=f"{session.base_url}/interrupt",
-                method="POST",
-                headers={**session.headers, "Content-Type": "application/json"},
-                body=b"{}",
-                proxy=session.proxy,
-                timeout=5.0,
-                secrets=session.secret_values,
-            ),
-            ctx=None,
-        )
+class _InterruptGuard:
+    """一次性推理中断守卫：确保仅在服务端推理期间且至多发送一次带 `prompt_id` 的 `/interrupt`。"""
+
+    def __init__(self, session: _ComfySession, prompt_id: str) -> None:
+        self._session = session
+        self._prompt_id = prompt_id
+        self._lock = threading.Lock()
+        self._active = True
+        self._sent = False
+
+    def deactivate(self) -> None:
+        with self._lock:
+            self._active = False
+
+    def trigger(self) -> None:
+        with self._lock:
+            if not self._active or self._sent:
+                return
+            self._sent = True
+        body = json.dumps({"prompt_id": self._prompt_id}).encode("utf-8")
+        with contextlib.suppress(Exception):
+            self._session.transport.request(
+                HttpRequest(
+                    url=f"{self._session.base_url}/interrupt",
+                    method="POST",
+                    headers={**self._session.headers, "Content-Type": "application/json"},
+                    body=body,
+                    proxy=self._session.proxy,
+                    timeout=5.0,
+                    secrets=self._session.secret_values,
+                ),
+                ctx=None,
+            )
 
 
 def _upload_input_file(session: _ComfySession, spec: ComfyUiRunSpec, ctx: solen_plugin.Context) -> str:
@@ -276,16 +316,17 @@ def _poll_until_finished(
     session: _ComfySession,
     prompt_id: str,
     spec: ComfyUiRunSpec,
+    interrupt_guard: _InterruptGuard,
     ctx: solen_plugin.Context,
 ) -> tuple[str, str, str]:
     deadline = time.monotonic() + float(spec.timeout_minutes) * 60.0
     poll_count = 0
     while True:
         if ctx.is_cancelled:
-            _send_interrupt(session)
+            interrupt_guard.trigger()
             raise solen_plugin.CancelledError
         if time.monotonic() > deadline:
-            _send_interrupt(session)
+            interrupt_guard.trigger()
             solen_plugin.fail("network", f"ComfyUI 工作流等待超时（超过 {spec.timeout_minutes} 分钟），已请求中止")
 
         hist_resp = session.transport.request(
@@ -304,8 +345,8 @@ def _poll_until_finished(
         entry = solen_plugin.as_mapping(hist_doc.get(prompt_id))
         if entry is not None:
             entry_dict = dict(entry)
-            _check_history_error(entry_dict)
             asset = _extract_first_output_asset(entry_dict)
+            check_history_status(entry_dict, has_asset=asset is not None)
             if asset is not None:
                 return asset
 
@@ -368,10 +409,14 @@ def run_comfyui_workflow(
     if not prompt_id:
         solen_plugin.fail("other", "ComfyUI /prompt 响应缺少 prompt_id")
 
-    ctx.on_cancel(lambda: _send_interrupt(session))
+    interrupt_guard = _InterruptGuard(session, prompt_id)
+    ctx.on_cancel(interrupt_guard.trigger)
     ctx.stage("processing")
     ctx.progress_percent(PROGRESS_POLL_START, "ComfyUI 推理执行中")
-    filename, subfolder, asset_type = _poll_until_finished(session, prompt_id, spec, ctx)
+    try:
+        filename, subfolder, asset_type = _poll_until_finished(session, prompt_id, spec, interrupt_guard, ctx)
+    finally:
+        interrupt_guard.deactivate()
 
     ctx.stage("downloading")
     ctx.progress_percent(92.0, "正在取回 ComfyUI 处理成品")

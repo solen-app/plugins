@@ -449,3 +449,89 @@ def test_speech_to_srt_and_secret_redaction(ai_server: tuple[str, _MockAiState],
         pipe2.call_with_events({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
         pipe2.close()
+
+
+def test_ai_workflow_rejects_symlink_output_missing_dir_and_empty_completed(
+    ai_server: tuple[str, _MockAiState],
+    tmp_path: Path,
+) -> None:
+    base_url, state = ai_server
+    src_file = tmp_path / "src.mp4"
+    src_file.write_bytes(b"SRC-MEDIA")
+    outside_target = tmp_path / "outside_victim.mp4"
+    outside_target.write_bytes(b"DO-NOT-TOUCH")
+    pp_tmp = tmp_path / ".solen-pp-tmp-sec"
+    pp_tmp.mkdir()
+    sym_out = pp_tmp / "escape.mp4"
+    sym_out.symlink_to(outside_target)
+
+    app, _ = ai_mod.create_plugin(poll_interval=0.01)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call_with_events(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "contracts": {"postprocess": [1]},
+                "session": {"mode": "multiplex", "scope": "plugin", "role": "worker"},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {"comfyui_url": base_url, "comfyui_token": COMFY_AUTH_FIXTURE},
+                "proxy": "",
+                "speed_limit": None,
+            }
+        )
+        # 1. 缺少 output_dir 时即使传入含 .. 的 output_path 也不得提前 mkdir
+        ghost_dir = tmp_path / "should_not_exist"
+        r1, _ = pipe.call_with_events(
+            {
+                "id": 1,
+                "op": "postprocess.run",
+                "action": "comfyui_video_workflow",
+                "input": str(src_file),
+                "output_path": str(ghost_dir / ".." / "should_not_exist" / "a.mp4"),
+                "params": {},
+            }
+        )
+        assert "error" in r1
+        assert not ghost_dir.exists()
+
+        # 2. output_path 为指向目录外文件的符号链接时必须拒绝
+        r2, _ = pipe.call_with_events(
+            {
+                "id": 2,
+                "op": "postprocess.run",
+                "action": "comfyui_video_workflow",
+                "input": str(src_file),
+                "output_dir": str(pp_tmp),
+                "output_path": str(sym_out),
+                "params": {},
+            }
+        )
+        assert "error" in r2
+        assert outside_target.read_bytes() == b"DO-NOT-TOUCH"
+
+        # 3. custom_json 拒绝非 .json 后缀或路径穿越
+        r3, _ = pipe.call_with_events(
+            {
+                "id": 3,
+                "op": "postprocess.run",
+                "action": "comfyui_video_workflow",
+                "input": str(src_file),
+                "output_dir": str(pp_tmp),
+                "params": {"workflow_preset": "custom_json", "workflow_file": "../etc/passwd"},
+            }
+        )
+        assert "error" in r3
+
+        pipe.call_with_events({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+    # 4. ComfyUI status.completed=True 且 outputs 为空时立即失败，不空转至超时
+    comfy_mod: Any = load_plugin_module("ai-workflow", "comfyui_client")
+    with pytest.raises(Exception, match="未产出任何媒体文件"):
+        comfy_mod.check_history_status({"status": {"status_str": "success", "completed": True}}, has_asset=False)
+    assert state.interrupted is False

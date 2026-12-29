@@ -13,11 +13,12 @@ import hmac
 import ipaddress
 import re
 import urllib.parse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
 AddressStyle = Literal["auto", "virtual-hosted", "path-style"]
 ResolvedStyle = Literal["virtual-hosted", "path-style"]
@@ -55,7 +56,7 @@ def uri_encode(value: str, *, encode_slash: bool = True) -> str:
 
 def canonical_query_string(params: Sequence[tuple[str, str]] | Mapping[str, str]) -> str:
     """按 AWS SigV4 规范编码并按 `(encoded_key, encoded_value)` 字典序拼接查询参数。"""
-    pairs = list(params.items()) if isinstance(params, dict) else list(params)
+    pairs = list(params.items()) if isinstance(params, Mapping) else list(params)
     encoded = [(uri_encode(str(k), encode_slash=True), uri_encode(str(v), encode_slash=True)) for k, v in pairs]
     encoded.sort(key=lambda item: (item[0], item[1]))
     return "&".join(f"{k}={v}" for k, v in encoded)
@@ -111,6 +112,19 @@ def _encode_object_key_path(object_key: str) -> str:
     return "/".join(uri_encode(seg, encode_slash=True) for seg in cleaned.split("/"))
 
 
+_VIRTUAL_HOST_SERVICE_PREFIXES: tuple[str, ...] = ("s3.", "s3-", "oss-", "cos.", "obs.", "nos-")
+_MIN_SERVICE_HOST_DOTS = 2
+
+
+def _host_already_has_bucket(raw_host: str, bucket_lower: str) -> bool:
+    """仅当 Endpoint Host 已呈现 `<bucket>.<service-endpoint>` 形态时跳过重复前缀拼接。"""
+    prefix = f"{bucket_lower}."
+    if not raw_host.startswith(prefix):
+        return False
+    rest = raw_host[len(prefix) :]
+    return rest.startswith(_VIRTUAL_HOST_SERVICE_PREFIXES) and rest.count(".") >= _MIN_SERVICE_HOST_DOTS
+
+
 def build_request_target(cfg: S3EndpointConfig, object_key: str = "") -> tuple[str, str, str, str]:
     """计算目标请求的 `(scheme, host_header, canonical_uri, base_url_without_query)`。"""
     parsed = urllib.parse.urlsplit(cfg.endpoint_url)
@@ -122,7 +136,11 @@ def build_request_target(cfg: S3EndpointConfig, object_key: str = "") -> tuple[s
     encoded_key = _encode_object_key_path(object_key)
 
     if style == "virtual-hosted":
-        target_host = raw_host if raw_host.startswith(f"{cfg.bucket.lower()}.") else f"{cfg.bucket}.{raw_host}"
+        if base_segs:
+            msg = "Virtual-Hosted 寻址模式不支持带路径前缀的 Endpoint URL，请改用 Path-Style"
+            raise ValueError(msg)
+        bucket_lower = cfg.bucket.lower()
+        target_host = raw_host if _host_already_has_bucket(raw_host, bucket_lower) else f"{bucket_lower}.{raw_host}"
         host_header = _format_host_header(scheme, target_host, port)
         canonical_uri = f"/{encoded_key}" if encoded_key else "/"
     else:

@@ -6,6 +6,8 @@ import contextlib
 import hashlib
 import json
 import mimetypes
+import os
+import secrets
 import threading
 import urllib.parse
 from dataclasses import dataclass, field
@@ -167,7 +169,7 @@ def _account_file(data_dir: str) -> Path:
 def _save_account_config(data_dir: str, cfg: S3AccountConfig) -> None:
     target = _account_file(data_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
     ep = cfg.endpoint
     payload = json.dumps(
         {
@@ -182,11 +184,23 @@ def _save_account_config(data_dir: str, cfg: S3AccountConfig) -> None:
             "root_prefix": ep.root_prefix,
         },
         ensure_ascii=False,
-    )
-    tmp.write_text(payload, encoding="utf-8")
-    with contextlib.suppress(OSError):
-        tmp.chmod(0o600)
-    tmp.replace(target)
+    ).encode("utf-8")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            wf = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with wf:
+            wf.write(payload)
+            wf.flush()
+            os.fsync(wf.fileno())
+        tmp.replace(target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def _load_account_config(data_dir: str, expected_account_id: str | None) -> S3AccountConfig | None:
@@ -443,6 +457,8 @@ class S3Service:
         if not secret_key or has_control_char(secret_key):
             solen_plugin.fail("other", "Secret Access Key 不能为空或包含非法字符")
         style = normalize_address_style(vals.address_style)
+        if style == "virtual-hosted" and (urllib.parse.urlsplit(endpoint_url).path or "").strip("/"):
+            solen_plugin.fail("other", "Virtual-Hosted 寻址模式不支持带路径前缀的 Endpoint URL，请改用 Path-Style")
         root_prefix = normalize_prefix(vals.root_prefix)
         acc_id = hashlib.sha256(
             f"{endpoint_url}\0{region}\0{bucket}\0{root_prefix}\0{access_key}".encode()

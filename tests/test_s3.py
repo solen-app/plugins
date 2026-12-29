@@ -13,6 +13,7 @@ import queue
 import threading
 import urllib.parse
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -575,3 +576,60 @@ def test_s3_login_list_pagination_and_presigned_download(s3_server: tuple[str, b
     assert "X-Amz-Signature=" in presigned_url
     assert "X-Amz-Expires=3600" in presigned_url
     _assert_presigned_download(presigned_url, expected_payload)
+
+
+def test_s3_virtual_hosted_edge_cases_mapping_and_xml_depth() -> None:
+    # 1. bucket 名称恰好与服务前缀同名（如 "s3" / "cos"）时不能跳过桶名前缀拼接
+    cfg_s3_name = s3_sigv4.S3EndpointConfig(
+        endpoint_url="https://s3.us-east-1.amazonaws.com",
+        region="us-east-1",
+        bucket="s3",
+        access_key_id=TEST_AK,
+        secret_access_key=TEST_SK,
+        address_style="auto",
+    )
+    _, host_hdr, _, _ = s3_sigv4.build_request_target(cfg_s3_name, "a.mp4")
+    assert host_hdr == "s3.s3.us-east-1.amazonaws.com"
+
+    # 2. 已包含桶名的厂商虚拟托管端点不会重复拼接
+    cfg_already = s3_sigv4.S3EndpointConfig(
+        endpoint_url="https://media-bucket.oss-cn-hangzhou.aliyuncs.com",
+        region="oss-cn-hangzhou",
+        bucket="media-bucket",
+        access_key_id=TEST_AK,
+        secret_access_key=TEST_SK,
+        address_style="virtual-hosted",
+    )
+    _, host_already, _, _ = s3_sigv4.build_request_target(cfg_already, "a.mp4")
+    assert host_already == "media-bucket.oss-cn-hangzhou.aliyuncs.com"
+
+    # 3. 强制 virtual-hosted 下大写桶名强制转小写，且带路径前缀 Endpoint 应报错
+    cfg_upper = s3_sigv4.S3EndpointConfig(
+        endpoint_url="https://s3.us-east-1.amazonaws.com",
+        region="us-east-1",
+        bucket="MyBucket",
+        access_key_id=TEST_AK,
+        secret_access_key=TEST_SK,
+        address_style="virtual-hosted",
+    )
+    _, host_upper, _, _ = s3_sigv4.build_request_target(cfg_upper, "a.mp4")
+    assert host_upper == "mybucket.s3.us-east-1.amazonaws.com"
+
+    cfg_path_vh = s3_sigv4.S3EndpointConfig(
+        endpoint_url="https://storage.example/s3api",
+        region="us-east-1",
+        bucket="demo",
+        access_key_id=TEST_AK,
+        secret_access_key=TEST_SK,
+        address_style="virtual-hosted",
+    )
+    with pytest.raises(ValueError, match="路径前缀"):
+        s3_sigv4.build_request_target(cfg_path_vh, "a.mp4")
+
+    # 4. canonical_query_string 支持任意 Mapping（如 MappingProxyType）
+    assert s3_sigv4.canonical_query_string(MappingProxyType({"b": "2", "a": "1"})) == "a=1&b=2"
+
+    # 5. S3 XML 解析器拒绝超深嵌套攻击
+    deep_xml = b"<a>" * 70 + b"x" + b"</a>" * 70
+    with pytest.raises(Exception, match="嵌套深度"):
+        s3_xml.parse_list_objects_v2(deep_xml, current_prefix="")

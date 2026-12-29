@@ -20,6 +20,7 @@ from registry import PublishOptions, build_and_publish_index
 from registry_minisign import HostCompatProfile, select_compatible_release
 from registry_pack import (
     BuiltChannel,
+    RegistryError,
     as_dict,
     as_list,
     build_deterministic_zip_bytes,
@@ -436,3 +437,136 @@ def test_index_v2_torznab_stratification_keeps_older_hosts_safe(tmp_path: Path) 
     assert picked is not None
     assert picked["version"] == "0.1.0"
     assert picked["min_solen_version"] == "0.9.0"
+
+    # 即使手工将候选 min_solen_version 写低，op 级版本门控仍保护旧宿主
+    tampered_v2: dict[str, object] = {
+        "version": 2,
+        "plugins": [
+            {
+                "id": "tampered",
+                "channels": {
+                    "stable": [
+                        {
+                            "version": "0.1.0",
+                            "protocol": 3,
+                            "min_solen_version": "0.7.12",
+                            "ops": ["postprocess.run"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    assert (
+        select_compatible_release(
+            tampered_v2, "tampered", "stable", HostCompatProfile(solen_version="0.8.0", max_protocol=3)
+        )
+        is None
+    )
+    assert (
+        select_compatible_release(
+            tampered_v2, "tampered", "stable", HostCompatProfile(solen_version="0.8.1", max_protocol=3)
+        )
+        is not None
+    )
+
+
+def test_torznab_url_embedded_secret_redaction_and_pubdate_overflow(tmp_path: Path) -> None:
+    # 1. URL 中内嵌的 apikey 在 validate_instance 与 search 报错中都必须被脱敏
+    fixture_url_val = "EMBEDDED_URL_VALUE_999"
+
+    class _LeakTransport:
+        def get(self, _req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            return tz_http.HttpResponse(
+                status=200,
+                headers={},
+                body=f'<error code="201" description="bad query {fixture_url_val}"/>'.encode(),
+            )
+
+    app, _ = tz_mod.create_plugin(transport_factory=_LeakTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "contracts": {"torrent": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {},
+                "proxy": "",
+            }
+        )
+        val_res = _obj(
+            pipe.call(
+                {
+                    "id": 1,
+                    "op": "torrent.validate_instance",
+                    "fields": {
+                        "api": f"http://prowlarr.example/api?apikey={fixture_url_val}",
+                        "name": "",
+                        "api_key": "",
+                    },
+                }
+            )["ok"]
+        )
+        assert val_res["ok"] is False
+        assert fixture_url_val not in json.dumps(val_res)
+
+        search_res = pipe.call(
+            {
+                "id": 2,
+                "op": "torrent.search",
+                "instance": {"fields": {"api": f"http://prowlarr.example/api?apikey={fixture_url_val}", "api_key": ""}},
+                "q": "ubuntu",
+            }
+        )
+        assert "error" in search_res
+        assert fixture_url_val not in json.dumps(search_res)
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+    # 2. 极端年份/溢出 pubDate 优雅返回 None
+    assert tz_xml.parse_pub_date_iso("9999-12-31T23:59:59-12:00") is None
+
+    # 3. provides.torrent 与 postprocess 扩展名静态校验回归
+    bad_torrent_manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "bad-tz",
+        "min_solen_version": "0.9.0",
+        "name": "Bad",
+        "version": "0.1.0",
+        "author": "test",
+        "entry": "main.py",
+        "ops": ["torrent.search"],
+        "runtimes": ["python"],
+        "provides": {"torrent": {"version": 1, "search": False, "files": False}},
+    }
+    with pytest.raises(RegistryError, match="不能同时为 false"):
+        validate_manifest_compat(bad_torrent_manifest)
+
+    bad_pp_ext_manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "bad-pp",
+        "min_solen_version": "0.8.1",
+        "name": "Bad PP",
+        "version": "0.1.0",
+        "author": "test",
+        "entry": "main.py",
+        "ops": ["postprocess.run"],
+        "runtimes": ["python"],
+        "provides": {
+            "postprocess": {
+                "version": 1,
+                "actions": [{"id": "run", "title": "Run", "output_ext": "exe"}],
+            }
+        },
+    }
+    with pytest.raises(RegistryError, match="可执行或脚本扩展名"):
+        validate_manifest_compat(bad_pp_ext_manifest)

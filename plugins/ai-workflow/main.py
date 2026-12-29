@@ -46,16 +46,27 @@ def _as_bool(value: object, *, default: bool) -> bool:
     return default
 
 
+def _reject_symlink_inside_sandbox(cand: Path, resolved_out_dir: Path) -> None:
+    """在 `resolve()` 之前逐段检查目标路径在沙盒目录内的每一级均非符号链接。"""
+    if cand.is_symlink():
+        solen_plugin.fail("other", "output_path 不允许指向符号链接")
+    cur = cand
+    while cur not in (resolved_out_dir, cur.parent):
+        if cur.is_symlink():
+            solen_plugin.fail("other", "output_path 中间路径包含符号链接")
+        cur = cur.parent
+
+
 def _validate_requested_output(raw_output_path: str, resolved_out_dir: Path, resolved_input: Path) -> Path | None:
     if not raw_output_path:
         return None
     if has_control_char(raw_output_path):
         solen_plugin.fail("other", "output_path 包含非法控制字符")
-    cand = Path(raw_output_path)
-    if not cand.is_absolute():
-        cand = resolved_out_dir / cand
-    if ".." in cand.parts:
+    raw_cand = Path(raw_output_path)
+    if ".." in raw_cand.parts:
         solen_plugin.fail("other", "output_path 不允许包含 '..' 路径穿越")
+    cand = raw_cand if raw_cand.is_absolute() else (resolved_out_dir / raw_cand)
+    _reject_symlink_inside_sandbox(cand, resolved_out_dir)
     resolved_cand = cand.resolve()
     if resolved_out_dir not in resolved_cand.parents:
         solen_plugin.fail("other", "output_path 越界，必须位于宿主专属临时输出目录内")
@@ -67,7 +78,7 @@ def _validate_requested_output(raw_output_path: str, resolved_out_dir: Path, res
 def _validate_sandbox_paths(
     req: Mapping[str, object],
 ) -> tuple[Path, Path, Path | None]:
-    """严格校验只读输入文件与专属临时输出沙盒目录，杜绝源件覆盖与路径穿越。"""
+    """严格校验只读输入文件与专属临时输出沙盒目录，杜绝源件覆盖、符号链接逃逸与路径穿越。"""
     raw_input = _as_str(req.get("input") or req.get("input_path")).strip()
     raw_output_dir = _as_str(req.get("output_dir")).strip()
     raw_output_path = _as_str(req.get("output_path")).strip()
@@ -79,13 +90,15 @@ def _validate_sandbox_paths(
         solen_plugin.fail("unavailable", f"输入媒体文件不存在：{input_path.name}")
     resolved_input = input_path.resolve()
 
-    if not raw_output_dir and raw_output_path:
-        raw_output_dir = str(Path(raw_output_path).parent)
     if not raw_output_dir or has_control_char(raw_output_dir):
         solen_plugin.fail("other", "postprocess.run 缺少宿主授权的临时输出目录 output_dir")
     output_dir = Path(raw_output_dir)
+    if ".." in output_dir.parts:
+        solen_plugin.fail("other", "output_dir 不允许包含 '..' 路径段")
     if output_dir.is_symlink():
         solen_plugin.fail("other", "禁止向符号链接目录写入后处理输出")
+    if output_dir.exists() and not output_dir.is_dir():
+        solen_plugin.fail("other", "output_dir 已存在且不是目录")
     output_dir.mkdir(parents=True, exist_ok=True)
     resolved_out_dir = output_dir.resolve()
     requested_output = _validate_requested_output(raw_output_path, resolved_out_dir, resolved_input)

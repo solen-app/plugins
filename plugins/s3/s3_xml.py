@@ -9,6 +9,8 @@ from xml.parsers import expat
 import solen_plugin
 
 MAX_XML_BYTES = 16 * 1024 * 1024
+MAX_XML_DEPTH = 64
+MAX_XML_ELEMENTS = 50000
 MAX_INT64 = (1 << 63) - 1
 
 _FORBIDDEN_XML_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST)\b", re.IGNORECASE)
@@ -62,46 +64,56 @@ def reject_unsafe_xml(raw_xml: bytes) -> None:
         solen_plugin.fail("other", "拒绝解析包含 DOCTYPE 或实体声明的不安全 S3 XML 响应")
 
 
-def _parse_xml_tree(raw_xml: bytes) -> _XmlNode:
-    reject_unsafe_xml(raw_xml)
-    stack: list[_XmlNode] = []
-    root: list[_XmlNode] = []
+class _SafeTreeBuilder:
+    def __init__(self) -> None:
+        self.stack: list[_XmlNode] = []
+        self.root: list[_XmlNode] = []
+        self.element_count = 0
 
-    def _forbid_dtd(*_args: object) -> None:
+    def forbid_dtd(self, *_args: object) -> None:
         solen_plugin.fail("other", "拒绝解析包含 DOCTYPE 或实体声明的不安全 S3 XML 响应")
 
-    def _start(name: str, _attrs: dict[str, str]) -> None:
+    def start(self, name: str, _attrs: dict[str, str]) -> None:
+        self.element_count += 1
+        if self.element_count > MAX_XML_ELEMENTS:
+            solen_plugin.fail("other", f"S3 XML 节点数超出安全上限（{MAX_XML_ELEMENTS}）")
+        if len(self.stack) >= MAX_XML_DEPTH:
+            solen_plugin.fail("other", f"S3 XML 嵌套深度超出安全上限（{MAX_XML_DEPTH}）")
         node = _XmlNode(tag=_local_name(name))
-        if stack:
-            stack[-1].children.append(node)
+        if self.stack:
+            self.stack[-1].children.append(node)
         else:
-            root.append(node)
-        stack.append(node)
+            self.root.append(node)
+        self.stack.append(node)
 
-    def _end(_name: str) -> None:
-        if stack:
-            stack.pop()
+    def end(self, _name: str) -> None:
+        if self.stack:
+            self.stack.pop()
 
-    def _data(chunk: str) -> None:
-        if stack:
-            stack[-1].text_parts.append(chunk)
+    def data(self, chunk: str) -> None:
+        if self.stack:
+            self.stack[-1].text_parts.append(chunk)
 
+
+def _parse_xml_tree(raw_xml: bytes) -> _XmlNode:
+    reject_unsafe_xml(raw_xml)
+    builder = _SafeTreeBuilder()
     parser = expat.ParserCreate(namespace_separator="}")
-    parser.StartDoctypeDeclHandler = _forbid_dtd
-    parser.EntityDeclHandler = _forbid_dtd
-    parser.UnparsedEntityDeclHandler = _forbid_dtd
-    parser.NotationDeclHandler = _forbid_dtd
-    parser.StartElementHandler = _start
-    parser.EndElementHandler = _end
-    parser.CharacterDataHandler = _data
+    parser.StartDoctypeDeclHandler = builder.forbid_dtd
+    parser.EntityDeclHandler = builder.forbid_dtd
+    parser.UnparsedEntityDeclHandler = builder.forbid_dtd
+    parser.NotationDeclHandler = builder.forbid_dtd
+    parser.StartElementHandler = builder.start
+    parser.EndElementHandler = builder.end
+    parser.CharacterDataHandler = builder.data
     is_final = True
     try:
         parser.Parse(raw_xml, is_final)
     except expat.ExpatError as err:
         solen_plugin.fail("other", f"S3 返回了无法解析的 XML 响应：{err}", cause=err)
-    if not root:
+    if not builder.root:
         solen_plugin.fail("other", "S3 返回了空的 XML 响应")
-    return root[0]
+    return builder.root[0]
 
 
 def _child_text(node: _XmlNode, tag: str) -> str:

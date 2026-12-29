@@ -203,17 +203,20 @@ def parse_pub_date_iso(raw: str) -> str | None:
     parsed_dt: dt.datetime | None = None
     try:
         parsed_dt = email.utils.parsedate_to_datetime(trimmed)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         parsed_dt = None
     if parsed_dt is None:
         iso_candidate = trimmed[:-1] + "+00:00" if trimmed.endswith(("Z", "z")) else trimmed
         try:
             parsed_dt = dt.datetime.fromisoformat(iso_candidate)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     if parsed_dt.tzinfo is None:
         parsed_dt = parsed_dt.replace(tzinfo=dt.UTC)
-    return parsed_dt.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        return parsed_dt.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, ValueError):
+        return None
 
 
 def _detect_error_node(root: _XmlNode) -> TorznabApiError | None:

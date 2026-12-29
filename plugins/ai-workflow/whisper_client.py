@@ -97,6 +97,10 @@ def _atomic_write_utf8(dest: Path, text: str) -> int:
         with contextlib.suppress(OSError):
             tmp.unlink()
         solen_plugin.fail("disk", f"写入字幕文件失败：{err}", cause=err)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     return len(encoded)
 
 
