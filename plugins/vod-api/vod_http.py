@@ -229,7 +229,7 @@ def validate_stream_url(
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         solen_plugin.fail("unsupported", f"拒绝非 HTTP/HTTPS 播放协议：{scheme or 'unknown'}")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("blocked", "播放地址禁止内嵌用户名或密码")
     host = _canonical_host(parsed.hostname or "")
     if not host:
@@ -422,9 +422,19 @@ class _TargetAddr:
     port: int
 
 
+def _shutdown_socket_quietly(sock: socket.socket) -> None:
+    """跨线程协作取消仅执行 `SHUT_RDWR` 唤醒内核等待，避免跨线程 `close()` 吞掉 macOS `poll` 唤醒或复用 fd。"""
+    try:
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except OSError:
+        # 尚未完成 TCP 握手（ENOTCONN）时，退回 close 中断在途 connect()
+        with contextlib.suppress(OSError):
+            sock.close()
+
+
 def _close_socket_quietly(sock: socket.socket) -> None:
     with contextlib.suppress(OSError):
-        sock.shutdown(socket.SHUT_RDWR)
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
     with contextlib.suppress(OSError):
         sock.close()
 
@@ -445,7 +455,7 @@ def _connect_socket_cancellable(host: str, port: int, dial: _DialCtx) -> socket.
         sock = socket.socket(af, socktype, proto)
         sock.settimeout(connect_timeout)
         if dial.ctx is not None:
-            dial.ctx.on_cancel(functools.partial(_close_socket_quietly, sock))
+            dial.ctx.on_cancel(functools.partial(_shutdown_socket_quietly, sock))
         try:
             sock.connect(sockaddr)
         except OSError as err:
@@ -468,15 +478,27 @@ def _wrap_tls_cancellable(
     server_hostname: str,
     ctx: solen_plugin.Context | None,
 ) -> ssl.SSLSocket:
+    """在 TLS 握手前绑定 `SSLSocket` 取消回调，避免 `wrap_socket` detach 原 fd 后握手无法协作取消。"""
     if ctx is not None:
         ctx.check_cancelled()
+    ssl_sock: ssl.SSLSocket | None = None
     try:
-        return ssl_ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
+        ssl_sock = ssl_ctx.wrap_socket(
+            raw_sock,
+            server_hostname=server_hostname,
+            do_handshake_on_connect=False,
+        )
+        if ctx is not None:
+            ctx.on_cancel(functools.partial(_shutdown_socket_quietly, ssl_sock))
+            ctx.check_cancelled()
+        ssl_sock.do_handshake()
     except BaseException as err:
-        _close_socket_quietly(raw_sock)
+        _close_socket_quietly(ssl_sock if ssl_sock is not None else raw_sock)
         if ctx is not None and ctx.is_cancelled:
             raise solen_plugin.CancelledError from err
         raise
+    else:
+        return ssl_sock
 
 
 def _open_socks5(proxy: ParsedProxy, target: _TargetAddr, dial: _DialCtx) -> socket.socket:
@@ -605,7 +627,7 @@ def _validate_url(url: str, secret_values: Sequence[str]) -> tuple[str, str, int
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
         solen_plugin.fail("unsupported", f"不支持的影视接口地址：{redact_secrets(url, secret_values)}")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("other", "影视接口地址禁止内嵌用户名或密码")
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
@@ -703,7 +725,9 @@ class StdVodTransport:
             raise _classify_err(err, hop.secret_values, connect_phase=True) from err
 
         if ctx is not None:
-            ctx.on_cancel(conn.close)
+            sock = conn.sock
+            if isinstance(sock, socket.socket):
+                ctx.on_cancel(functools.partial(_shutdown_socket_quietly, sock))
         req_target = (
             hop.url if (hop.proxy is not None and scheme == "http" and hop.proxy.scheme in {"http", "https"}) else path
         )

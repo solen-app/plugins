@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import json
 import os
 import queue
+import socket
 import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -30,7 +32,7 @@ from registry_pack import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     import solen_plugin
 
@@ -1176,3 +1178,118 @@ def test_vod_api_single_http_per_op_and_multiplex_concurrency(tmp_path: Path) ->
     finally:
         slow_release.set()
         pipe.close()
+
+
+class _FakeCancelCtx:
+    def __init__(self) -> None:
+        self._cancelled = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def check_cancelled(self) -> None:
+        if self._cancelled:
+            raise vod_http.solen_plugin.CancelledError
+
+    def on_cancel(self, cb: Callable[[], None]) -> None:
+        if self._cancelled:
+            cb()
+        else:
+            self._callbacks.append(cb)
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        for cb in list(self._callbacks):
+            cb()
+
+
+class _ColdAdultCascadeTransport:
+    def get(self, req: object, *, ctx: solen_plugin.Context | None = None) -> object:
+        _ = ctx
+        url = str(getattr(req, "url", ""))
+        if "ac=list" in url:
+            body = json.dumps(
+                {
+                    "class": [
+                        {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+                        {"type_id": 88, "type_pid": 0, "type_name": "伦理片"},
+                        {"type_id": 89, "type_pid": 88, "type_name": "日本"},
+                    ],
+                    "list": [],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+        else:
+            body = json.dumps(
+                {
+                    "page": 1,
+                    "pagecount": 1,
+                    "list": [
+                        {"vod_id": 1, "vod_name": "星际探索", "type_id": 1, "type_name": "电影"},
+                        {"vod_id": 2, "vod_name": "深夜物语", "type_id": 89, "type_name": "日本"},
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+        return vod_http.HttpResponse(status=200, headers={}, body=body, final_url=url)
+
+
+def test_tls_handshake_cancel_empty_userinfo_and_cold_adult_cascade(tmp_path: Path) -> None:
+    """回归覆盖：HTTPS TLS 握手协作取消立即中断、空密码 userinfo 海报拦截、冷进程成人父子级联过滤。"""
+    assert vod_parser.normalize_poster_url("http://:@cdn.example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://@cdn.example/p.jpg") is None
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = int(srv.getsockname()[1])
+    accepted: list[socket.socket] = []
+
+    def _accept_and_stall() -> None:
+        with contextlib.suppress(OSError):
+            peer, _ = srv.accept()
+            accepted.append(peer)
+
+    t_srv = threading.Thread(target=_accept_and_stall, daemon=True)
+    t_srv.start()
+    fake_ctx = _FakeCancelCtx()
+    timer = threading.Timer(0.12, fake_ctx.cancel)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(vod_http.solen_plugin.CancelledError):
+            vod_http.StdVodTransport().get(
+                vod_http.HttpRequest(url=f"https://127.0.0.1:{port}/api", timeout=8.0),
+                ctx=cast("solen_plugin.Context", fake_ctx),
+            )
+    finally:
+        timer.cancel()
+        for peer in accepted:
+            with contextlib.suppress(OSError):
+                peer.close()
+        srv.close()
+        t_srv.join(timeout=1.0)
+    assert time.monotonic() - t0 < MAX_CANCEL_SECONDS
+
+    inst = {"fields": {"api": "https://mixed-catalog.example/vod", "adult": False}}
+    app1, _ = vod_mod.create_plugin(transport_factory=_ColdAdultCascadeTransport)
+    pipe1 = _PipeSession(app1)
+    try:
+        _hello(pipe1, tmp_path)
+        pipe1.call({"id": 1, "op": "video.categories", "instance": inst})
+        pipe1.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe1.close()
+
+    app2, _ = vod_mod.create_plugin(transport_factory=_ColdAdultCascadeTransport)
+    pipe2 = _PipeSession(app2)
+    try:
+        _hello(pipe2, tmp_path)
+        search_res = _obj(pipe2.call({"id": 2, "op": "video.search", "instance": inst, "q": "物语"})["ok"])
+        ids = [str(w["id"]) for w in _items(search_res["works"])]
+        assert ids == ["1"]
+        pipe2.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe2.close()

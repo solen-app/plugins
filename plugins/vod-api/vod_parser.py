@@ -481,7 +481,7 @@ def _is_valid_url_authority(parsed: urllib.parse.SplitResult) -> bool:
     host = (parsed.hostname or "").strip().lower().strip("[]")
     if not host or not _VALID_HOST_RE.fullmatch(host):
         return False
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return False
     try:
         _ = parsed.port

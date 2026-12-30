@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
+import json
+import os
 import re
 import threading
 import time
@@ -56,6 +59,9 @@ MAX_PAGE = 500
 MAX_EPISODE_ID_BYTES = 240
 CATEGORY_CACHE_TTL_SECONDS = 600.0
 CATEGORY_CACHE_MAX_ENTRIES = 128
+ADULT_CATS_CACHE_FILENAME = "vod_adult_categories.json"
+ADULT_CATS_CACHE_MAX_ENTRIES = 256
+_EMPTY_ADULT_IDS: frozenset[str] = frozenset()
 _MULTI_SLASH_RE = re.compile(r"/{2,}")
 MIN_REF_PARTS = 3
 MIN_INLINE_PARTS = 3
@@ -234,8 +240,15 @@ def _resolve_kind_for_url(url: str) -> VideoResolveKind:
     return "hls" if detect_stream_format(url) == "m3u8" else "file"
 
 
-def _is_work_adult(work: RawWork, cat_map: Mapping[str, RawCategory]) -> bool:
-    cat_adult = bool(work.type_id and (cat := cat_map.get(work.type_id)) is not None and cat.is_adult)
+def _is_work_adult(
+    work: RawWork,
+    cat_map: Mapping[str, RawCategory],
+    persisted_adult_ids: frozenset[str] = _EMPTY_ADULT_IDS,
+) -> bool:
+    cat_adult = bool(
+        work.type_id
+        and (work.type_id in persisted_adult_ids or ((cat := cat_map.get(work.type_id)) is not None and cat.is_adult))
+    )
     return cat_adult or is_adult_label(work.type_name) or is_adult_label(work.vod_class)
 
 
@@ -275,13 +288,14 @@ def _filter_works(
     works: Sequence[RawWork],
     cat_map: Mapping[str, RawCategory],
     flt: _WorkFilter,
+    persisted_adult_ids: frozenset[str] = _EMPTY_ADULT_IDS,
 ) -> list[RawWork]:
     filtered: list[RawWork] = []
     target_year = int(flt.year) if flt.year.isascii() and flt.year.isdigit() else None
     target_region = flt.region.strip().lower()
 
     for work in works:
-        if not flt.include_adult and _is_work_adult(work, cat_map):
+        if not flt.include_adult and _is_work_adult(work, cat_map, persisted_adult_ids):
             continue
         if target_year is not None and work.year is not None and work.year != target_year:
             continue
@@ -362,11 +376,69 @@ class VodApiService:
         self._transport = transport_factory()
         self._cat_lock = threading.Lock()
         self._cat_cache: dict[tuple[str, str], _CategoryCacheEntry] = {}
+        self._adult_ids_disk_cache: dict[str, dict[str, tuple[str, ...]]] = {}
 
     @staticmethod
     def _cache_key(inst: _InstanceConfig) -> tuple[str, str]:
         key_digest = hashlib.sha256(inst.api_key.encode("utf-8")).hexdigest() if inst.api_key else ""
         return (inst.api_url, key_digest)
+
+    @classmethod
+    def _adult_cache_hash(cls, inst: _InstanceConfig) -> str:
+        api_url, key_digest = cls._cache_key(inst)
+        return hashlib.sha256(f"{api_url}\0{key_digest}".encode()).hexdigest()[:24]
+
+    def _load_adult_disk_map_locked(self, cache_dir: str) -> dict[str, tuple[str, ...]]:
+        existing = self._adult_ids_disk_cache.get(cache_dir)
+        if existing is not None:
+            return existing
+        loaded: dict[str, tuple[str, ...]] = {}
+        path = Path(cache_dir) / ADULT_CATS_CACHE_FILENAME
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            if path.is_file():
+                raw_obj: object = json.loads(path.read_text(encoding="utf-8"))
+                mapped = solen_plugin.as_mapping(raw_obj)
+                if mapped is not None:
+                    for k, v in mapped.items():
+                        ids = tuple(x for x in solen_plugin.as_list(v) if isinstance(x, str) and x)
+                        loaded[k] = ids
+        self._adult_ids_disk_cache[cache_dir] = loaded
+        return loaded
+
+    def _persist_adult_ids(
+        self,
+        ctx: solen_plugin.Context,
+        inst: _InstanceConfig,
+        categories: Sequence[RawCategory],
+    ) -> None:
+        cache_dir = getattr(ctx, "cache_dir", "")
+        if not cache_dir:
+            return
+        adult_ids = tuple(sorted({c.id for c in categories if c.is_adult and c.id}))
+        inst_hash = self._adult_cache_hash(inst)
+        with self._cat_lock:
+            disk_map = self._load_adult_disk_map_locked(cache_dir)
+            if disk_map.get(inst_hash) == adult_ids:
+                return
+            if len(disk_map) >= ADULT_CATS_CACHE_MAX_ENTRIES and inst_hash not in disk_map:
+                disk_map.pop(next(iter(disk_map)))
+            disk_map[inst_hash] = adult_ids
+            payload = {k: list(v) for k, v in disk_map.items()}
+            path = Path(cache_dir) / ADULT_CATS_CACHE_FILENAME
+            tmp_path = Path(cache_dir) / f"{ADULT_CATS_CACHE_FILENAME}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with contextlib.suppress(OSError):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path.write_text(json.dumps(payload, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
+                tmp_path.replace(path)
+
+    def _peek_adult_type_ids(self, ctx: solen_plugin.Context, inst: _InstanceConfig) -> frozenset[str]:
+        cache_dir = getattr(ctx, "cache_dir", "")
+        if not cache_dir:
+            return _EMPTY_ADULT_IDS
+        inst_hash = self._adult_cache_hash(inst)
+        with self._cat_lock:
+            disk_map = self._load_adult_disk_map_locked(cache_dir)
+            return frozenset(disk_map.get(inst_hash, ()))
 
     def _request_raw(
         self,
@@ -445,7 +517,12 @@ class VodApiService:
                 return entry.categories
         return ()
 
-    def _store_categories_cache(self, inst: _InstanceConfig, categories: tuple[RawCategory, ...]) -> None:
+    def _store_categories_cache(
+        self,
+        ctx: solen_plugin.Context,
+        inst: _InstanceConfig,
+        categories: tuple[RawCategory, ...],
+    ) -> None:
         if not categories:
             return
         cache_key = self._cache_key(inst)
@@ -455,6 +532,7 @@ class VodApiService:
                 oldest_key = min(self._cat_cache, key=lambda k: self._cat_cache[k].fetched_at)
                 self._cat_cache.pop(oldest_key, None)
             self._cat_cache[cache_key] = _CategoryCacheEntry(fetched_at=now, categories=categories)
+        self._persist_adult_ids(ctx, inst, categories)
 
     def _get_categories_cached(
         self,
@@ -470,7 +548,7 @@ class VodApiService:
 
         page = self._fetch_catalog(ctx, inst, (("ac", "list"),))
         categories = page.categories
-        self._store_categories_cache(inst, categories)
+        self._store_categories_cache(ctx, inst, categories)
         return categories
 
     def handle_validate_instance(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
@@ -495,7 +573,7 @@ class VodApiService:
             return {"ok": False, "reason": reason}
 
         if catalog.categories:
-            self._store_categories_cache(inst, catalog.categories)
+            self._store_categories_cache(ctx, inst, catalog.categories)
 
         header_name = clean_single_line(
             resp.headers.get("x-site-name") or resp.headers.get("x-catalog-name") or "",
@@ -583,9 +661,12 @@ class VodApiService:
 
         catalog = self._fetch_with_fallback(ctx, inst, params)
         if catalog.categories:
-            self._store_categories_cache(inst, catalog.categories)
+            self._store_categories_cache(ctx, inst, catalog.categories)
             cat_map = {**cat_map, **{c.id: c for c in catalog.categories}}
 
+        persisted_adult_ids: frozenset[str] = (
+            _EMPTY_ADULT_IDS if inst.include_adult else self._peek_adult_type_ids(ctx, inst)
+        )
         works = _filter_works(
             catalog.works,
             cat_map,
@@ -595,6 +676,7 @@ class VodApiService:
                 region=region_filter,
                 sort=sort_mode,
             ),
+            persisted_adult_ids,
         )
         out: dict[str, object] = {
             "works": [work_to_wire(w, category_map=cat_map, fallback_kind=fallback_kind) for w in works]
@@ -617,13 +699,17 @@ class VodApiService:
         catalog = self._fetch_with_fallback(ctx, inst, params)
         cat_map = {c.id: c for c in self._peek_cached_categories(inst)}
         if catalog.categories:
-            self._store_categories_cache(inst, catalog.categories)
+            self._store_categories_cache(ctx, inst, catalog.categories)
             cat_map.update({c.id: c for c in catalog.categories})
 
+        persisted_adult_ids: frozenset[str] = (
+            _EMPTY_ADULT_IDS if inst.include_adult else self._peek_adult_type_ids(ctx, inst)
+        )
         works = _filter_works(
             catalog.works,
             cat_map,
             _WorkFilter(include_adult=inst.include_adult),
+            persisted_adult_ids,
         )
         out: dict[str, object] = {"works": [work_to_wire(w, category_map=cat_map) for w in works]}
         next_cursor = _build_next_cursor(catalog, page_num)
