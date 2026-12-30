@@ -115,6 +115,7 @@ def test_manifest_compliance_xxe_and_parser_guards() -> None:
     manifest = _obj(json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8")))
     assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.9.0", None, False)
     assert manifest["id"] == "vod-api"
+    assert manifest["version"] == "0.1.1"
     assert manifest["badge"] == "VOD"
     assert manifest["icon"] == "icon.png"
     assert manifest["min_solen_version"] == "0.9.0"
@@ -529,13 +530,15 @@ def test_vod_api_json_validate_categories_browse_and_search(vod_server: str, tmp
         assert good_val == {"ok": True, "name": "示例开放片库"}
 
         inst_default = {"fields": {"api": api_url, "api_key": TEST_API_KEY, "adult": False}}
-        cats = _items(
-            _obj(pipe.call({"id": 4, "op": "video.categories", "instance": inst_default})["ok"])["categories"]
-        )
+        cats_ok = _obj(pipe.call({"id": 4, "op": "video.categories", "instance": inst_default})["ok"])
+        assert "filters" not in cats_ok
+        cats = _items(cats_ok["categories"])
         assert len(cats) == EXPECTED_MIN_CATEGORIES
         by_id = {str(c["id"]): c for c in cats}
-        assert by_id["6"] == {"id": "6", "label": "科幻片", "kind": "movie"}
-        assert by_id["13"] == {"id": "13", "label": "国产剧", "kind": "series"}
+        assert by_id["1"] == {"id": "1", "label": "电影", "kind": "movie"}
+        assert by_id["6"] == {"id": "6", "label": "科幻片", "kind": "movie", "parent_id": "1"}
+        assert by_id["2"] == {"id": "2", "label": "连续剧", "kind": "series"}
+        assert by_id["13"] == {"id": "13", "label": "国产剧", "kind": "series", "parent_id": "2"}
         assert "99" not in by_id
 
         inst_adult = {"fields": {"api": api_url, "api_key": TEST_API_KEY, "adult": True}}
@@ -681,17 +684,17 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
     zip_bytes = build_deterministic_zip_bytes(dst, "stable")
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    zip_path = artifacts / "vod-api-stable-0.1.0.zip"
+    zip_path = artifacts / "vod-api-stable-0.1.1.zip"
     zip_path.write_bytes(zip_bytes)
     built = BuiltChannel(
         plugin_id="vod-api",
         channel="stable",
         prerelease=False,
-        manifest_version="0.1.0",
-        published_version="0.1.0",
+        manifest_version="0.1.1",
+        published_version="0.1.1",
         package_version=None,
-        tag="vod-api-stable-0.1.0",
-        asset_name="vod-api-stable-0.1.0.zip",
+        tag="vod-api-stable-0.1.1",
+        asset_name="vod-api-stable-0.1.1.zip",
         zip_path=zip_path,
         size=len(zip_bytes),
         sha256=hashlib.sha256(zip_bytes).hexdigest(),
@@ -748,7 +751,7 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
         v2_doc, "vod-api", "stable", HostCompatProfile(solen_version="0.9.0", max_protocol=3)
     )
     assert picked is not None
-    assert picked["version"] == "0.1.0"
+    assert picked["version"] == "0.1.1"
     assert picked["min_solen_version"] == "0.9.0"
 
     # registry_pack 校验 required 非布尔时拒绝
@@ -911,3 +914,115 @@ def test_vod_api_security_and_contract_edge_regressions(tmp_path: Path) -> None:
         pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
         pipe.close()
+
+
+def test_vod_api_parent_tree_orphan_adult_cascade_and_readable_kind(tmp_path: Path) -> None:
+    """验证父子两级分类 `parent_id` 透传、孤儿/自环清理、成人父分类级联过滤、无伪造 `filters` 与 `kind` 人类可读化。"""
+    json_cats_doc = json.dumps(
+        {
+            "code": 1,
+            "class": [
+                {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+                {"type_id": 6, "type_pid": 1, "type_name": "动作片"},
+                {"type_id": 7, "type_pid": 7, "type_name": "自环分类"},
+                {"type_id": 8, "type_pid": 999, "type_name": "孤儿分类"},
+                {"type_id": 90, "type_pid": 0, "type_name": "伦理片"},
+                {"type_id": 91, "type_pid": 90, "type_name": "港台"},
+                {"type_id": 92, "type_pid": 91, "type_name": "经典"},
+            ],
+            "list": [],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    xml_cats_doc = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<rss version="5.1">'
+        "<class>"
+        '<ty id="2" pid="0">连续剧</ty>'
+        '<ty id="13" pid="2">国产剧</ty>'
+        '<ty id="14" pid="888">孤儿子类</ty>'
+        '<ty id="90" pid="0">成人专区</ty>'
+        '<ty id="91" pid="90">精选</ty>'
+        "</class>"
+        '<list page="1" pagecount="1"><video>'
+        "<id>701</id><tid>13</tid><name>XML分类测试</name><type>other</type><vod_class>古装剧</vod_class>"
+        "</video></list>"
+        "</rss>"
+    ).encode()
+
+    class _TreeTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            url = str(getattr(req, "url", ""))
+            if "/xml" in url:
+                return vod_http.HttpResponse(status=200, headers={}, body=xml_cats_doc)
+            return vod_http.HttpResponse(status=200, headers={}, body=json_cats_doc)
+
+    app, _ = vod_mod.create_plugin(transport_factory=_TreeTransport)
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+
+        # 1. JSON：默认隐藏成人父分类及其全部子孙分类；孤儿 pid 与自环 pid 均不输出 parent_id；不伪造 filters
+        inst_json = {"fields": {"api": "https://catalog.example/json", "adult": False}}
+        json_ok = _obj(pipe.call({"id": 1, "op": "video.categories", "instance": inst_json})["ok"])
+        assert "filters" not in json_ok
+        json_by_id = {str(c["id"]): c for c in _items(json_ok["categories"])}
+        assert set(json_by_id) == {"1", "6", "7", "8"}
+        assert json_by_id["1"] == {"id": "1", "label": "电影", "kind": "movie"}
+        assert json_by_id["6"] == {"id": "6", "label": "动作片", "kind": "movie", "parent_id": "1"}
+        assert json_by_id["7"] == {"id": "7", "label": "自环分类", "kind": "other"}
+        assert json_by_id["8"] == {"id": "8", "label": "孤儿分类", "kind": "other"}
+        assert "parent_id" not in json_by_id["1"]
+        assert "parent_id" not in json_by_id["7"]
+        assert "parent_id" not in json_by_id["8"]
+
+        # 2. 开启 adult=True 后，成人父分类与各级子分类全部保留并正确透传 parent_id
+        inst_json_adult = {"fields": {"api": "https://catalog.example/json", "adult": True}}
+        adult_ok = _obj(pipe.call({"id": 2, "op": "video.categories", "instance": inst_json_adult})["ok"])
+        assert "filters" not in adult_ok
+        adult_by_id = {str(c["id"]): c for c in _items(adult_ok["categories"])}
+        assert adult_by_id["90"] == {"id": "90", "label": "伦理片", "kind": "movie"}
+        assert adult_by_id["91"]["parent_id"] == "90"
+        assert adult_by_id["92"]["parent_id"] == "91"
+
+        # 3. XML 双格式同样透传有效 parent_id、清理孤儿 pid 并级联过滤成人子分类
+        inst_xml = {"fields": {"api": "https://catalog.example/xml", "adult": False}}
+        xml_ok = _obj(pipe.call({"id": 3, "op": "video.categories", "instance": inst_xml})["ok"])
+        assert "filters" not in xml_ok
+        xml_by_id = {str(c["id"]): c for c in _items(xml_ok["categories"])}
+        assert set(xml_by_id) == {"2", "13", "14"}
+        assert xml_by_id["13"] == {"id": "13", "label": "国产剧", "kind": "series", "parent_id": "2"}
+        assert "parent_id" not in xml_by_id["14"]
+
+        xml_browse = _obj(pipe.call({"id": 4, "op": "video.browse", "instance": inst_xml})["ok"])
+        assert _items(xml_browse["works"])[0]["kind"] == "古装剧"
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+    # 4. work_to_wire 人类可读 kind 优先顺序与裸英文兜底
+    work_vod_class = vod_parser.parse_catalog_response(
+        json.dumps(
+            {
+                "code": 1,
+                "list": [
+                    {"vod_id": 1, "vod_name": "甲", "type_id": 1, "type_name": "电影", "vod_class": "动作片"},
+                    {"vod_id": 2, "vod_name": "乙", "type_id": 1, "type_name": "电影", "vod_class": "动作,科幻"},
+                    {"vod_id": 3, "vod_name": "丙", "type_id": 2, "type_name": "国产剧", "vod_class": "other"},
+                    {"vod_id": 4, "vod_name": "丁", "type_id": 99, "type_name": "movie", "vod_class": ""},
+                    {"vod_id": 5, "vod_name": "戊", "type_id": 99, "type_name": "other", "vod_total": 24},
+                    {"vod_id": 6, "vod_name": "己", "type_id": 99, "type_name": "other", "vod_remarks": "更新至8集"},
+                    {"vod_id": 7, "vod_name": "庚", "type_id": 99, "type_name": "other", "vod_remarks": "HD中字"},
+                    {"vod_id": 8, "vod_name": "辛", "type_id": 99, "type_name": ""},
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).works
+    wire_kinds = [vod_parser.work_to_wire(w)["kind"] for w in work_vod_class]
+    assert wire_kinds == ["动作片", "动作", "国产剧", "电影", "剧集", "剧集", "电影", "电影"]
+    for label in wire_kinds:
+        assert str(label).lower() not in {"other", "movie", "series"}
