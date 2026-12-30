@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -93,13 +94,20 @@ class _PipeSession:
             self._messages.put(None)
             self._rep_r.close()
 
-    def call(self, frame: Mapping[str, object]) -> dict[str, object]:
+    def send(self, frame: Mapping[str, object]) -> None:
         self._req_w.write(json.dumps(dict(frame), ensure_ascii=True) + "\n")
         self._req_w.flush()
+
+    def recv(self, *, timeout: float = 10.0) -> dict[str, object]:
+        msg = self._messages.get(timeout=timeout)
+        assert msg is not None, "vod-api 插件响应管道意外关闭"
+        return msg
+
+    def call(self, frame: Mapping[str, object]) -> dict[str, object]:
+        self.send(frame)
         target_id = frame["id"]
         while True:
-            msg = self._messages.get(timeout=10.0)
-            assert msg is not None, "vod-api 插件响应管道意外关闭"
+            msg = self.recv(timeout=10.0)
             if msg.get("id") == target_id and ("ok" in msg or "error" in msg):
                 return msg
 
@@ -115,10 +123,11 @@ def test_manifest_compliance_xxe_and_parser_guards() -> None:
     manifest = _obj(json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8")))
     assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.9.0", None, False)
     assert manifest["id"] == "vod-api"
-    assert manifest["version"] == "0.1.1"
+    assert manifest["version"] == "0.2.0"
     assert manifest["badge"] == "VOD"
     assert manifest["icon"] == "icon.png"
     assert manifest["min_solen_version"] == "0.9.0"
+    assert manifest["session"] == {"mode": "multiplex", "scope": "plugin"}
     assert manifest["ops"] == [
         "video.categories",
         "video.search",
@@ -155,15 +164,20 @@ def test_manifest_compliance_xxe_and_parser_guards() -> None:
     with pytest.raises(vod_parser.solen_plugin.PluginError, match="嵌套深度"):
         vod_parser.parse_catalog_response(deep_xml)
 
-    # 海报仅接受无凭据 https://，其余安全过滤为 None
+    # 海报放行无凭据公网 http:// 与 https://，严格拦截私网、回环、云元数据与含凭据地址
     assert vod_parser.normalize_poster_url("https://cdn.example/p.jpg") == "https://cdn.example/p.jpg"
+    assert vod_parser.normalize_poster_url("http://cdn.example/p.jpg") == "http://cdn.example/p.jpg"
     assert vod_parser.normalize_poster_url("//cdn.example/p.jpg") == "https://cdn.example/p.jpg"
     assert (
         vod_parser.normalize_poster_url("/img/poster.jpg", base_url="https://catalog.example/vod")
         == "https://catalog.example/img/poster.jpg"
     )
-    assert vod_parser.normalize_poster_url("http://insecure.example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://127.0.0.1/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://169.254.169.254/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://192.168.1.2/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://localhost/p.jpg") is None
     assert vod_parser.normalize_poster_url("https://user:pass@cdn.example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://user:pass@cdn.example/p.jpg") is None
 
     # HTML 简介清洗
     cleaned = vod_parser.clean_html_summary("<p>第一段&amp;剧情</p><script>alert(1)</script><br/><div>第二段</div>")
@@ -286,7 +300,7 @@ def _json_browse_payload(pg: int, tid: str) -> dict[str, object]:
                     "type_name": "国产剧",
                     "vod_year": "2025",
                     "vod_area": "中国大陆",
-                    "vod_pic": "http://insecure.example/ignored.jpg",
+                    "vod_pic": "http://cdn.example/posters/102.jpg",
                     "vod_remarks": "全24集",
                     "vod_douban_score": "0.0",
                     "vod_score": "0.0",
@@ -477,6 +491,7 @@ def _hello(pipe: _PipeSession, tmp_path: Path) -> None:
             "op": "hello",
             "protocol": 3,
             "contracts": {"video": [1]},
+            "session": {"mode": "multiplex", "role": "worker"},
             "runtimes": {"python": "python3"},
             "data_dir": str(tmp_path / "data"),
             "cache_dir": str(tmp_path / "cache"),
@@ -485,6 +500,7 @@ def _hello(pipe: _PipeSession, tmp_path: Path) -> None:
         }
     )
     assert "ok" in ack
+    assert _obj(ack["ok"])["session"] == "multiplex"
 
 
 def test_vod_api_json_validate_categories_browse_and_search(vod_server: str, tmp_path: Path) -> None:
@@ -567,7 +583,7 @@ def test_vod_api_json_validate_categories_browse_and_search(vod_server: str, tmp
         browse_all = _obj(pipe.call({"id": 7, "op": "video.browse", "instance": inst_default})["ok"])
         w2 = _items(browse_all["works"])[1]
         assert (w2["id"], w2["year"], w2["episodes_total"]) == ("102", EXPECTED_YEAR_2025, EXPECTED_EPISODES_TOTAL)
-        assert "poster" not in w2
+        assert w2["poster"] == "http://cdn.example/posters/102.jpg"
         assert "rating" not in w2
 
         browse_p2 = _obj(
@@ -684,17 +700,17 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
     zip_bytes = build_deterministic_zip_bytes(dst, "stable")
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    zip_path = artifacts / "vod-api-stable-0.1.1.zip"
+    zip_path = artifacts / "vod-api-stable-0.2.0.zip"
     zip_path.write_bytes(zip_bytes)
     built = BuiltChannel(
         plugin_id="vod-api",
         channel="stable",
         prerelease=False,
-        manifest_version="0.1.1",
-        published_version="0.1.1",
+        manifest_version="0.2.0",
+        published_version="0.2.0",
         package_version=None,
-        tag="vod-api-stable-0.1.1",
-        asset_name="vod-api-stable-0.1.1.zip",
+        tag="vod-api-stable-0.2.0",
+        asset_name="vod-api-stable-0.2.0.zip",
         zip_path=zip_path,
         size=len(zip_bytes),
         sha256=hashlib.sha256(zip_bytes).hexdigest(),
@@ -751,7 +767,7 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
         v2_doc, "vod-api", "stable", HostCompatProfile(solen_version="0.9.0", max_protocol=3)
     )
     assert picked is not None
-    assert picked["version"] == "0.1.1"
+    assert picked["version"] == "0.2.0"
     assert picked["min_solen_version"] == "0.9.0"
 
     # registry_pack 校验 required 非布尔时拒绝
@@ -1077,3 +1093,86 @@ def test_vod_api_parent_tree_orphan_adult_cascade_and_readable_kind(tmp_path: Pa
     ]
     for label in wire_kinds:
         assert str(label).lower() not in {"other", "movie", "series", "tv show"}
+
+
+EXPECTED_SINGLE_HTTP_CALLS = 3
+SLOW_REQ_ID = 100
+CANCEL_REQ_ID = 200
+MAX_CANCEL_SECONDS = 2.0
+
+
+class _CountingMultiplexTransport:
+    def __init__(self, slow_release: threading.Event) -> None:
+        self._slow_release = slow_release
+        self._lock = threading.Lock()
+        self.recorded_urls: list[str] = []
+
+    def get(self, req: object, *, ctx: solen_plugin.Context | None = None) -> object:
+        url = str(getattr(req, "url", ""))
+        with self._lock:
+            self.recorded_urls.append(url)
+        if "slow-source" in url:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if ctx is not None and ctx.is_cancelled:
+                    raise vod_http.solen_plugin.CancelledError
+                if self._slow_release.wait(0.02):
+                    break
+        if "wd=" in url:
+            body = json.dumps(_json_search_payload(1), ensure_ascii=False).encode("utf-8")
+        elif "ids=" in url:
+            body = json.dumps(_json_detail_payload("101"), ensure_ascii=False).encode("utf-8")
+        else:
+            body = json.dumps(_json_browse_payload(1, "6"), ensure_ascii=False).encode("utf-8")
+        return vod_http.HttpResponse(status=200, headers={}, body=body, final_url=url)
+
+
+def test_vod_api_single_http_per_op_and_multiplex_concurrency(tmp_path: Path) -> None:
+    """验证 0.2.0 单次 browse/search/detail 严格仅发 1 次 HTTP，且 multiplex 并发与取消互不阻塞。"""
+    slow_release = threading.Event()
+    transport = _CountingMultiplexTransport(slow_release)
+    app, _ = vod_mod.create_plugin(transport_factory=lambda: transport)
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+
+        inst = {"fields": {"api": "https://catalog.example//vod", "adult": False}}
+        pipe.call({"id": 1, "op": "video.browse", "instance": inst, "category": "6"})
+        pipe.call({"id": 2, "op": "video.search", "instance": inst, "q": "星际"})
+        pipe.call({"id": 3, "op": "video.detail", "instance": inst, "work_id": "101"})
+        assert len(transport.recorded_urls) == EXPECTED_SINGLE_HTTP_CALLS
+        assert all("ac=list" not in u for u in transport.recorded_urls)
+        assert all("//vod" not in u.split("://", 1)[1] for u in transport.recorded_urls)
+
+        slow_inst = {"fields": {"api": "https://slow-source.example/vod", "adult": False}}
+        fast_inst = {"fields": {"api": "https://fast-source.example/vod", "adult": False}}
+        pipe.send({"id": SLOW_REQ_ID, "op": "video.search", "instance": slow_inst, "q": "星际"})
+        fast_ids = list(range(101, 107))
+        for fid in fast_ids:
+            pipe.send({"id": fid, "op": "video.search", "instance": fast_inst, "q": "星际"})
+
+        fast_done: set[int] = set()
+        while len(fast_done) < len(fast_ids):
+            msg = pipe.recv(timeout=5.0)
+            raw_id = msg.get("id")
+            mid = raw_id if isinstance(raw_id, int) else -1
+            assert mid in fast_ids, f"快源尚未完成前不应收到非快源终态：{msg}"
+            assert "ok" in msg
+            fast_done.add(mid)
+
+        t0 = time.monotonic()
+        pipe.send({"id": CANCEL_REQ_ID, "op": "cancel", "target_id": SLOW_REQ_ID})
+        seen_ids: dict[int, dict[str, object]] = {}
+        while SLOW_REQ_ID not in seen_ids or CANCEL_REQ_ID not in seen_ids:
+            msg = pipe.recv(timeout=3.0)
+            raw_id = msg.get("id")
+            mid = raw_id if isinstance(raw_id, int) else -1
+            seen_ids[mid] = msg
+        assert time.monotonic() - t0 < MAX_CANCEL_SECONDS
+        assert "ok" in seen_ids[CANCEL_REQ_ID]
+        assert _obj(seen_ids[SLOW_REQ_ID]["error"])["kind"] == "cancelled"
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        slow_release.set()
+        pipe.close()

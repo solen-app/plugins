@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import http.client
 import ipaddress
 import re
@@ -20,7 +21,8 @@ import solen_plugin
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-DEFAULT_TIMEOUT = 20.0
+DEFAULT_TIMEOUT = 10.0
+DEFAULT_CONNECT_TIMEOUT = 4.0
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 3
 STREAM_CHUNK_BYTES = 65536
@@ -195,6 +197,21 @@ def _check_stream_host(
             resolved = _parse_ip(ip_str)
             if resolved is not None:
                 _check_resolved_ip(resolved, is_same_instance_host=is_same_instance_host)
+
+
+def is_public_poster_host(raw_host: str) -> bool:
+    """判断海报图片主机名是否为允许代理访问的公网域名或公网 IP（拦截本机、私网与云元数据地址）。"""
+    host = _canonical_host(raw_host)
+    if not host or not _VALID_HOST_RE.fullmatch(host):
+        return False
+    if host in _ALWAYS_BLOCKED_METADATA_HOSTS:
+        return False
+    addr = _parse_ip(host)
+    if addr is not None:
+        return addr not in _ALWAYS_BLOCKED_METADATA_IPS and not _is_non_public_ip(addr)
+    if _is_non_canonical_ipv4_host(host):
+        return False
+    return not (host in _LOCAL_HOSTNAMES or host.endswith(_LOCAL_SUFFIXES) or "." not in host)
 
 
 def validate_stream_url(
@@ -392,91 +409,157 @@ def _socks5_consume_bind(sock: socket.socket, atyp: int) -> None:
         solen_plugin.fail("proxy", f"SOCKS5 代理返回未知地址类型：{atyp}")
 
 
-def _open_socks5(proxy: ParsedProxy, target_host: str, target_port: int, timeout: float) -> socket.socket:
+@dataclass(frozen=True)
+class _DialCtx:
+    timeout: float
+    ctx: solen_plugin.Context | None
+
+
+@dataclass(frozen=True)
+class _TargetAddr:
+    scheme: str
+    host: str
+    port: int
+
+
+def _close_socket_quietly(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        sock.close()
+
+
+def _connect_socket_cancellable(host: str, port: int, dial: _DialCtx) -> socket.socket:
+    """建立 TCP 连接并在 `connect()` 前绑定协作取消回调，防止慢源阻塞触发宿主强杀常驻进程。"""
+    if dial.ctx is not None:
+        dial.ctx.check_cancelled()
+    connect_timeout = min(dial.timeout, DEFAULT_CONNECT_TIMEOUT)
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        msg = f"无法解析主机地址：{host}"
+        raise OSError(msg)
+    last_err: OSError | None = None
+    for af, socktype, proto, _canon, sockaddr in infos:
+        if dial.ctx is not None:
+            dial.ctx.check_cancelled()
+        sock = socket.socket(af, socktype, proto)
+        sock.settimeout(connect_timeout)
+        if dial.ctx is not None:
+            dial.ctx.on_cancel(functools.partial(_close_socket_quietly, sock))
+        try:
+            sock.connect(sockaddr)
+        except OSError as err:
+            last_err = err
+            _close_socket_quietly(sock)
+            if dial.ctx is not None and dial.ctx.is_cancelled:
+                raise solen_plugin.CancelledError from err
+        else:
+            sock.settimeout(dial.timeout)
+            return sock
+    if last_err is not None:
+        raise last_err
+    msg = f"无法连接目标主机：{host}:{port}"
+    raise OSError(msg)
+
+
+def _wrap_tls_cancellable(
+    raw_sock: socket.socket,
+    ssl_ctx: ssl.SSLContext,
+    server_hostname: str,
+    ctx: solen_plugin.Context | None,
+) -> ssl.SSLSocket:
+    if ctx is not None:
+        ctx.check_cancelled()
     try:
-        sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+        return ssl_ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
+    except BaseException as err:
+        _close_socket_quietly(raw_sock)
+        if ctx is not None and ctx.is_cancelled:
+            raise solen_plugin.CancelledError from err
+        raise
+
+
+def _open_socks5(proxy: ParsedProxy, target: _TargetAddr, dial: _DialCtx) -> socket.socket:
+    try:
+        sock = _connect_socket_cancellable(proxy.host, proxy.port, dial)
     except OSError as err:
         solen_plugin.fail("proxy", f"无法连接 SOCKS5 代理 {proxy.host}:{proxy.port}", cause=err)
     try:
-        sock.settimeout(timeout)
+        sock.settimeout(dial.timeout)
         _socks5_auth(sock, proxy)
-        addr_part = _socks5_addr(target_host, remote_dns=proxy.scheme == "socks5h")
-        sock.sendall(bytes([SOCKS5_VER, SOCKS5_CMD_CONNECT, 0x00]) + addr_part + struct.pack("!H", target_port))
+        addr_part = _socks5_addr(target.host, remote_dns=proxy.scheme == "socks5h")
+        sock.sendall(bytes([SOCKS5_VER, SOCKS5_CMD_CONNECT, 0x00]) + addr_part + struct.pack("!H", target.port))
         ver2, rep, _rsv, atyp = _recv_exact(sock, 4)
         if ver2 != SOCKS5_VER or rep != SOCKS5_REP_SUCCEEDED:
             solen_plugin.fail("proxy", f"SOCKS5 代理连接目标失败（状态码 {rep}）")
         _socks5_consume_bind(sock, atyp)
     except BaseException:
-        sock.close()
+        _close_socket_quietly(sock)
         raise
     return sock
 
 
-def _tunnel_over_tls_proxy(
-    p_ssl: ssl.SSLContext,
+def _send_http_connect(sock: socket.socket, proxy: ParsedProxy, target: _TargetAddr, label: str) -> None:
+    authority = _format_host_port(target.host, target.port)
+    lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+    for k, v in _proxy_basic_auth(proxy).items():
+        lines.append(f"{k}: {v}")
+    sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(1024)
+        if not chunk or len(buf) > MAX_CONNECT_HEADER_BYTES:
+            solen_plugin.fail("proxy", f"{label} 代理 CONNECT 响应异常")
+        buf.extend(chunk)
+    st_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+    if " 407 " in st_line:
+        solen_plugin.fail("proxy", f"{label} 代理要求认证（407）")
+    if " 200 " not in st_line:
+        solen_plugin.fail("proxy", f"{label} 代理 CONNECT 失败：{st_line}")
+
+
+def _tunnel_over_http_proxy(
+    p_ssl: ssl.SSLContext | None,
     target_ssl: ssl.SSLContext,
     proxy: ParsedProxy,
-    target_addr: tuple[str, int],
-    timeout: float,
+    target: _TargetAddr,
+    dial: _DialCtx,
 ) -> ssl.SSLSocket:
-    host, port = target_addr
-    authority = _format_host_port(host, port)
-    raw_ps = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+    raw_ps = _connect_socket_cancellable(proxy.host, proxy.port, dial)
+    tunnel_sock: socket.socket = (
+        _wrap_tls_cancellable(raw_ps, p_ssl, proxy.host, dial.ctx) if p_ssl is not None else raw_ps
+    )
+    label = "HTTPS" if p_ssl is not None else "HTTP"
     try:
-        ps = p_ssl.wrap_socket(raw_ps, server_hostname=proxy.host)
+        _send_http_connect(tunnel_sock, proxy, target, label)
+        return _wrap_tls_cancellable(tunnel_sock, target_ssl, target.host, dial.ctx)
     except BaseException:
-        raw_ps.close()
-        raise
-    try:
-        lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
-        for k, v in _proxy_basic_auth(proxy).items():
-            lines.append(f"{k}: {v}")
-        ps.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = ps.recv(1024)
-            if not chunk or len(buf) > MAX_CONNECT_HEADER_BYTES:
-                solen_plugin.fail("proxy", "HTTPS 代理 CONNECT 响应异常")
-            buf.extend(chunk)
-        st_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-        if " 407 " in st_line:
-            solen_plugin.fail("proxy", "HTTPS 代理要求认证（407）")
-        if " 200 " not in st_line:
-            solen_plugin.fail("proxy", f"HTTPS 代理 CONNECT 失败：{st_line}")
-        return target_ssl.wrap_socket(ps, server_hostname=host)
-    except BaseException:
-        ps.close()
+        _close_socket_quietly(tunnel_sock)
         raise
 
 
 def _open_http_proxy_conn(
-    scheme: str,
-    host: str,
-    port: int,
+    target: _TargetAddr,
     proxy: ParsedProxy,
-    timeout: float,
+    dial: _DialCtx,
 ) -> tuple[http.client.HTTPConnection, str | None]:
-    ssl_ctx = ssl.create_default_context() if scheme == "https" else None
+    ssl_ctx = ssl.create_default_context() if target.scheme == "https" else None
     p_ssl = ssl.create_default_context() if proxy.scheme == "https" else None
     proxy_headers = _proxy_basic_auth(proxy)
     try:
         if ssl_ctx is not None:
-            if p_ssl is not None:
-                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                    host, port, timeout=timeout, context=ssl_ctx
-                )
-                conn.sock = _tunnel_over_tls_proxy(p_ssl, ssl_ctx, proxy, (host, port), timeout)
-            else:
-                conn = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout, context=ssl_ctx)
-                conn.set_tunnel(host, port, headers=proxy_headers)
-                conn.connect()
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                target.host, target.port, timeout=dial.timeout, context=ssl_ctx
+            )
+            conn.sock = _tunnel_over_http_proxy(p_ssl, ssl_ctx, proxy, target, dial)
             return conn, None
-        conn = (
-            http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout, context=p_ssl)
-            if p_ssl is not None
-            else http.client.HTTPConnection(proxy.host, proxy.port, timeout=timeout)
-        )
-        conn.connect()
+        raw_ps = _connect_socket_cancellable(proxy.host, proxy.port, dial)
+        if p_ssl is not None:
+            conn = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=dial.timeout, context=p_ssl)
+            conn.sock = _wrap_tls_cancellable(raw_ps, p_ssl, proxy.host, dial.ctx)
+        else:
+            conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=dial.timeout)
+            conn.sock = raw_ps
     except OSError as err:
         if "407" in str(err):
             solen_plugin.fail("proxy", "HTTP 代理要求认证（407）", cause=err)
@@ -485,36 +568,35 @@ def _open_http_proxy_conn(
 
 
 def _open_connection(
-    scheme: str,
-    host: str,
-    port: int,
+    target: _TargetAddr,
     proxy: ParsedProxy | None,
-    timeout: float,
+    dial: _DialCtx,
 ) -> tuple[http.client.HTTPConnection, str | None]:
-    ssl_ctx = ssl.create_default_context() if scheme == "https" else None
+    ssl_ctx = ssl.create_default_context() if target.scheme == "https" else None
     if proxy is None:
-        conn: http.client.HTTPConnection = (
-            http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_ctx)
-            if ssl_ctx is not None
-            else http.client.HTTPConnection(host, port, timeout=timeout)
-        )
-        conn.connect()
+        raw_sock = _connect_socket_cancellable(target.host, target.port, dial)
+        if ssl_ctx is not None:
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                target.host, target.port, timeout=dial.timeout, context=ssl_ctx
+            )
+            conn.sock = _wrap_tls_cancellable(raw_sock, ssl_ctx, target.host, dial.ctx)
+        else:
+            conn = http.client.HTTPConnection(target.host, target.port, timeout=dial.timeout)
+            conn.sock = raw_sock
         return conn, None
     if proxy.scheme in {"socks5", "socks5h"}:
-        raw_sock = _open_socks5(proxy, host, port, timeout)
-        try:
-            wrapped = ssl_ctx.wrap_socket(raw_sock, server_hostname=host) if ssl_ctx is not None else raw_sock
-        except BaseException:
-            raw_sock.close()
-            raise
+        raw_sock = _open_socks5(proxy, target, dial)
+        wrapped: socket.socket = (
+            _wrap_tls_cancellable(raw_sock, ssl_ctx, target.host, dial.ctx) if ssl_ctx is not None else raw_sock
+        )
         conn = (
-            http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_ctx)
+            http.client.HTTPSConnection(target.host, target.port, timeout=dial.timeout, context=ssl_ctx)
             if ssl_ctx is not None
-            else http.client.HTTPConnection(host, port, timeout=timeout)
+            else http.client.HTTPConnection(target.host, target.port, timeout=dial.timeout)
         )
         conn.sock = wrapped
         return conn, None
-    return _open_http_proxy_conn(scheme, host, port, proxy, timeout)
+    return _open_http_proxy_conn(target, proxy, dial)
 
 
 def _validate_url(url: str, secret_values: Sequence[str]) -> tuple[str, str, int, str]:
@@ -610,7 +692,11 @@ class StdVodTransport:
     def _single_get(hop: _GetHop, ctx: solen_plugin.Context | None) -> HttpResponse:
         scheme, host, port, path = _validate_url(hop.url, hop.secret_values)
         try:
-            conn, proxy_auth = _open_connection(scheme, host, port, hop.proxy, hop.timeout)
+            conn, proxy_auth = _open_connection(
+                _TargetAddr(scheme, host, port),
+                hop.proxy,
+                _DialCtx(hop.timeout, ctx),
+            )
         except BaseException as err:
             if ctx is not None and ctx.is_cancelled:
                 raise solen_plugin.CancelledError from err

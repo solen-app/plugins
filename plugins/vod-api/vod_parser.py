@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from xml.parsers import expat
 
 import solen_plugin
+from vod_http import is_public_poster_host
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -490,7 +491,7 @@ def _is_valid_url_authority(parsed: urllib.parse.SplitResult) -> bool:
 
 
 def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
-    """规范化海报 URL，严格满足宿主契约仅接受无凭据 `https://` 图片地址的要求。"""
+    """规范化海报 URL，放行无凭据的公网 `http://` 与 `https://` 地址，拦截私网、本机与非法主机。"""
     raw = clean_single_line(raw_pic, 1024)
     if not raw or any(ch.isspace() for ch in raw):
         return None
@@ -504,7 +505,9 @@ def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
         return None
 
     parsed = urllib.parse.urlsplit(candidate)
-    if parsed.scheme.lower() != "https" or not _is_valid_url_authority(parsed):
+    if parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
+        return None
+    if not is_public_poster_host(parsed.hostname or ""):
         return None
     return candidate
 
