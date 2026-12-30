@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "vod-api"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-VodApi-Plugin/0.1.0"
+USER_AGENT = "Solen-VodApi-Plugin/0.1.1"
 ACCEPT_HEADER = "application/json, application/xml, text/xml, */*;q=0.8"
 MAX_PAGE = 500
 MAX_EPISODE_ID_BYTES = 240
@@ -234,7 +234,31 @@ def _resolve_kind_for_url(url: str) -> VideoResolveKind:
 
 def _is_work_adult(work: RawWork, cat_map: Mapping[str, RawCategory]) -> bool:
     cat_adult = bool(work.type_id and (cat := cat_map.get(work.type_id)) is not None and cat.is_adult)
-    return cat_adult or is_adult_label(work.type_name)
+    return cat_adult or is_adult_label(work.type_name) or is_adult_label(work.vod_class)
+
+
+def _resolve_acyclic_parent_ids(visible: Sequence[RawCategory]) -> dict[str, str]:
+    """基于当前可见分类集合构建无环父指针表，过滤孤儿、自环及 2+ 节点循环引用。"""
+    visible_ids = {c.id for c in visible}
+    raw_parents: dict[str, str] = {
+        cat.id: cat.pid for cat in visible if cat.pid and cat.pid not in {"0", cat.id} and cat.pid in visible_ids
+    }
+    safe_parents: dict[str, str] = {}
+    for cid, pid in raw_parents.items():
+        visited: set[str] = {cid}
+        cursor: str | None = pid
+        in_cycle = False
+        while cursor is not None:
+            if cursor == cid:
+                in_cycle = True
+                break
+            if cursor in visited:
+                break
+            visited.add(cursor)
+            cursor = raw_parents.get(cursor)
+        if not in_cycle:
+            safe_parents[cid] = pid
+    return safe_parents
 
 
 @dataclass(frozen=True)
@@ -467,22 +491,25 @@ class VodApiService:
         return {"ok": True, "name": final_name}
 
     def handle_categories(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
-        """拉取 `?ac=list` 并返回映射后的一二级分类列表（默认过滤成人分类）。"""
+        """拉取 `?ac=list` 并返回映射后的一二级分类列表（默认过滤成人分类并透传有效 `parent_id`）。"""
         inst = _extract_instance(req)
         if not inst.api_url:
             solen_plugin.fail("other", "缺少影视实例接口地址")
         categories = self._get_categories_cached(ctx, inst, force_refresh=True)
         visible = [c for c in categories if inst.include_adult or not c.is_adult]
-        return {
-            "categories": [
-                {
-                    "id": cat.id,
-                    "label": cat.name,
-                    "kind": cat.kind,
-                }
-                for cat in visible
-            ]
-        }
+        safe_parents = _resolve_acyclic_parent_ids(visible)
+        wire_categories: list[dict[str, object]] = []
+        for cat in visible:
+            entry: dict[str, object] = {
+                "id": cat.id,
+                "label": cat.name,
+                "kind": cat.kind,
+            }
+            parent_id = safe_parents.get(cat.id)
+            if parent_id is not None:
+                entry["parent_id"] = parent_id
+            wire_categories.append(entry)
+        return {"categories": wire_categories}
 
     def _resolve_browse_category_param(
         self,

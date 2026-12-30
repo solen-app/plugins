@@ -61,6 +61,13 @@ _TOTAL_EPS_RE = re.compile(r"(?:全|共)\s*(\d{1,4})\s*[集话話期]")
 _DIGITS_RE = re.compile(r"^\d+$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _VALID_HOST_RE = re.compile(r"^[a-z0-9._:-]+$")
+_VOD_CLASS_SPLIT_RE = re.compile(r"[\s,，、/|;；]+")
+_ENGLISH_KEY_NORM_RE = re.compile(r"[\s_/-]+")
+_MEANINGFUL_TEXT_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
+_SERIES_BADGE_RE = re.compile(
+    r"(?:(?:第|全|共|更新至?|连载至?|連載至?|至)\s*\d*\s*[集话話期]|\d+\s*[集话話期]|更新至|ep\.?\s*\d+)",
+    re.IGNORECASE,
+)
 
 _DIRECT_VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mkv", ".flv", ".webm", ".mov", ".m4v", ".ts"})
 _HTML_PAGE_EXTS: frozenset[str] = frozenset({".html", ".htm", ".php", ".asp", ".aspx", ".jsp"})
@@ -215,6 +222,40 @@ SEMANTIC_CATEGORY_KINDS: dict[str, VideoCategoryKind] = {
     "other": "other",
 }
 
+_ENGLISH_KIND_ALIASES: dict[str, VideoCategoryKind] = {
+    "movie": "movie",
+    "movies": "movie",
+    "film": "movie",
+    "films": "movie",
+    "series": "series",
+    "tv": "series",
+    "tvshow": "series",
+    "tvseries": "series",
+    "drama": "series",
+    "dramas": "series",
+    "episode": "series",
+    "episodes": "series",
+    "anime": "anime",
+    "animation": "anime",
+    "cartoon": "anime",
+    "doc": "doc",
+    "docs": "doc",
+    "documentary": "doc",
+    "variety": "variety",
+    "varietyshow": "variety",
+    "show": "variety",
+    "other": "other",
+    "others": "other",
+    "unknown": "other",
+    "none": "other",
+    "null": "other",
+    "na": "other",
+}
+
+_PLACEHOLDER_KIND_LABELS: frozenset[str] = frozenset(
+    {"暂无", "暫無", "未知", "其他", "其它", "无", "無", "默认", "默認"}
+)
+
 
 @dataclass(frozen=True)
 class RawCategory:
@@ -256,6 +297,7 @@ class RawWork:
     title: str
     type_id: str
     type_name: str
+    vod_class: str = ""
     year: int | None = None
     region: str | None = None
     language: str | None = None
@@ -386,7 +428,19 @@ def classify_category_name(name: str) -> VideoCategoryKind | None:
     return _classify_strong(name) or _classify_weak(name)
 
 
-def _resolve_categories(raw_entries: Sequence[tuple[str, str, str]]) -> tuple[RawCategory, ...]:
+def _infer_lineage_kind(lineage_names: Sequence[str]) -> VideoCategoryKind:
+    for name in lineage_names:
+        strong = _classify_strong(name)
+        if strong is not None:
+            return strong
+    for name in lineage_names:
+        weak = _classify_weak(name)
+        if weak is not None:
+            return weak
+    return "other"
+
+
+def _resolve_categories(raw_entries: Sequence[tuple[object, object, object]]) -> tuple[RawCategory, ...]:
     """将原始 `(type_id, type_pid, type_name)` 序列解析为带父子继承关系的标准分类。"""
     deduped: list[tuple[str, str, str]] = []
     seen: set[str] = set()
@@ -405,20 +459,19 @@ def _resolve_categories(raw_entries: Sequence[tuple[str, str, str]]) -> tuple[Ra
 
     result: list[RawCategory] = []
     for cid, cpid, cname in deduped:
-        parent_name = name_by_id.get(cpid, "") if cpid not in {"", "0", cid} else ""
-        grand_pid = pid_by_id.get(cpid, "0") if parent_name else "0"
-        grand_name = name_by_id.get(grand_pid, "") if grand_pid not in {"", "0", cid, cpid} else ""
+        lineage_names: list[str] = [cname]
+        visited: set[str] = {cid}
+        cursor = cpid
+        while cursor and cursor != "0" and cursor not in visited:
+            visited.add(cursor)
+            ancestor_name = name_by_id.get(cursor, "")
+            if not ancestor_name:
+                break
+            lineage_names.append(ancestor_name)
+            cursor = pid_by_id.get(cursor, "0")
 
-        adult = is_adult_label(cname) or is_adult_label(parent_name) or is_adult_label(grand_name)
-        kind = (
-            _classify_strong(cname)
-            or _classify_strong(parent_name)
-            or _classify_strong(grand_name)
-            or _classify_weak(cname)
-            or _classify_weak(parent_name)
-            or _classify_weak(grand_name)
-        )
-        final_kind: VideoCategoryKind = kind if kind is not None else "other"
+        adult = any(is_adult_label(name) for name in lineage_names)
+        final_kind = _infer_lineage_kind(lineage_names)
         result.append(RawCategory(id=cid, pid=cpid, name=cname, kind=final_kind, is_adult=adult))
     return tuple(result)
 
@@ -737,6 +790,7 @@ def _parse_xml_video(node: _XmlNode, *, base_url: str) -> RawWork | None:
         return None
     type_id = clean_single_line(_child_text(node, "tid", "type_id"), MAX_CAT_ID_BYTES)
     type_name = clean_single_line(_child_text(node, "type", "type_name"), MAX_KIND_BYTES)
+    vod_class = clean_single_line(_child_text(node, "vod_class"), MAX_KIND_BYTES)
     remarks = clean_single_line(_child_text(node, "note", "vod_remarks"), MAX_BADGE_BYTES) or None
     dl_node = _first_child(node, "dl")
     xml_lines: list[tuple[str, str]] = []
@@ -752,6 +806,7 @@ def _parse_xml_video(node: _XmlNode, *, base_url: str) -> RawWork | None:
         title=title,
         type_id=type_id,
         type_name=type_name,
+        vod_class=vod_class,
         year=_parse_year(_child_text(node, "year", "vod_year")),
         region=clean_single_line(_child_text(node, "area", "vod_area"), MAX_META_BYTES) or None,
         language=clean_single_line(_child_text(node, "lang", "vod_lang"), MAX_META_BYTES) or None,
@@ -827,6 +882,7 @@ def _parse_json_work(item: Mapping[str, object], *, base_url: str) -> RawWork | 
         return None
     type_id = clean_single_line(item.get("type_id") if "type_id" in item else item.get("tid"), MAX_CAT_ID_BYTES)
     type_name = clean_single_line(item.get("type_name") if "type_name" in item else item.get("type"), MAX_KIND_BYTES)
+    vod_class = clean_single_line(item.get("vod_class"), MAX_KIND_BYTES)
     remarks = clean_single_line(item.get("vod_remarks") or item.get("note"), MAX_BADGE_BYTES) or None
     raw_summary = item.get("vod_content") or item.get("vod_blurb") or item.get("des")
     return RawWork(
@@ -834,6 +890,7 @@ def _parse_json_work(item: Mapping[str, object], *, base_url: str) -> RawWork | 
         title=title,
         type_id=type_id,
         type_name=type_name,
+        vod_class=vod_class,
         year=_parse_year(item.get("vod_year") or item.get("year")),
         region=clean_single_line(item.get("vod_area") or item.get("area"), MAX_META_BYTES) or None,
         language=clean_single_line(item.get("vod_lang") or item.get("lang"), MAX_META_BYTES) or None,
@@ -858,14 +915,14 @@ def _parse_json_work(item: Mapping[str, object], *, base_url: str) -> RawWork | 
 
 
 def _extract_json_categories(raw_classes: object) -> tuple[RawCategory, ...]:
-    raw_entries: list[tuple[str, str, str]] = []
+    raw_entries: list[tuple[object, object, object]] = []
     for raw_cat in solen_plugin.as_list(raw_classes):
         cat = _as_mapping(raw_cat)
         if cat is None:
             continue
-        cid = str(cat.get("type_id") if "type_id" in cat else cat.get("id", ""))
-        cpid = str(cat.get("type_pid") if "type_pid" in cat else cat.get("pid", "0"))
-        cname = str(cat.get("type_name") if "type_name" in cat else cat.get("name", ""))
+        cid = cat.get("type_id") if "type_id" in cat else cat.get("id")
+        cpid = cat.get("type_pid") if "type_pid" in cat else cat.get("pid", "0")
+        cname = cat.get("type_name") if "type_name" in cat else cat.get("name")
         raw_entries.append((cid, cpid, cname))
     return _resolve_categories(raw_entries)
 
@@ -943,6 +1000,83 @@ def _build_identities(work: RawWork) -> dict[str, str]:
     return {key: val for key, val in pairs if val}
 
 
+def _lookup_english_kind_alias(text: str) -> VideoCategoryKind | None:
+    norm = _ENGLISH_KEY_NORM_RE.sub("", text.strip().lower())
+    return _ENGLISH_KIND_ALIASES.get(norm) if norm else None
+
+
+def _extract_readable_kind(
+    raw: str,
+    *,
+    split_multi: bool = False,
+    ignored_tokens: frozenset[str] = frozenset(),
+) -> tuple[str | None, VideoCategoryKind | None]:
+    """从原始分类名中提取干净的人类可读标签；若仅含裸英文枚举则返回其语义类供中文回退。"""
+    cleaned = clean_single_line(raw, MAX_KIND_BYTES)
+    if not cleaned:
+        return None, None
+    whole_alias = _lookup_english_kind_alias(cleaned)
+    if whole_alias is not None:
+        return None, whole_alias
+
+    tokens = [part.strip() for part in _VOD_CLASS_SPLIT_RE.split(cleaned)] if split_multi else [cleaned]
+    inferred_alias: VideoCategoryKind | None = None
+    for token in tokens:
+        if not token or not _MEANINGFUL_TEXT_RE.search(token):
+            continue
+        if token in _PLACEHOLDER_KIND_LABELS:
+            continue
+        if token.lower() in ignored_tokens:
+            continue
+        alias_kind = _lookup_english_kind_alias(token)
+        if alias_kind is not None:
+            if inferred_alias is None or (inferred_alias == "other" and alias_kind != "other"):
+                inferred_alias = alias_kind
+            continue
+        return clean_single_line(token, MAX_KIND_BYTES) or None, None
+    return None, inferred_alias
+
+
+def _is_episodic_work(work: RawWork) -> bool:
+    if work.episodes_total is not None and work.episodes_total > 1:
+        return True
+    return bool(work.update_badge and _SERIES_BADGE_RE.search(work.update_badge))
+
+
+def _resolve_work_kind_display(
+    work: RawWork,
+    cat: RawCategory | None,
+    fallback_kind: VideoCategoryKind,
+) -> str:
+    """解析作品展示用 `kind`：优先 `vod_class` / `type_name`，缺失或裸英文时回退中文标签。"""
+    region_tokens: frozenset[str] = (
+        frozenset(
+            part.strip().lower()
+            for part in _VOD_CLASS_SPLIT_RE.split(work.region)
+            if isinstance(part, str) and part.strip()
+        )
+        if work.region
+        else frozenset()
+    )
+    candidates: tuple[tuple[str, bool, frozenset[str]], ...] = (
+        (work.vod_class, True, region_tokens),
+        (work.type_name, False, frozenset()),
+        (cat.name if cat is not None else "", False, frozenset()),
+    )
+    alias_kind: VideoCategoryKind | None = None
+    for raw_text, split_multi, ignored in candidates:
+        readable, maybe_alias = _extract_readable_kind(raw_text, split_multi=split_multi, ignored_tokens=ignored)
+        if readable is not None:
+            return readable
+        if maybe_alias is not None and (alias_kind is None or (alias_kind == "other" and maybe_alias != "other")):
+            alias_kind = maybe_alias
+
+    for candidate_kind in (cat.kind if cat is not None else None, alias_kind, fallback_kind):
+        if candidate_kind is not None and candidate_kind != "other":
+            return KIND_DISPLAY_LABELS[candidate_kind]
+    return KIND_DISPLAY_LABELS["series"] if _is_episodic_work(work) else KIND_DISPLAY_LABELS["movie"]
+
+
 def work_to_wire(
     work: RawWork,
     *,
@@ -951,15 +1085,12 @@ def work_to_wire(
 ) -> dict[str, object]:
     """将内部 `RawWork` 转换为严格对齐宿主 `VideoWork` 契约的字典。"""
     cat = category_map.get(work.type_id) if category_map and work.type_id else None
-    kind_display = work.type_name or (cat.name if cat is not None else "")
-    if not kind_display or kind_display.lower() in SEMANTIC_CATEGORY_KINDS:
-        inferred = cat.kind if cat is not None else (classify_category_name(kind_display) or fallback_kind)
-        kind_display = KIND_DISPLAY_LABELS[inferred]
+    kind_display = _resolve_work_kind_display(work, cat, fallback_kind)
 
     out: dict[str, object] = {
         "id": work.id,
         "title": work.title,
-        "kind": clean_single_line(kind_display, MAX_KIND_BYTES) or KIND_DISPLAY_LABELS["other"],
+        "kind": kind_display,
     }
     optional_fields: tuple[tuple[str, object], ...] = (
         ("year", work.year),
