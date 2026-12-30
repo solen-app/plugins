@@ -922,15 +922,22 @@ def test_vod_api_parent_tree_orphan_adult_cascade_and_readable_kind(tmp_path: Pa
         {
             "code": 1,
             "class": [
-                {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+                {"type_id": 1, "type_pid": None, "type_name": "电影"},
+                {"type_id": None, "type_pid": 0, "type_name": None},
                 {"type_id": 6, "type_pid": 1, "type_name": "动作片"},
                 {"type_id": 7, "type_pid": 7, "type_name": "自环分类"},
                 {"type_id": 8, "type_pid": 999, "type_name": "孤儿分类"},
+                {"type_id": 20, "type_pid": 21, "type_name": "互环甲"},
+                {"type_id": 21, "type_pid": 20, "type_name": "互环乙"},
+                {"type_id": 22, "type_pid": 20, "type_name": "挂环子类"},
                 {"type_id": 90, "type_pid": 0, "type_name": "伦理片"},
                 {"type_id": 91, "type_pid": 90, "type_name": "港台"},
                 {"type_id": 92, "type_pid": 91, "type_name": "经典"},
             ],
-            "list": [],
+            "list": [
+                {"vod_id": 501, "vod_name": "正常电影", "type_id": 1, "type_name": "电影", "vod_class": "动作片"},
+                {"vod_id": 502, "vod_name": "隐藏伦理片", "type_id": 1, "type_name": "电影", "vod_class": "伦理,情色"},
+            ],
         },
         ensure_ascii=False,
     ).encode("utf-8")
@@ -969,7 +976,7 @@ def test_vod_api_parent_tree_orphan_adult_cascade_and_readable_kind(tmp_path: Pa
         json_ok = _obj(pipe.call({"id": 1, "op": "video.categories", "instance": inst_json})["ok"])
         assert "filters" not in json_ok
         json_by_id = {str(c["id"]): c for c in _items(json_ok["categories"])}
-        assert set(json_by_id) == {"1", "6", "7", "8"}
+        assert set(json_by_id) == {"1", "6", "7", "8", "20", "21", "22"}
         assert json_by_id["1"] == {"id": "1", "label": "电影", "kind": "movie"}
         assert json_by_id["6"] == {"id": "6", "label": "动作片", "kind": "movie", "parent_id": "1"}
         assert json_by_id["7"] == {"id": "7", "label": "自环分类", "kind": "other"}
@@ -977,6 +984,14 @@ def test_vod_api_parent_tree_orphan_adult_cascade_and_readable_kind(tmp_path: Pa
         assert "parent_id" not in json_by_id["1"]
         assert "parent_id" not in json_by_id["7"]
         assert "parent_id" not in json_by_id["8"]
+        # 多节点互环（20 <-> 21）双方不输出 parent_id，挂在环上的子类（22 -> 20）安全形成无环森林
+        assert "parent_id" not in json_by_id["20"]
+        assert "parent_id" not in json_by_id["21"]
+        assert json_by_id["22"]["parent_id"] == "20"
+
+        # 1.5 adult=False 时 vod_class 含成人关键词的作品同样被过滤
+        json_browse = _obj(pipe.call({"id": 15, "op": "video.browse", "instance": inst_json})["ok"])
+        assert [w["id"] for w in _items(json_browse["works"])] == ["501"]
 
         # 2. 开启 adult=True 后，成人父分类与各级子分类全部保留并正确透传 parent_id
         inst_json_adult = {"fields": {"api": "https://catalog.example/json", "adult": True}}
@@ -1017,12 +1032,48 @@ def test_vod_api_parent_tree_orphan_adult_cascade_and_readable_kind(tmp_path: Pa
                     {"vod_id": 6, "vod_name": "己", "type_id": 99, "type_name": "other", "vod_remarks": "更新至8集"},
                     {"vod_id": 7, "vod_name": "庚", "type_id": 99, "type_name": "other", "vod_remarks": "HD中字"},
                     {"vod_id": 8, "vod_name": "辛", "type_id": 99, "type_name": ""},
+                    {"vod_id": 9, "vod_name": "壬", "type_id": 2, "type_name": "国产剧", "vod_class": "2025"},
+                    {"vod_id": 10, "vod_name": "癸", "type_id": 1, "type_name": "动作片", "vod_class": "--"},
+                    {"vod_id": 11, "vod_name": "子", "type_id": 99, "type_name": "TV Show", "vod_class": ""},
+                    {
+                        "vod_id": 12,
+                        "vod_name": "丑",
+                        "type_id": 1,
+                        "type_name": "动作片",
+                        "vod_class": "动作 科幻 悬疑",
+                    },
+                    {
+                        "vod_id": 13,
+                        "vod_name": "寅",
+                        "type_id": 1,
+                        "type_name": "动作片",
+                        "vod_area": "美国",
+                        "vod_class": "美国,2024,冒险",
+                    },
+                    {"vod_id": 14, "vod_name": "卯", "type_id": 99, "type_name": "other", "vod_remarks": "HD普通话"},
+                    {"vod_id": 15, "vod_name": "辰", "type_id": 99, "type_name": "other", "vod_remarks": "敬请期待"},
                 ],
             },
             ensure_ascii=False,
         ).encode("utf-8")
     ).works
     wire_kinds = [vod_parser.work_to_wire(w)["kind"] for w in work_vod_class]
-    assert wire_kinds == ["动作片", "动作", "国产剧", "电影", "剧集", "剧集", "电影", "电影"]
+    assert wire_kinds == [
+        "动作片",
+        "动作",
+        "国产剧",
+        "电影",
+        "剧集",
+        "剧集",
+        "电影",
+        "电影",
+        "国产剧",
+        "动作片",
+        "剧集",
+        "动作",
+        "冒险",
+        "电影",
+        "电影",
+    ]
     for label in wire_kinds:
-        assert str(label).lower() not in {"other", "movie", "series"}
+        assert str(label).lower() not in {"other", "movie", "series", "tv show"}

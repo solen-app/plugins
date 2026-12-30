@@ -61,8 +61,13 @@ _TOTAL_EPS_RE = re.compile(r"(?:全|共)\s*(\d{1,4})\s*[集话話期]")
 _DIGITS_RE = re.compile(r"^\d+$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _VALID_HOST_RE = re.compile(r"^[a-z0-9._:-]+$")
-_VOD_CLASS_SPLIT_RE = re.compile(r"[,，、/|;；]+")
-_SERIES_BADGE_RE = re.compile(r"(?:[集话話期]|更新至|ep\.?\s*\d+)", re.IGNORECASE)
+_VOD_CLASS_SPLIT_RE = re.compile(r"[\s,，、/|;；]+")
+_ENGLISH_KEY_NORM_RE = re.compile(r"[\s_/-]+")
+_MEANINGFUL_TEXT_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
+_SERIES_BADGE_RE = re.compile(
+    r"(?:(?:第|全|共|更新至?|连载至?|連載至?|至)\s*\d*\s*[集话話期]|\d+\s*[集话話期]|更新至|ep\.?\s*\d+)",
+    re.IGNORECASE,
+)
 
 _DIRECT_VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mkv", ".flv", ".webm", ".mov", ".m4v", ".ts"})
 _HTML_PAGE_EXTS: frozenset[str] = frozenset({".html", ".htm", ".php", ".asp", ".aspx", ".jsp"})
@@ -225,7 +230,7 @@ _ENGLISH_KIND_ALIASES: dict[str, VideoCategoryKind] = {
     "series": "series",
     "tv": "series",
     "tvshow": "series",
-    "tv_show": "series",
+    "tvseries": "series",
     "drama": "series",
     "dramas": "series",
     "episode": "series",
@@ -237,14 +242,19 @@ _ENGLISH_KIND_ALIASES: dict[str, VideoCategoryKind] = {
     "docs": "doc",
     "documentary": "doc",
     "variety": "variety",
+    "varietyshow": "variety",
     "show": "variety",
     "other": "other",
     "others": "other",
     "unknown": "other",
     "none": "other",
     "null": "other",
-    "n/a": "other",
+    "na": "other",
 }
+
+_PLACEHOLDER_KIND_LABELS: frozenset[str] = frozenset(
+    {"暂无", "暫無", "未知", "其他", "其它", "无", "無", "默认", "默認"}
+)
 
 
 @dataclass(frozen=True)
@@ -430,7 +440,7 @@ def _infer_lineage_kind(lineage_names: Sequence[str]) -> VideoCategoryKind:
     return "other"
 
 
-def _resolve_categories(raw_entries: Sequence[tuple[str, str, str]]) -> tuple[RawCategory, ...]:
+def _resolve_categories(raw_entries: Sequence[tuple[object, object, object]]) -> tuple[RawCategory, ...]:
     """将原始 `(type_id, type_pid, type_name)` 序列解析为带父子继承关系的标准分类。"""
     deduped: list[tuple[str, str, str]] = []
     seen: set[str] = set()
@@ -905,14 +915,14 @@ def _parse_json_work(item: Mapping[str, object], *, base_url: str) -> RawWork | 
 
 
 def _extract_json_categories(raw_classes: object) -> tuple[RawCategory, ...]:
-    raw_entries: list[tuple[str, str, str]] = []
+    raw_entries: list[tuple[object, object, object]] = []
     for raw_cat in solen_plugin.as_list(raw_classes):
         cat = _as_mapping(raw_cat)
         if cat is None:
             continue
-        cid = str(cat.get("type_id") if "type_id" in cat else cat.get("id", ""))
-        cpid = str(cat.get("type_pid") if "type_pid" in cat else cat.get("pid", "0"))
-        cname = str(cat.get("type_name") if "type_name" in cat else cat.get("name", ""))
+        cid = cat.get("type_id") if "type_id" in cat else cat.get("id")
+        cpid = cat.get("type_pid") if "type_pid" in cat else cat.get("pid", "0")
+        cname = cat.get("type_name") if "type_name" in cat else cat.get("name")
         raw_entries.append((cid, cpid, cname))
     return _resolve_categories(raw_entries)
 
@@ -990,17 +1000,35 @@ def _build_identities(work: RawWork) -> dict[str, str]:
     return {key: val for key, val in pairs if val}
 
 
-def _extract_readable_kind(raw: str, *, split_multi: bool = False) -> tuple[str | None, VideoCategoryKind | None]:
+def _lookup_english_kind_alias(text: str) -> VideoCategoryKind | None:
+    norm = _ENGLISH_KEY_NORM_RE.sub("", text.strip().lower())
+    return _ENGLISH_KIND_ALIASES.get(norm) if norm else None
+
+
+def _extract_readable_kind(
+    raw: str,
+    *,
+    split_multi: bool = False,
+    ignored_tokens: frozenset[str] = frozenset(),
+) -> tuple[str | None, VideoCategoryKind | None]:
     """从原始分类名中提取干净的人类可读标签；若仅含裸英文枚举则返回其语义类供中文回退。"""
     cleaned = clean_single_line(raw, MAX_KIND_BYTES)
     if not cleaned:
         return None, None
+    whole_alias = _lookup_english_kind_alias(cleaned)
+    if whole_alias is not None:
+        return None, whole_alias
+
     tokens = [part.strip() for part in _VOD_CLASS_SPLIT_RE.split(cleaned)] if split_multi else [cleaned]
     inferred_alias: VideoCategoryKind | None = None
     for token in tokens:
-        if not token:
+        if not token or not _MEANINGFUL_TEXT_RE.search(token):
             continue
-        alias_kind = _ENGLISH_KIND_ALIASES.get(token.lower())
+        if token in _PLACEHOLDER_KIND_LABELS:
+            continue
+        if token.lower() in ignored_tokens:
+            continue
+        alias_kind = _lookup_english_kind_alias(token)
         if alias_kind is not None:
             if inferred_alias is None or (inferred_alias == "other" and alias_kind != "other"):
                 inferred_alias = alias_kind
@@ -1021,14 +1049,23 @@ def _resolve_work_kind_display(
     fallback_kind: VideoCategoryKind,
 ) -> str:
     """解析作品展示用 `kind`：优先 `vod_class` / `type_name`，缺失或裸英文时回退中文标签。"""
-    candidates: tuple[tuple[str, bool], ...] = (
-        (work.vod_class, True),
-        (work.type_name, False),
-        (cat.name if cat is not None else "", False),
+    region_tokens: frozenset[str] = (
+        frozenset(
+            part.strip().lower()
+            for part in _VOD_CLASS_SPLIT_RE.split(work.region)
+            if isinstance(part, str) and part.strip()
+        )
+        if work.region
+        else frozenset()
+    )
+    candidates: tuple[tuple[str, bool, frozenset[str]], ...] = (
+        (work.vod_class, True, region_tokens),
+        (work.type_name, False, frozenset()),
+        (cat.name if cat is not None else "", False, frozenset()),
     )
     alias_kind: VideoCategoryKind | None = None
-    for raw_text, split_multi in candidates:
-        readable, maybe_alias = _extract_readable_kind(raw_text, split_multi=split_multi)
+    for raw_text, split_multi, ignored in candidates:
+        readable, maybe_alias = _extract_readable_kind(raw_text, split_multi=split_multi, ignored_tokens=ignored)
         if readable is not None:
             return readable
         if maybe_alias is not None and (alias_kind is None or (alias_kind == "other" and maybe_alias != "other")):
