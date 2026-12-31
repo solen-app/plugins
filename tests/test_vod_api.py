@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import json
 import os
 import queue
+import socket
 import threading
+import time
 import urllib.parse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -29,7 +32,7 @@ from registry_pack import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     import solen_plugin
 
@@ -93,13 +96,20 @@ class _PipeSession:
             self._messages.put(None)
             self._rep_r.close()
 
-    def call(self, frame: Mapping[str, object]) -> dict[str, object]:
+    def send(self, frame: Mapping[str, object]) -> None:
         self._req_w.write(json.dumps(dict(frame), ensure_ascii=True) + "\n")
         self._req_w.flush()
+
+    def recv(self, *, timeout: float = 10.0) -> dict[str, object]:
+        msg = self._messages.get(timeout=timeout)
+        assert msg is not None, "vod-api 插件响应管道意外关闭"
+        return msg
+
+    def call(self, frame: Mapping[str, object]) -> dict[str, object]:
+        self.send(frame)
         target_id = frame["id"]
         while True:
-            msg = self._messages.get(timeout=10.0)
-            assert msg is not None, "vod-api 插件响应管道意外关闭"
+            msg = self.recv(timeout=10.0)
             if msg.get("id") == target_id and ("ok" in msg or "error" in msg):
                 return msg
 
@@ -115,10 +125,11 @@ def test_manifest_compliance_xxe_and_parser_guards() -> None:
     manifest = _obj(json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8")))
     assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.9.0", None, False)
     assert manifest["id"] == "vod-api"
-    assert manifest["version"] == "0.1.1"
+    assert manifest["version"] == "0.2.0"
     assert manifest["badge"] == "VOD"
     assert manifest["icon"] == "icon.png"
     assert manifest["min_solen_version"] == "0.9.0"
+    assert manifest["session"] == {"mode": "multiplex", "scope": "plugin"}
     assert manifest["ops"] == [
         "video.categories",
         "video.search",
@@ -155,15 +166,20 @@ def test_manifest_compliance_xxe_and_parser_guards() -> None:
     with pytest.raises(vod_parser.solen_plugin.PluginError, match="嵌套深度"):
         vod_parser.parse_catalog_response(deep_xml)
 
-    # 海报仅接受无凭据 https://，其余安全过滤为 None
+    # 海报放行无凭据公网 http:// 与 https://，严格拦截私网、回环、云元数据与含凭据地址
     assert vod_parser.normalize_poster_url("https://cdn.example/p.jpg") == "https://cdn.example/p.jpg"
+    assert vod_parser.normalize_poster_url("http://cdn.example/p.jpg") == "http://cdn.example/p.jpg"
     assert vod_parser.normalize_poster_url("//cdn.example/p.jpg") == "https://cdn.example/p.jpg"
     assert (
         vod_parser.normalize_poster_url("/img/poster.jpg", base_url="https://catalog.example/vod")
         == "https://catalog.example/img/poster.jpg"
     )
-    assert vod_parser.normalize_poster_url("http://insecure.example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://127.0.0.1/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://169.254.169.254/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://192.168.1.2/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://localhost/p.jpg") is None
     assert vod_parser.normalize_poster_url("https://user:pass@cdn.example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("http://user:pass@cdn.example/p.jpg") is None
 
     # HTML 简介清洗
     cleaned = vod_parser.clean_html_summary("<p>第一段&amp;剧情</p><script>alert(1)</script><br/><div>第二段</div>")
@@ -286,7 +302,7 @@ def _json_browse_payload(pg: int, tid: str) -> dict[str, object]:
                     "type_name": "国产剧",
                     "vod_year": "2025",
                     "vod_area": "中国大陆",
-                    "vod_pic": "http://insecure.example/ignored.jpg",
+                    "vod_pic": "http://cdn.example/posters/102.jpg",
                     "vod_remarks": "全24集",
                     "vod_douban_score": "0.0",
                     "vod_score": "0.0",
@@ -477,6 +493,7 @@ def _hello(pipe: _PipeSession, tmp_path: Path) -> None:
             "op": "hello",
             "protocol": 3,
             "contracts": {"video": [1]},
+            "session": {"mode": "multiplex", "role": "worker"},
             "runtimes": {"python": "python3"},
             "data_dir": str(tmp_path / "data"),
             "cache_dir": str(tmp_path / "cache"),
@@ -485,6 +502,7 @@ def _hello(pipe: _PipeSession, tmp_path: Path) -> None:
         }
     )
     assert "ok" in ack
+    assert _obj(ack["ok"])["session"] == "multiplex"
 
 
 def test_vod_api_json_validate_categories_browse_and_search(vod_server: str, tmp_path: Path) -> None:
@@ -567,7 +585,7 @@ def test_vod_api_json_validate_categories_browse_and_search(vod_server: str, tmp
         browse_all = _obj(pipe.call({"id": 7, "op": "video.browse", "instance": inst_default})["ok"])
         w2 = _items(browse_all["works"])[1]
         assert (w2["id"], w2["year"], w2["episodes_total"]) == ("102", EXPECTED_YEAR_2025, EXPECTED_EPISODES_TOTAL)
-        assert "poster" not in w2
+        assert w2["poster"] == "http://cdn.example/posters/102.jpg"
         assert "rating" not in w2
 
         browse_p2 = _obj(
@@ -684,17 +702,17 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
     zip_bytes = build_deterministic_zip_bytes(dst, "stable")
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    zip_path = artifacts / "vod-api-stable-0.1.1.zip"
+    zip_path = artifacts / "vod-api-stable-0.2.0.zip"
     zip_path.write_bytes(zip_bytes)
     built = BuiltChannel(
         plugin_id="vod-api",
         channel="stable",
         prerelease=False,
-        manifest_version="0.1.1",
-        published_version="0.1.1",
+        manifest_version="0.2.0",
+        published_version="0.2.0",
         package_version=None,
-        tag="vod-api-stable-0.1.1",
-        asset_name="vod-api-stable-0.1.1.zip",
+        tag="vod-api-stable-0.2.0",
+        asset_name="vod-api-stable-0.2.0.zip",
         zip_path=zip_path,
         size=len(zip_bytes),
         sha256=hashlib.sha256(zip_bytes).hexdigest(),
@@ -751,7 +769,7 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
         v2_doc, "vod-api", "stable", HostCompatProfile(solen_version="0.9.0", max_protocol=3)
     )
     assert picked is not None
-    assert picked["version"] == "0.1.1"
+    assert picked["version"] == "0.2.0"
     assert picked["min_solen_version"] == "0.9.0"
 
     # registry_pack 校验 required 非布尔时拒绝
@@ -786,6 +804,25 @@ def test_vod_api_security_and_contract_edge_regressions(tmp_path: Path) -> None:
             "https://rebind.example/stream.m3u8",
             allowed_local_host="catalog.example",
             dns_resolver=_rebind_dns,
+        )
+
+    # Clash / Surge TUN Fake-IP (198.18.0.0/15)：公网域名 DNS 解析命中放行，字面量 IP 直连仍阻断
+    def _fake_ip_dns(_host: str) -> list[str]:
+        return ["198.18.0.42"]
+
+    assert (
+        vod_http.validate_stream_url(
+            "https://cdn.public-vod.example/play/index.m3u8",
+            allowed_local_host="catalog.example",
+            dns_resolver=_fake_ip_dns,
+        )
+        == "https://cdn.public-vod.example/play/index.m3u8"
+    )
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://198.18.0.42/play/index.m3u8",
+            allowed_local_host="catalog.example",
+            resolve_dns=False,
         )
 
     # 2. 分类关键词优先级与父子继承：剧情片/喜剧片/欧美电影/电影->欧美 均精准映射为 movie
@@ -1077,3 +1114,524 @@ def test_vod_api_parent_tree_orphan_adult_cascade_and_readable_kind(tmp_path: Pa
     ]
     for label in wire_kinds:
         assert str(label).lower() not in {"other", "movie", "series", "tv show"}
+
+
+EXPECTED_SINGLE_HTTP_CALLS = 3
+SLOW_REQ_ID = 100
+CANCEL_REQ_ID = 200
+MAX_CANCEL_SECONDS = 2.0
+
+
+class _CountingMultiplexTransport:
+    def __init__(self, slow_release: threading.Event) -> None:
+        self._slow_release = slow_release
+        self._lock = threading.Lock()
+        self.recorded_urls: list[str] = []
+
+    def get(self, req: object, *, ctx: solen_plugin.Context | None = None) -> object:
+        url = str(getattr(req, "url", ""))
+        with self._lock:
+            self.recorded_urls.append(url)
+        if "slow-source" in url:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if ctx is not None and ctx.is_cancelled:
+                    raise vod_http.solen_plugin.CancelledError
+                if self._slow_release.wait(0.02):
+                    break
+        if "wd=" in url:
+            body = json.dumps(_json_search_payload(1), ensure_ascii=False).encode("utf-8")
+        elif "ids=" in url:
+            body = json.dumps(_json_detail_payload("101"), ensure_ascii=False).encode("utf-8")
+        else:
+            body = json.dumps(_json_browse_payload(1, "6"), ensure_ascii=False).encode("utf-8")
+        return vod_http.HttpResponse(status=200, headers={}, body=body, final_url=url)
+
+
+def test_vod_api_single_http_per_op_and_multiplex_concurrency(tmp_path: Path) -> None:
+    """验证 0.2.0 单次 browse/search/detail 严格仅发 1 次 HTTP，且 multiplex 并发与取消互不阻塞。"""
+    slow_release = threading.Event()
+    transport = _CountingMultiplexTransport(slow_release)
+    app, _ = vod_mod.create_plugin(transport_factory=lambda: transport)
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+
+        inst = {"fields": {"api": "https://catalog.example//vod", "adult": False}}
+        pipe.call({"id": 1, "op": "video.browse", "instance": inst, "category": "6"})
+        pipe.call({"id": 2, "op": "video.search", "instance": inst, "q": "星际"})
+        pipe.call({"id": 3, "op": "video.detail", "instance": inst, "work_id": "101"})
+        assert len(transport.recorded_urls) == EXPECTED_SINGLE_HTTP_CALLS
+        assert all("ac=list" not in u for u in transport.recorded_urls)
+        assert all("//vod" not in u.split("://", 1)[1] for u in transport.recorded_urls)
+
+        slow_inst = {"fields": {"api": "https://slow-source.example/vod", "adult": False}}
+        fast_inst = {"fields": {"api": "https://fast-source.example/vod", "adult": False}}
+        pipe.send({"id": SLOW_REQ_ID, "op": "video.search", "instance": slow_inst, "q": "星际"})
+        fast_ids = list(range(101, 107))
+        for fid in fast_ids:
+            pipe.send({"id": fid, "op": "video.search", "instance": fast_inst, "q": "星际"})
+
+        fast_done: set[int] = set()
+        while len(fast_done) < len(fast_ids):
+            msg = pipe.recv(timeout=5.0)
+            raw_id = msg.get("id")
+            mid = raw_id if isinstance(raw_id, int) else -1
+            assert mid in fast_ids, f"快源尚未完成前不应收到非快源终态：{msg}"
+            assert "ok" in msg
+            fast_done.add(mid)
+
+        t0 = time.monotonic()
+        pipe.send({"id": CANCEL_REQ_ID, "op": "cancel", "target_id": SLOW_REQ_ID})
+        seen_ids: dict[int, dict[str, object]] = {}
+        while SLOW_REQ_ID not in seen_ids or CANCEL_REQ_ID not in seen_ids:
+            msg = pipe.recv(timeout=3.0)
+            raw_id = msg.get("id")
+            mid = raw_id if isinstance(raw_id, int) else -1
+            seen_ids[mid] = msg
+        assert time.monotonic() - t0 < MAX_CANCEL_SECONDS
+        assert "ok" in seen_ids[CANCEL_REQ_ID]
+        assert _obj(seen_ids[SLOW_REQ_ID]["error"])["kind"] == "cancelled"
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        slow_release.set()
+        pipe.close()
+
+
+class _FakeCancelCtx:
+    def __init__(self) -> None:
+        self._cancelled = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def check_cancelled(self) -> None:
+        if self._cancelled:
+            raise vod_http.solen_plugin.CancelledError
+
+    def on_cancel(self, cb: Callable[[], None]) -> None:
+        if self._cancelled:
+            cb()
+        else:
+            self._callbacks.append(cb)
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        for cb in list(self._callbacks):
+            cb()
+
+
+class _ColdAdultCascadeTransport:
+    def get(self, req: object, *, ctx: solen_plugin.Context | None = None) -> object:
+        _ = ctx
+        url = str(getattr(req, "url", ""))
+        if "ac=list" in url:
+            body = json.dumps(
+                {
+                    "class": [
+                        {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+                        {"type_id": 88, "type_pid": 0, "type_name": "伦理片"},
+                        {"type_id": 89, "type_pid": 88, "type_name": "日本"},
+                    ],
+                    "list": [],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+        else:
+            body = json.dumps(
+                {
+                    "page": 1,
+                    "pagecount": 1,
+                    "list": [
+                        {"vod_id": 1, "vod_name": "星际探索", "type_id": 1, "type_name": "电影"},
+                        {"vod_id": 2, "vod_name": "深夜物语", "type_id": 89, "type_name": "日本"},
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+        return vod_http.HttpResponse(status=200, headers={}, body=body, final_url=url)
+
+
+def test_tls_handshake_cancel_empty_userinfo_and_cold_adult_cascade(tmp_path: Path) -> None:
+    """回归覆盖：HTTPS TLS 握手协作取消立即中断、空密码 userinfo 海报拦截、冷进程成人父子级联过滤。"""
+    assert vod_parser.normalize_poster_url("http://:@cdn.example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://@cdn.example/p.jpg") is None
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = int(srv.getsockname()[1])
+    accepted: list[socket.socket] = []
+
+    def _accept_and_stall() -> None:
+        with contextlib.suppress(OSError):
+            peer, _ = srv.accept()
+            accepted.append(peer)
+
+    t_srv = threading.Thread(target=_accept_and_stall, daemon=True)
+    t_srv.start()
+    fake_ctx = _FakeCancelCtx()
+    timer = threading.Timer(0.12, fake_ctx.cancel)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(vod_http.solen_plugin.CancelledError):
+            vod_http.StdVodTransport().get(
+                vod_http.HttpRequest(url=f"https://127.0.0.1:{port}/api", timeout=8.0),
+                ctx=cast("solen_plugin.Context", fake_ctx),
+            )
+    finally:
+        timer.cancel()
+        for peer in accepted:
+            with contextlib.suppress(OSError):
+                peer.close()
+        srv.close()
+        t_srv.join(timeout=1.0)
+    assert time.monotonic() - t0 < MAX_CANCEL_SECONDS
+
+    inst = {"fields": {"api": "https://mixed-catalog.example/vod", "adult": False}}
+    app1, _ = vod_mod.create_plugin(transport_factory=_ColdAdultCascadeTransport)
+    pipe1 = _PipeSession(app1)
+    try:
+        _hello(pipe1, tmp_path)
+        pipe1.call({"id": 1, "op": "video.categories", "instance": inst})
+        pipe1.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe1.close()
+
+    app2, _ = vod_mod.create_plugin(transport_factory=_ColdAdultCascadeTransport)
+    pipe2 = _PipeSession(app2)
+    try:
+        _hello(pipe2, tmp_path)
+        search_res = _obj(pipe2.call({"id": 2, "op": "video.search", "instance": inst, "q": "物语"})["ok"])
+        ids = [str(w["id"]) for w in _items(search_res["works"])]
+        assert ids == ["1"]
+        pipe2.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe2.close()
+
+
+class _ParentFallbackTransport:
+    def __init__(self) -> None:
+        self.requested_t: list[str] = []
+
+    def get(self, req: object, *, ctx: solen_plugin.Context | None = None) -> object:
+        _ = ctx
+        url = str(getattr(req, "url", ""))
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        ac = (qs.get("ac") or [""])[0]
+        tid = (qs.get("t") or [""])[0]
+        pg = int((qs.get("pg") or ["1"])[0])
+        if ac == "list":
+            payload: dict[str, object] = {
+                "code": 1,
+                "class": [
+                    {"type_id": 2, "type_pid": 0, "type_name": "剧集"},
+                    {"type_id": 20, "type_pid": 2, "type_name": "国产剧"},
+                    {"type_id": 21, "type_pid": 2, "type_name": "韩剧"},
+                    {"type_id": 22, "type_pid": 2, "type_name": "空壳子类"},
+                    {"type_id": 23, "type_pid": 2, "type_name": "伦理剧"},
+                ],
+                "list": [],
+            }
+        else:
+            self.requested_t.append(f"{tid}:p{pg}")
+            if tid == "2":
+                payload = {"code": 1, "page": pg, "pagecount": 0, "total": 0, "list": []}
+            elif tid == "20":
+                payload = {
+                    "code": 1,
+                    "page": pg,
+                    "pagecount": 2,
+                    "total": 40,
+                    "list": [
+                        {"vod_id": f"c20-{pg}-1", "vod_name": "国产剧甲", "type_id": 20, "type_name": "国产剧"},
+                        {"vod_id": f"c20-{pg}-2", "vod_name": "国产剧乙", "type_id": 20, "type_name": "国产剧"},
+                    ],
+                }
+            elif tid == "21":
+                payload = {
+                    "code": 1,
+                    "page": pg,
+                    "pagecount": 1,
+                    "total": 1,
+                    "list": [
+                        {"vod_id": f"c21-{pg}-1", "vod_name": "韩剧甲", "type_id": 21, "type_name": "韩剧"},
+                    ],
+                }
+            elif tid == "23":
+                payload = {
+                    "code": 1,
+                    "page": pg,
+                    "pagecount": 1,
+                    "total": 1,
+                    "list": [
+                        {"vod_id": "adult-1", "vod_name": "成人内容", "type_id": 23, "type_name": "伦理剧"},
+                    ],
+                }
+            else:
+                payload = {"code": 1, "page": pg, "pagecount": 0, "total": 0, "list": []}
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return vod_http.HttpResponse(status=200, headers={}, body=body, final_url=url)
+
+
+def test_html_landing_page_error_and_parent_category_child_aggregation(tmp_path: Path) -> None:
+    """验证停站 HTML 网页报可读错误，以及空父分类自动聚合可见子分类且叶子空分类如实返回空。"""
+    for html_doc in (
+        b"<!DOCTYPE html><html lang='en'><head><title>Parked</title></head><body>Notice</body></html>",
+        b"<!-- 123456 -->\n <!doctype HTML>\n<html><body>Challenge</body></html>",
+        b"<html lang='zh'><body>Maintenance</body></html>",
+    ):
+        with pytest.raises(vod_parser.solen_plugin.PluginError) as exc_info:
+            vod_parser.parse_catalog_response(html_doc)
+        assert exc_info.value.kind == "other"
+        assert "返回了网页而非视频目录接口" in exc_info.value.detail
+
+    transport = _ParentFallbackTransport()
+    app, _ = vod_mod.create_plugin(transport_factory=lambda: transport)
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+        inst = {"fields": {"api": "https://parent-agg.example/vod", "adult": False}}
+        # 冷缓存直接请求空父分类 t=2：应按需读取分类表并并发聚合可见子分类（跳过成人子类 23）
+        res = _obj(pipe.call({"id": 1, "op": "video.browse", "instance": inst, "category": "2"})["ok"])
+        work_ids = [str(w["id"]) for w in _items(res["works"])]
+        assert work_ids == ["c20-1-1", "c21-1-1", "c20-1-2"]
+        assert res.get("next") == "2"
+        assert all(not tag.startswith("23:") for tag in transport.requested_t)
+
+        # 第 2 页聚合：仅保留 pagecount >= 2 的子类 20，已耗尽子类 21 不重复回卷
+        page2_res = _obj(
+            pipe.call({"id": 20, "op": "video.browse", "instance": inst, "category": "2", "cursor": "2"})["ok"]
+        )
+        page2_ids = [str(w["id"]) for w in _items(page2_res["works"])]
+        assert page2_ids == ["c20-2-1", "c20-2-2"]
+        assert "next" not in page2_res
+
+        # 叶子空分类 t=22：不触发子分类聚合，如实返回空
+        before_count = len(transport.requested_t)
+        leaf_res = _obj(pipe.call({"id": 2, "op": "video.browse", "instance": inst, "category": "22"})["ok"])
+        assert _items(leaf_res["works"]) == []
+        assert "next" not in leaf_res
+        assert len(transport.requested_t) == before_count + 1
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def test_public_same_host_ssrf_block_and_cms_dirty_fields_sanitization() -> None:
+    """验证公网域名同主机不再跨端口放行私网/NAT64 IP，并清洗采集站脏备注、假高分与乱码分类。"""
+
+    def _local_dns(_host: str) -> list[str]:
+        return ["127.0.0.1"]
+
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://evil.example:6379/secret.m3u8",
+            allowed_local_host="evil.example",
+            dns_resolver=_local_dns,
+        )
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://[64:ff9b::a9fe:a9fe]/a.m3u8",
+            allowed_local_host="catalog.example",
+            resolve_dns=False,
+        )
+    # 显式私网实例仅放行精确同 (scheme, host, port)，跨端口拒绝
+    assert (
+        vod_http.validate_stream_url(
+            "http://192.168.1.50:8096/v.m3u8",
+            allowed_local_host="192.168.1.50",
+            allowed_local_origin=("http", "192.168.1.50", 8096),
+            resolve_dns=False,
+        )
+        == "http://192.168.1.50:8096/v.m3u8"
+    )
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://192.168.1.50:6379/v.m3u8",
+            allowed_local_host="192.168.1.50",
+            allowed_local_origin=("http", "192.168.1.50", 8096),
+            resolve_dns=False,
+        )
+
+    page = vod_parser.parse_catalog_response(
+        json.dumps(
+            {
+                "code": 1,
+                "list": [
+                    {
+                        "vod_id": 1,
+                        "vod_name": "无声的回响.",
+                        "type_id": 6,
+                        "type_name": "动作片",
+                        "vod_class": "35wanghongtoutiao",
+                        "vod_remarks": "1",
+                        "vod_douban_score": "0.0",
+                        "vod_score": "10.0",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    wire = vod_parser.work_to_wire(page.works[0])
+    assert wire["title"] == "无声的回响"
+    assert wire["kind"] == "动作片"
+    assert "update_badge" not in wire
+    assert "rating" not in wire
+
+
+def test_vod_api_review_hardening_proxy_ssrf_whatwg_host_cancel_and_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归代理路径目标 SSRF 拦截、非规范 IPv4 阻断、跨端口升级拦截、WHATWG 海报主机、单请求 proxy 与取消透传。"""
+    transport = vod_http.StdVodTransport()
+
+    # 1. 非规范 IPv4（169.254.43518 / 198.18.1 / 0xc6120001）与字面量 Fake-IP 无论直连或走代理均须被拦截
+    for bad_url, proxy in (
+        ("http://169.254.43518/latest/meta-data/", "http://127.0.0.1:7890"),
+        ("http://198.18.1/vod", ""),
+        ("http://0xc6120001/vod", ""),
+        ("http://198.18.0.1/vod", ""),
+        ("http://instance-data/latest/meta-data/", "socks5h://127.0.0.1:1080"),
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as exc_info:
+            transport.get(vod_http.HttpRequest(url=bad_url, proxy=proxy))
+        assert exc_info.value.kind == "blocked"
+
+    # 2. 代理模式下公网域名 DNS 重绑定指向 127.0.0.1 或 169.254.169.254 须在连接代理前阻断
+    def _rebind_getaddrinfo(
+        host: object,
+        port: object,
+        *_extra: object,
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[str, int]]]:
+        p = int(port) if isinstance(port, int) else 80
+        if str(host) == "rebind.attacker.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", p))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
+
+    monkeypatch.setattr(vod_http.socket, "getaddrinfo", _rebind_getaddrinfo)
+    for proxy_url in ("http://127.0.0.1:7890", "socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as rebind_exc:
+            transport.get(vod_http.HttpRequest(url="http://rebind.attacker.example/vod", proxy=proxy_url))
+        assert rebind_exc.value.kind == "blocked"
+    monkeypatch.undo()
+
+    # 3. http -> https 升级仅允许 80->443 或同端口，跨端口重定向拒绝
+    assert vod_http.is_safe_redirect(
+        "http://catalog.example/vod",
+        "https://catalog.example/vod",
+        has_secrets=False,
+    )
+    assert not vod_http.is_safe_redirect(
+        "http://192.168.1.50:8080/vod",
+        "https://192.168.1.50:6379/vod",
+        has_secrets=False,
+    )
+
+    # 4. 单段/空用户名/空密码 userinfo 与 + 编码含空格密钥全量脱敏
+    for cred_url in (
+        "ftp://my_secret_token_123@files.example/vod",
+        "ftp://:my_secret_pass_123@files.example/vod",
+        "ftp://my_secret_user_123:@files.example/vod",
+    ):
+        redacted = vod_http.redact_secrets(cred_url)
+        assert "my_secret" not in redacted
+    assert "secret123" not in vod_http.redact_secrets("bad Bearer+secret123", ("Bearer secret123",))
+
+    # 5. 畸形方括号 URL / base_url 与 WHATWG 纯数字/十六进制末段海报主机绝不崩溃或透传非法海报
+    assert vod_parser.normalize_poster_url("https://cdn[1].example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("/p.jpg", base_url="https://[::1:8080/vod") is None
+    assert vod_http.safe_urljoin("https://catalog.example/vod", "//bad[host/evil") is None
+    assert vod_parser.normalize_poster_url("https://img.server.01/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://cdn.0x10/p.jpg") is None
+
+    # 6. multiplex 单请求 proxy 覆盖进程默认代理，且 validate_instance 收到 CancelledError 如实上抛
+    seen_proxies: list[str] = []
+    should_cancel = False
+
+    class _ProxyCancelTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            seen_proxies.append(str(getattr(req, "proxy", "")))
+            if should_cancel:
+                raise vod_http.solen_plugin.CancelledError
+            return vod_http.HttpResponse(
+                status=200,
+                headers={},
+                body=b'{"code": 1, "class": [{"type_id": 1, "type_name": "Movie"}]}',
+            )
+
+    app, _ = vod_mod.create_plugin(transport_factory=_ProxyCancelTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "session": {"mode": "multiplex", "scope": "plugin"},
+                "contracts": {"video": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "proxy": "http://127.0.0.1:7890",
+            }
+        )
+        # 空 userinfo 与畸形 IPv6 优雅返回 ok=False，绝不抛未捕获 ValueError
+        for req_id, invalid_api in enumerate(("https://:@catalog.example/vod", "http://[::1:8080/vod"), start=10):
+            res = _obj(
+                pipe.call(
+                    {
+                        "id": req_id,
+                        "op": "video.validate_instance",
+                        "fields": {"api": invalid_api},
+                    }
+                )["ok"]
+            )
+            assert res["ok"] is False
+
+        # 单请求显式 NO_PROXY (proxy="") 必须覆盖进程级 hello proxy
+        ok_res = _obj(
+            pipe.call(
+                {
+                    "id": 20,
+                    "op": "video.validate_instance",
+                    "fields": {"api": "http://127.0.0.1:8080/vod"},
+                    "proxy": "",
+                }
+            )["ok"]
+        )
+        assert ok_res["ok"] is True
+        assert seen_proxies[-1] == ""
+
+        # CancelledError 必须返回协议级 cancelled 错误，不能被吞成 {"ok": False}
+        should_cancel = True
+        cancelled_wire = pipe.call(
+            {
+                "id": 21,
+                "op": "video.validate_instance",
+                "fields": {"api": "https://catalog.example/vod"},
+            }
+        )
+        assert _obj(cancelled_wire["error"])["kind"] == "cancelled"
+
+        # 非法端口本地实例搭配内联 episode_id 绝不退回无端口校验放行跨端口本地地址
+        cross_port_ep = pipe.call(
+            {
+                "id": 22,
+                "op": "video.resolve",
+                "instance": {"fields": {"api": "http://127.0.0.1:99999/vod"}},
+                "episode_id": "u:h:aHR0cDovLzEyNy4wLjAuMTo2Mzc5L3NlY3JldC5tM3U4",
+            }
+        )
+        assert _obj(cross_port_ep["error"])["kind"] == "blocked"
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()

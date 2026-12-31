@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from xml.parsers import expat
 
 import solen_plugin
+from vod_http import is_public_poster_host, safe_urljoin, safe_urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -44,13 +45,20 @@ MAX_SUMMARY_BYTES = 4096
 MAX_LINE_ID_BYTES = 128
 MAX_LINE_NAME_BYTES = 128
 MAX_EP_NAME_BYTES = 128
+MAX_LINES_PER_WORK = 32
+MAX_EPISODES_PER_LINE = 5000
 MIN_POSITIVE_SCORE = 0.01
+MIN_CREDIBLE_FALLBACK_SCORE = 3.6
 MAX_RATING_SCORE = 100.0
+MIN_TITLE_DOT_TRIM_LEN = 2
+MAX_BARE_DIGIT_REMARK_LEN = 3
+MIN_ASCII_JUNK_SLUG_LEN = 6
 HLS_PRIORITY = 0
 MP4_PRIORITY = 1
 OTHER_PRIORITY = 2
 
 _FORBIDDEN_XML_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST)\b", re.IGNORECASE)
+_HTML_PAGE_RE = re.compile(rb"^(?:<!--.*?-->\s*)*(?:<!\s*doctype\s+html\b|<html\b)", re.IGNORECASE | re.DOTALL)
 _SCRIPT_STYLE_RE = re.compile(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>")
 _BLOCK_TAG_RE = re.compile(r"(?i)<\s*(?:br\s*/?|/?(?:p|div|li|tr|h[1-6]|blockquote))\b[^>]*>")
 _ANY_TAG_RE = re.compile(r"<[^>]+>")
@@ -480,7 +488,7 @@ def _is_valid_url_authority(parsed: urllib.parse.SplitResult) -> bool:
     host = (parsed.hostname or "").strip().lower().strip("[]")
     if not host or not _VALID_HOST_RE.fullmatch(host):
         return False
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return False
     try:
         _ = parsed.port
@@ -490,7 +498,7 @@ def _is_valid_url_authority(parsed: urllib.parse.SplitResult) -> bool:
 
 
 def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
-    """规范化海报 URL，严格满足宿主契约仅接受无凭据 `https://` 图片地址的要求。"""
+    """规范化海报 URL，放行无凭据的公网 `http://` 与 `https://` 地址，拦截私网、本机与非法主机。"""
     raw = clean_single_line(raw_pic, 1024)
     if not raw or any(ch.isspace() for ch in raw):
         return None
@@ -499,12 +507,17 @@ def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
     elif raw.startswith(("https://", "http://")):
         candidate = raw
     elif base_url and raw.startswith("/"):
-        candidate = urllib.parse.urljoin(base_url, raw)
+        joined = safe_urljoin(base_url, raw)
+        if joined is None:
+            return None
+        candidate = joined
     else:
         return None
 
-    parsed = urllib.parse.urlsplit(candidate)
-    if parsed.scheme.lower() != "https" or not _is_valid_url_authority(parsed):
+    parsed = safe_urlsplit(candidate)
+    if parsed is None or parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
+        return None
+    if not is_public_poster_host(parsed.hostname or ""):
         return None
     return candidate
 
@@ -534,8 +547,27 @@ def _parse_year(raw: object) -> int | None:
     return val if MIN_VALID_YEAR <= val <= MAX_VALID_YEAR else None
 
 
+def _clean_work_title(raw: object) -> str:
+    title = clean_single_line(raw, MAX_TITLE_BYTES)
+    while len(title) >= MIN_TITLE_DOT_TRIM_LEN and title.endswith(".") and not title.endswith(".."):
+        prev = title[-2]
+        if prev.isascii() and prev.isalpha():
+            break
+        title = title[:-1].rstrip()
+    return title
+
+
+def _clean_remarks(raw: object) -> str | None:
+    text = clean_single_line(raw, MAX_BADGE_BYTES)
+    if not text:
+        return None
+    if _DIGITS_RE.fullmatch(text) and len(text) <= MAX_BARE_DIGIT_REMARK_LEN:
+        return None
+    return text
+
+
 def _parse_rating(primary: object, fallback: object) -> str | None:
-    for candidate in (primary, fallback):
+    for is_fallback, candidate in ((False, primary), (True, fallback)):
         text = clean_single_line(candidate, MAX_RATING_BYTES)
         if not text:
             continue
@@ -544,6 +576,8 @@ def _parse_rating(primary: object, fallback: object) -> str | None:
         except ValueError:
             continue
         if not math.isfinite(score) or score < MIN_POSITIVE_SCORE or score > MAX_RATING_SCORE:
+            continue
+        if is_fallback and (score < MIN_CREDIBLE_FALLBACK_SCORE or score in {9.0, 10.0}):
             continue
         formatted = f"{score:.1f}" if score == round(score, 1) else f"{score:.2f}".rstrip("0").rstrip(".")
         return clean_single_line(formatted, MAX_RATING_BYTES) or None
@@ -584,18 +618,20 @@ def _normalize_media_url(raw_url: str) -> str | None:
     cleaned = html.unescape(raw_url).strip()
     if not cleaned or _CTRL_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
         return None
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
+    parsed = safe_urlsplit(cleaned)
+    if parsed is None or parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
         return None
     return cleaned
 
 
 def detect_stream_format(url: str) -> VideoLineFormat | None:
     """识别单集 URL 的媒体直链格式（`m3u8` / `mp4`），网页播放页返回 `None`。"""
-    parsed = urllib.parse.urlsplit(url)
+    parsed = safe_urlsplit(url)
+    if parsed is None:
+        return None
     path_lower = urllib.parse.unquote(parsed.path or "").lower()
     query_lower = urllib.parse.unquote(parsed.query or "").lower()
-    if path_lower.endswith(".m3u8") or ".m3u8" in path_lower:
+    if ".m3u8" in path_lower:
         return "m3u8"
     if any(path_lower.endswith(ext) for ext in _DIRECT_VIDEO_EXTS):
         return "mp4"
@@ -603,9 +639,7 @@ def detect_stream_format(url: str) -> VideoLineFormat | None:
         return None
     if ".m3u8" in query_lower:
         return "m3u8"
-    if any(ext in query_lower for ext in (".mp4", ".mkv", ".flv")):
-        return "mp4"
-    return None
+    return "mp4" if any(ext in query_lower for ext in (".mp4", ".mkv", ".flv")) else None
 
 
 def _infer_quality(line_name: str, episodes: Sequence[ParsedEpisode]) -> str | None:
@@ -620,6 +654,8 @@ def _infer_quality(line_name: str, episodes: Sequence[ParsedEpisode]) -> str | N
 def _parse_episode_list(raw_block: str) -> list[ParsedEpisode]:
     episodes: list[ParsedEpisode] = []
     for raw_entry in raw_block.split("#"):
+        if len(episodes) >= MAX_EPISODES_PER_LINE:
+            break
         entry = raw_entry.strip()
         if not entry:
             continue
@@ -663,7 +699,7 @@ def parse_play_lines(work: RawWork) -> list[ParsedLine]:
 
     parsed_lines: list[tuple[int, ParsedLine]] = []
     seen_line_ids: set[str] = set()
-    for orig_idx, (raw_name, raw_block) in enumerate(raw_pairs):
+    for orig_idx, (raw_name, raw_block) in enumerate(raw_pairs[:MAX_LINES_PER_WORK]):
         episodes = _parse_episode_list(raw_block)
         if not episodes:
             continue
@@ -785,13 +821,13 @@ def _child_text(node: _XmlNode, *tags: str) -> str:
 
 def _parse_xml_video(node: _XmlNode, *, base_url: str) -> RawWork | None:
     vid = clean_single_line(_child_text(node, "id", "vod_id"), MAX_ID_BYTES)
-    title = clean_single_line(_child_text(node, "name", "vod_name"), MAX_TITLE_BYTES)
+    title = _clean_work_title(_child_text(node, "name", "vod_name"))
     if not vid or not title:
         return None
     type_id = clean_single_line(_child_text(node, "tid", "type_id"), MAX_CAT_ID_BYTES)
     type_name = clean_single_line(_child_text(node, "type", "type_name"), MAX_KIND_BYTES)
     vod_class = clean_single_line(_child_text(node, "vod_class"), MAX_KIND_BYTES)
-    remarks = clean_single_line(_child_text(node, "note", "vod_remarks"), MAX_BADGE_BYTES) or None
+    remarks = _clean_remarks(_child_text(node, "note", "vod_remarks"))
     dl_node = _first_child(node, "dl")
     xml_lines: list[tuple[str, str]] = []
     if dl_node is not None:
@@ -877,13 +913,13 @@ def _as_mapping(value: object) -> Mapping[str, object] | None:
 
 def _parse_json_work(item: Mapping[str, object], *, base_url: str) -> RawWork | None:
     vid = clean_single_line(item.get("vod_id") if "vod_id" in item else item.get("id"), MAX_ID_BYTES)
-    title = clean_single_line(item.get("vod_name") if "vod_name" in item else item.get("name"), MAX_TITLE_BYTES)
+    title = _clean_work_title(item.get("vod_name") if "vod_name" in item else item.get("name"))
     if not vid or not title:
         return None
     type_id = clean_single_line(item.get("type_id") if "type_id" in item else item.get("tid"), MAX_CAT_ID_BYTES)
     type_name = clean_single_line(item.get("type_name") if "type_name" in item else item.get("type"), MAX_KIND_BYTES)
     vod_class = clean_single_line(item.get("vod_class"), MAX_KIND_BYTES)
-    remarks = clean_single_line(item.get("vod_remarks") or item.get("note"), MAX_BADGE_BYTES) or None
+    remarks = _clean_remarks(item.get("vod_remarks") or item.get("note"))
     raw_summary = item.get("vod_content") or item.get("vod_blurb") or item.get("des")
     return RawWork(
         id=vid,
@@ -930,7 +966,7 @@ def _extract_json_categories(raw_classes: object) -> tuple[RawCategory, ...]:
 def _parse_json_catalog(raw_bytes: bytes, *, base_url: str) -> CatalogPage:
     try:
         decoded = json.loads(raw_bytes.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as err:
         solen_plugin.fail("other", f"接口返回了无法解析的 JSON：{err}", cause=err)
 
     doc = _as_mapping(decoded)
@@ -991,6 +1027,8 @@ def parse_catalog_response(raw_bytes: bytes, *, base_url: str = "") -> CatalogPa
     if first == b"{":
         return _parse_json_catalog(stripped, base_url=base_url)
     if first == b"<":
+        if _HTML_PAGE_RE.match(stripped[:4096]):
+            solen_plugin.fail("other", "该片源返回了网页而非视频目录接口（站点可能已停服、跳转或触发访问防护）")
         return _parse_xml_catalog(stripped, base_url=base_url)
     return solen_plugin.fail("other", "视频目录接口返回的不是合法的 JSON 或 XML 响应")
 
@@ -1032,6 +1070,11 @@ def _extract_readable_kind(
         if alias_kind is not None:
             if inferred_alias is None or (inferred_alias == "other" and alias_kind != "other"):
                 inferred_alias = alias_kind
+            continue
+        # 过滤采集站 vod_class 中的纯 ASCII 账号名/乱码标识（如 "35wanghongtoutiao"、"vip01"）
+        if token.isascii() and (
+            any(ch.isdigit() for ch in token) or (" " not in token and len(token) >= MIN_ASCII_JUNK_SLUG_LEN)
+        ):
             continue
         return clean_single_line(token, MAX_KIND_BYTES) or None, None
     return None, inferred_alias

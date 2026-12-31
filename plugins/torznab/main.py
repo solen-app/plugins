@@ -16,8 +16,10 @@ from torznab_http import (
     HttpRequest,
     StdTorznabTransport,
     TorznabTransport,
+    clean_single_line_utf8,
     has_control_char,
     redact_secrets,
+    safe_urlsplit,
 )
 from torznab_xml import TorznabItem, parse_caps_xml, parse_search_feed
 
@@ -26,9 +28,12 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "torznab"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-Torznab-Plugin/0.1.0"
+USER_AGENT = "Solen-Torznab-Plugin/0.1.1"
 DEFAULT_PAGE_LIMIT = 50
 MAX_OFFSET = 10000
+_SECRET_QUERY_KEYS: frozenset[str] = frozenset(
+    {"apikey", "api_key", "access_token", "token", "passkey", "key", "auth", "secret", "password", "passwd", "pwd"}
+)
 
 _CATEGORY_MAP: dict[str, str] = {
     "movie": "2000",
@@ -53,17 +58,24 @@ def _as_dict(value: object) -> dict[str, object]:
     return dict(mapped) if mapped is not None else {}
 
 
+def _effective_proxy(req: Mapping[str, object], ctx: solen_plugin.Context) -> str:
+    raw = req.get("proxy")
+    return raw.strip() if isinstance(raw, str) else ctx.proxy
+
+
 def _normalize_api_url(raw_url: str) -> tuple[str, list[tuple[str, str]]]:
     """校验并拆分用户输入的 Torznab API 地址，保留其基础路径与已有非冲突查询参数。"""
     trimmed = raw_url.strip()
     if not trimmed or has_control_char(trimmed):
         solen_plugin.fail("other", "Torznab 接口地址为空或包含非法字符")
-    parsed = urllib.parse.urlsplit(trimmed)
+    parsed = safe_urlsplit(trimmed)
+    if parsed is None:
+        solen_plugin.fail("other", "Torznab 接口地址 URL 格式无效")
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
         solen_plugin.fail("other", "Torznab 接口地址须以 http:// 或 https:// 开头")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("other", "请勿在接口地址中拼接用户名或密码")
     try:
         port = parsed.port
@@ -92,7 +104,7 @@ def _build_torznab_url(
     merged.extend(params)
     secret_values: list[str] = []
     for k, v in existing:
-        if k.lower() in {"apikey", "api_key", "token", "passkey"} and v.strip():
+        if k.lower() in _SECRET_QUERY_KEYS and v.strip():
             secret_values.append(v.strip())
     if api_key.strip():
         merged.append(("apikey", api_key.strip()))
@@ -159,8 +171,9 @@ def _dedupe_and_sort(items: Sequence[TorznabItem], sort_mode: str) -> list[Torzn
 
 
 def _item_to_wire(item: TorznabItem) -> dict[str, object]:
+    safe_name = clean_single_line_utf8(item.name, 512) or item.infohash
     out: dict[str, object] = {
-        "name": item.name,
+        "name": safe_name,
         "infohash": item.infohash,
         "size": item.size,
         "seeders": item.seeders,
@@ -183,6 +196,7 @@ class TorznabService:
     def handle_validate_instance(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """调用 `?t=caps` 校验 Torznab 实例有效性并返回默认实例名称。"""
         api_url, custom_name, api_key = _extract_instance_fields(req)
+        effective_proxy = _effective_proxy(req, ctx)
         all_secrets: tuple[str, ...] = (api_key,) if api_key else ()
         try:
             caps_url, all_secrets = _build_torznab_url(api_url, api_key=api_key, params=(("t", "caps"),))
@@ -190,7 +204,7 @@ class TorznabService:
                 HttpRequest(
                     url=caps_url,
                     headers={"User-Agent": USER_AGENT, "Accept": "application/xml, application/rss+xml, text/xml"},
-                    proxy=ctx.proxy,
+                    proxy=effective_proxy,
                     secrets=all_secrets,
                 ),
                 ctx=ctx,
@@ -202,12 +216,23 @@ class TorznabService:
             if resp.status != HTTP_OK:
                 return {"ok": False, "reason": f"Torznab 实例返回异常状态码 HTTP {resp.status}"}
             caps = parse_caps_xml(resp.body)
+        except solen_plugin.CancelledError:
+            raise
         except solen_plugin.PluginError as err:
-            return {"ok": False, "reason": redact_secrets(err.detail, all_secrets)}
+            if err.kind == "cancelled":
+                raise
+            reason = clean_single_line_utf8(redact_secrets(err.detail, all_secrets), 256) or "Torznab 实例校验失败"
+            return {"ok": False, "reason": reason}
 
-        host_fallback = urllib.parse.urlsplit(api_url).hostname or "Torznab"
-        final_name = custom_name or caps.server_title or host_fallback
-        return {"ok": True, "name": final_name[:128]}
+        parsed_api = safe_urlsplit(api_url)
+        host_fallback = (parsed_api.hostname if parsed_api is not None else None) or "Torznab"
+        final_name = (
+            clean_single_line_utf8(custom_name, 128)
+            or clean_single_line_utf8(caps.server_title, 128)
+            or clean_single_line_utf8(host_fallback, 128)
+            or "Torznab"
+        )
+        return {"ok": True, "name": final_name}
 
     def handle_search(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """向用户配置的 Torznab 实例发起标准 `?t=search` 查询并返回去重排序后的种子列表。"""
@@ -235,7 +260,7 @@ class TorznabService:
             HttpRequest(
                 url=search_url,
                 headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/xml, text/xml"},
-                proxy=ctx.proxy,
+                proxy=_effective_proxy(req, ctx),
                 secrets=secret_values,
             ),
             ctx=ctx,

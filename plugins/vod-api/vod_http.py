@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import http.client
 import ipaddress
 import re
@@ -20,7 +21,8 @@ import solen_plugin
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-DEFAULT_TIMEOUT = 20.0
+DEFAULT_TIMEOUT = 10.0
+DEFAULT_CONNECT_TIMEOUT = 4.0
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 3
 STREAM_CHUNK_BYTES = 65536
@@ -54,9 +56,18 @@ IPV6_BYTES = 16
 MAX_SOCKS_CREDS_BYTES = 255
 MAX_DOMAIN_BYTES = 255
 
-_SECRET_QUERY_RE = re.compile(r"(?i)((?:api_?key|token|passkey|key|auth|secret)=)[^&\s\"']+")
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)((?:api_?key|access_?token|token|passkey|key|auth|secret|password|passwd|pwd)=)[^&\s\"']+"
+)
 _AUTH_RE = re.compile(r"(?i)\b(Basic|Bearer|Token)\s+[^\s\"',;]+")
-_URL_CREDS_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_URL_CREDS_RE = re.compile(r"://[^/\s?#]*@")
+_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+_TUN_FAKE_IP_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+_RFC2606_TLDS: tuple[str, ...] = (".example", ".invalid", ".test")
+_RFC2606_DOMAINS: frozenset[str] = frozenset(
+    {"example", "invalid", "test", "example.com", "example.org", "example.net"}
+)
+_RFC2606_DOMAIN_SUFFIXES: tuple[str, ...] = (".example.com", ".example.org", ".example.net")
 
 _ALWAYS_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
@@ -67,6 +78,7 @@ _ALWAYS_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
         "metadata.google.internal",
         "metadata.goog",
         "metadata",
+        "instance-data",
     }
 )
 _ALWAYS_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
@@ -80,8 +92,26 @@ _ALWAYS_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Ad
 _LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "localhost.localdomain"})
 _LOCAL_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal", ".home.arpa")
 _VALID_HOST_RE = re.compile(r"^[a-z0-9._:-]+$")
-_NON_CANONICAL_IPV4_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$")
-_MAX_IPV4_LABELS = 4
+_CANONICAL_IPV4_OCTET_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+_WHATWG_HEX_LABEL_RE = re.compile(r"^0x[0-9a-f]*$")
+_IPV4_OCTET_COUNT = 4
+_MAX_IPV4_OCTET = 255
+
+
+def safe_urlsplit(raw_url: str) -> urllib.parse.SplitResult | None:
+    """安全调用 `urllib.parse.urlsplit`，捕获畸形方括号等引发的 `ValueError`。"""
+    try:
+        return urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return None
+
+
+def safe_urljoin(base_url: str, ref_url: str) -> str | None:
+    """安全调用 `urllib.parse.urljoin`，捕获畸形 `Location` 或 `base_url` 引发的 `ValueError`。"""
+    try:
+        return urllib.parse.urljoin(base_url, ref_url)
+    except ValueError:
+        return None
 
 
 def has_control_char(text: str) -> bool:
@@ -96,9 +126,9 @@ def redact_secrets(text: str, secret_values: Sequence[str] = ()) -> str:
         item = raw.strip()
         if len(item) >= MIN_SECRET_REDACT_LEN:
             cleaned = cleaned.replace(item, "<redacted>")
-            quoted = urllib.parse.quote(item, safe="")
-            if len(quoted) >= MIN_SECRET_REDACT_LEN:
-                cleaned = cleaned.replace(quoted, "<redacted>")
+            for encoded in (urllib.parse.quote(item, safe=""), urllib.parse.quote_plus(item)):
+                if len(encoded) >= MIN_SECRET_REDACT_LEN:
+                    cleaned = cleaned.replace(encoded, "<redacted>")
     cleaned = _SECRET_QUERY_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _AUTH_RE.sub(r"\1 <redacted>", cleaned)
     return _URL_CREDS_RE.sub("://<redacted>@", cleaned)
@@ -114,8 +144,16 @@ def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None
         addr = ipaddress.ip_address(candidate)
     except ValueError:
         return None
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr.sixtofour is not None:
+            return addr.sixtofour
+        if addr.teredo is not None:
+            server_ip, client_ip = addr.teredo
+            return client_ip if _is_non_public_ip(client_ip) else server_ip
+        if addr in _NAT64_NETWORK:
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return addr
 
 
@@ -131,23 +169,58 @@ def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     )
 
 
+def _is_canonical_ipv4(host: str) -> bool:
+    parts = host.split(".")
+    if len(parts) != _IPV4_OCTET_COUNT:
+        return False
+    return all(_CANONICAL_IPV4_OCTET_RE.fullmatch(p) is not None and int(p) <= _MAX_IPV4_OCTET for p in parts)
+
+
 def _is_non_canonical_ipv4_host(host: str) -> bool:
-    """识别并拦截八进制、十六进制或缩略形式的非规范 IPv4 主机名（如 `127.1`、`0x7f.0.0.1`、`169.254.43518`）。"""
+    """按 WHATWG URL 规范拦截八进制/十六进制/缩略 IPv4（如 `198.18.1`、`169.254.43518`）及纯数字/十六进制末段主机。"""
     if ":" in host:
         return False
     labels = host.split(".")
-    if not (1 <= len(labels) <= _MAX_IPV4_LABELS):
+    if any(not lbl for lbl in labels):
+        return True
+    last = labels[-1]
+    ends_in_number = (last.isascii() and last.isdigit()) or (_WHATWG_HEX_LABEL_RE.fullmatch(last) is not None)
+    if not ends_in_number:
         return False
-    return all(_NON_CANONICAL_IPV4_LABEL_RE.fullmatch(lbl) is not None for lbl in labels)
+    return not _is_canonical_ipv4(host)
+
+
+def is_explicit_local_host(raw_host: str) -> bool:
+    """判断主机名是否为用户显式配置的本机/局域网私网主机（排除公网域名与云元数据保留地址）。"""
+    host = _canonical_host(raw_host)
+    if not host or host in _ALWAYS_BLOCKED_METADATA_HOSTS:
+        return False
+    addr = _parse_ip(host)
+    if addr is not None:
+        if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
+            return False
+        if isinstance(addr, ipaddress.IPv4Address) and addr in _TUN_FAKE_IP_NETWORK:
+            return False
+        return _is_non_public_ip(addr)
+    if _is_non_canonical_ipv4_host(host):
+        return False
+    return host in _LOCAL_HOSTNAMES or host.endswith(_LOCAL_SUFFIXES) or "." not in host
+
+
+def _is_rfc2606_test_host(host: str) -> bool:
+    return host in _RFC2606_DOMAINS or host.endswith(_RFC2606_TLDS) or host.endswith(_RFC2606_DOMAIN_SUFFIXES)
 
 
 def _check_resolved_ip(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
     is_same_instance_host: bool,
+    allow_tun_fake_ip: bool = False,
 ) -> None:
     if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
         solen_plugin.fail("blocked", "拒绝指向云元数据或链路本地保留地址的播放链接")
+    if allow_tun_fake_ip and isinstance(addr, ipaddress.IPv4Address) and addr in _TUN_FAKE_IP_NETWORK:
+        return
     if _is_non_public_ip(addr) and not is_same_instance_host:
         solen_plugin.fail("blocked", "拒绝指向非公网内网或回环地址的播放链接")
 
@@ -155,37 +228,52 @@ def _check_resolved_ip(
 def _default_dns_resolver(host: str) -> list[str]:
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return []
+    except OSError as err:
+        if _is_rfc2606_test_host(host):
+            return []
+        solen_plugin.fail("network", f"无法解析播放地址域名：{host}", cause=err)
     ips: list[str] = []
     for _fam, _kind, _proto, _canon, sockaddr in infos:
         raw_ip = str(sockaddr[0])
         if raw_ip not in ips:
             ips.append(raw_ip)
+    if not ips and not _is_rfc2606_test_host(host):
+        solen_plugin.fail("network", f"无法解析播放地址域名：{host}")
     return ips
 
 
 def _check_stream_host(
-    host: str,
-    allowed_local_host: str,
+    target: tuple[str, str, int],
     *,
+    allowed_local_host: str,
+    allowed_local_origin: tuple[str, str, int] | None,
     dns_resolver: Callable[[str], Sequence[str]] | None,
 ) -> None:
+    scheme, host, port = target
     if not _VALID_HOST_RE.fullmatch(host):
         solen_plugin.fail("unsupported", "播放地址包含非法主机名字符")
     if host in _ALWAYS_BLOCKED_METADATA_HOSTS:
         solen_plugin.fail("blocked", "拒绝指向云元数据或链路保留地址的播放链接")
 
     allow_host = _canonical_host(allowed_local_host)
-    is_same_instance_host = bool(allow_host and host == allow_host)
+    if allowed_local_origin is not None:
+        o_scheme, o_host, o_port = allowed_local_origin
+        norm_o_host = _canonical_host(o_host)
+        is_same_instance_host = is_explicit_local_host(norm_o_host) and (scheme, host, port) == (
+            o_scheme.lower(),
+            norm_o_host,
+            o_port,
+        )
+    else:
+        is_same_instance_host = bool(allow_host and is_explicit_local_host(allow_host) and host == allow_host)
+
+    if _is_non_canonical_ipv4_host(host):
+        solen_plugin.fail("blocked", "拒绝使用非规范数字格式 IPv4 的播放链接")
 
     addr = _parse_ip(host)
     if addr is not None:
         _check_resolved_ip(addr, is_same_instance_host=is_same_instance_host)
         return
-
-    if _is_non_canonical_ipv4_host(host):
-        solen_plugin.fail("blocked", "拒绝使用非规范数字格式 IPv4 的播放链接")
 
     if not is_same_instance_host and (host in _LOCAL_HOSTNAMES or host.endswith(_LOCAL_SUFFIXES) or "." not in host):
         solen_plugin.fail("blocked", "拒绝指向本机或内网主机名的播放链接")
@@ -194,13 +282,31 @@ def _check_stream_host(
         for ip_str in dns_resolver(host):
             resolved = _parse_ip(ip_str)
             if resolved is not None:
-                _check_resolved_ip(resolved, is_same_instance_host=is_same_instance_host)
+                _check_resolved_ip(
+                    resolved,
+                    is_same_instance_host=is_same_instance_host,
+                    allow_tun_fake_ip=True,
+                )
+
+
+def is_public_poster_host(raw_host: str) -> bool:
+    """判断海报图片主机名是否为允许代理访问的公网域名或公网 IP（拦截本机、私网与云元数据地址）。"""
+    host = _canonical_host(raw_host)
+    if not host or not _VALID_HOST_RE.fullmatch(host):
+        return False
+    if host in _ALWAYS_BLOCKED_METADATA_HOSTS or _is_non_canonical_ipv4_host(host):
+        return False
+    addr = _parse_ip(host)
+    if addr is not None:
+        return addr not in _ALWAYS_BLOCKED_METADATA_IPS and not _is_non_public_ip(addr)
+    return not (host in _LOCAL_HOSTNAMES or host.endswith(_LOCAL_SUFFIXES) or "." not in host)
 
 
 def validate_stream_url(
     raw_url: str,
     *,
     allowed_local_host: str = "",
+    allowed_local_origin: tuple[str, str, int] | None = None,
     resolve_dns: bool = True,
     dns_resolver: Callable[[str], Sequence[str]] | None = None,
 ) -> str:
@@ -208,21 +314,28 @@ def validate_stream_url(
     trimmed = raw_url.strip()
     if not trimmed or has_control_char(trimmed) or any(ch.isspace() for ch in trimmed):
         solen_plugin.fail("unsupported", "播放地址为空或包含非法字符")
-    parsed = urllib.parse.urlsplit(trimmed)
+    parsed = safe_urlsplit(trimmed)
+    if parsed is None:
+        solen_plugin.fail("unsupported", "播放地址 URL 格式无效")
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         solen_plugin.fail("unsupported", f"拒绝非 HTTP/HTTPS 播放协议：{scheme or 'unknown'}")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("blocked", "播放地址禁止内嵌用户名或密码")
     host = _canonical_host(parsed.hostname or "")
     if not host:
         solen_plugin.fail("unsupported", "播放地址缺少有效主机名")
     try:
-        _ = parsed.port
+        port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as err:
         solen_plugin.fail("unsupported", "播放地址端口无效", cause=err)
     active_resolver = dns_resolver if dns_resolver is not None else (_default_dns_resolver if resolve_dns else None)
-    _check_stream_host(host, allowed_local_host, dns_resolver=active_resolver)
+    _check_stream_host(
+        (scheme, host, port),
+        allowed_local_host=allowed_local_host,
+        allowed_local_origin=allowed_local_origin,
+        dns_resolver=active_resolver,
+    )
     return trimmed
 
 
@@ -315,8 +428,10 @@ def _proxy_basic_auth(proxy: ParsedProxy) -> dict[str, str]:
 
 
 def _is_same_origin(url_a: str, url_b: str) -> bool:
-    pa = urllib.parse.urlsplit(url_a)
-    pb = urllib.parse.urlsplit(url_b)
+    pa = safe_urlsplit(url_a)
+    pb = safe_urlsplit(url_b)
+    if pa is None or pb is None:
+        return False
     try:
         port_a = pa.port or (443 if pa.scheme.lower() == "https" else 80)
         port_b = pb.port or (443 if pb.scheme.lower() == "https" else 80)
@@ -340,21 +455,26 @@ def _recv_exact(sock: socket.socket, count: int) -> bytes:
     return bytes(buf)
 
 
-def _socks5_addr(host: str, *, remote_dns: bool) -> bytes:
+def _socks5_addr(host: str, *, remote_dns: bool, allow_local: bool) -> bytes:
+    canon = _canonical_host(host)
+    if _parse_ip(canon) is not None:
+        _verify_dial_sockaddr_ip(canon, allow_local=allow_local, allow_fake_ip=False)
     with contextlib.suppress(OSError):
-        return bytes([SOCKS5_ATYP_IPV4]) + socket.inet_pton(socket.AF_INET, host)
+        return bytes([SOCKS5_ATYP_IPV4]) + socket.inet_pton(socket.AF_INET, canon)
     with contextlib.suppress(OSError):
-        return bytes([SOCKS5_ATYP_IPV6]) + socket.inet_pton(socket.AF_INET6, host)
+        return bytes([SOCKS5_ATYP_IPV6]) + socket.inet_pton(socket.AF_INET6, canon)
     if not remote_dns:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(canon, None, type=socket.SOCK_STREAM)
         if infos:
+            for _f, _, _, _, sa in infos:
+                _verify_dial_sockaddr_ip(str(sa[0]), allow_local=allow_local, allow_fake_ip=True)
             fam, _, _, _, sockaddr = infos[0]
             ip_s = str(sockaddr[0])
             if fam == socket.AF_INET:
                 return bytes([SOCKS5_ATYP_IPV4]) + socket.inet_pton(socket.AF_INET, ip_s)
             if fam == socket.AF_INET6:
                 return bytes([SOCKS5_ATYP_IPV6]) + socket.inet_pton(socket.AF_INET6, ip_s)
-    h_bytes = host.encode("idna")
+    h_bytes = canon.encode("idna")
     if not h_bytes or len(h_bytes) > MAX_DOMAIN_BYTES:
         solen_plugin.fail("other", f"目标主机名非法：{host!r}")
     return bytes([SOCKS5_ATYP_DOMAIN, len(h_bytes)]) + h_bytes
@@ -392,91 +512,221 @@ def _socks5_consume_bind(sock: socket.socket, atyp: int) -> None:
         solen_plugin.fail("proxy", f"SOCKS5 代理返回未知地址类型：{atyp}")
 
 
-def _open_socks5(proxy: ParsedProxy, target_host: str, target_port: int, timeout: float) -> socket.socket:
+@dataclass(frozen=True)
+class _DialCtx:
+    timeout: float
+    ctx: solen_plugin.Context | None
+
+
+@dataclass(frozen=True)
+class _TargetAddr:
+    scheme: str
+    host: str
+    port: int
+
+
+def _shutdown_socket_quietly(sock: socket.socket) -> None:
+    """跨线程协作取消仅执行 `SHUT_RDWR`，严禁跨线程 `close()` 引发并发线程 fd 复用竞态。"""
+    with contextlib.suppress(OSError):
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+def _close_socket_quietly(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        sock.close()
+
+
+def _verify_dial_sockaddr_ip(raw_ip_str: str, *, allow_local: bool, allow_fake_ip: bool) -> None:
+    raw_ip = _parse_ip(raw_ip_str)
+    if raw_ip is None:
+        return
+    if raw_ip in _ALWAYS_BLOCKED_METADATA_IPS or raw_ip.is_link_local:
+        solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
+    is_tun_fake_ip = allow_fake_ip and isinstance(raw_ip, ipaddress.IPv4Address) and raw_ip in _TUN_FAKE_IP_NETWORK
+    if not allow_local and not is_tun_fake_ip and _is_non_public_ip(raw_ip):
+        solen_plugin.fail("blocked", "拒绝公网影视域名解析至内网或本机回环地址")
+
+
+def _preflight_proxy_target_host(host: str, ctx: solen_plugin.Context | None) -> None:
+    """代理模式下预检目标主机：拦截公网域名经 DNS 重绑定指向本机、内网或云元数据保留地址。"""
+    if ctx is not None:
+        ctx.check_cancelled()
+    canon = _canonical_host(host)
+    allow_local = is_explicit_local_host(canon)
+    lit_ip = _parse_ip(canon)
+    if lit_ip is not None:
+        _verify_dial_sockaddr_ip(canon, allow_local=allow_local, allow_fake_ip=False)
+        return
+    if allow_local:
+        return
     try:
-        sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+        infos = socket.getaddrinfo(canon, None, 0, socket.SOCK_STREAM)
+    except OSError:
+        return
+    for _af, _socktype, _proto, _canon_name, sockaddr in infos:
+        _verify_dial_sockaddr_ip(str(sockaddr[0]), allow_local=False, allow_fake_ip=True)
+
+
+def _connect_socket_cancellable(
+    host: str, port: int, dial: _DialCtx, *, allow_local_override: bool = False
+) -> socket.socket:
+    """建立 TCP 连接并在 `connect()` 前绑定协作取消回调，防止慢源阻塞触发宿主强杀常驻进程。"""
+    if dial.ctx is not None:
+        dial.ctx.check_cancelled()
+    connect_timeout = min(dial.timeout, DEFAULT_CONNECT_TIMEOUT)
+    canon = _canonical_host(host)
+    allow_local = allow_local_override or is_explicit_local_host(canon)
+    allow_fake_ip = _parse_ip(canon) is None
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        msg = f"无法解析主机地址：{host}"
+        raise OSError(msg)
+    last_err: OSError | None = None
+    for af, socktype, proto, _canon, sockaddr in infos:
+        _verify_dial_sockaddr_ip(str(sockaddr[0]), allow_local=allow_local, allow_fake_ip=allow_fake_ip)
+        if dial.ctx is not None:
+            dial.ctx.check_cancelled()
+        sock = socket.socket(af, socktype, proto)
+        sock.settimeout(connect_timeout)
+        if dial.ctx is not None:
+            dial.ctx.on_cancel(functools.partial(_shutdown_socket_quietly, sock))
+        try:
+            sock.connect(sockaddr)
+        except OSError as err:
+            last_err = err
+            _close_socket_quietly(sock)
+            if dial.ctx is not None and dial.ctx.is_cancelled:
+                raise solen_plugin.CancelledError from err
+        else:
+            sock.settimeout(dial.timeout)
+            return sock
+    if last_err is not None:
+        raise last_err
+    msg = f"无法连接目标主机：{host}:{port}"
+    raise OSError(msg)
+
+
+def _wrap_tls_cancellable(
+    raw_sock: socket.socket,
+    ssl_ctx: ssl.SSLContext,
+    server_hostname: str,
+    ctx: solen_plugin.Context | None,
+) -> ssl.SSLSocket:
+    """在 TLS 握手前绑定 `SSLSocket` 取消回调，避免 `wrap_socket` detach 原 fd 后握手无法协作取消。"""
+    ssl_sock: ssl.SSLSocket | None = None
+    try:
+        if ctx is not None:
+            ctx.check_cancelled()
+        ssl_sock = ssl_ctx.wrap_socket(
+            raw_sock,
+            server_hostname=server_hostname,
+            do_handshake_on_connect=False,
+        )
+        if ctx is not None:
+            ctx.on_cancel(functools.partial(_shutdown_socket_quietly, ssl_sock))
+            ctx.check_cancelled()
+        ssl_sock.do_handshake()
+    except BaseException as err:
+        if ssl_sock is not None:
+            _close_socket_quietly(ssl_sock)
+        _close_socket_quietly(raw_sock)
+        if ctx is not None and ctx.is_cancelled:
+            raise solen_plugin.CancelledError from err
+        raise
+    else:
+        return ssl_sock
+
+
+def _open_socks5(proxy: ParsedProxy, target: _TargetAddr, dial: _DialCtx) -> socket.socket:
+    allow_target_local = is_explicit_local_host(target.host)
+    _preflight_proxy_target_host(target.host, dial.ctx)
+    try:
+        sock = _connect_socket_cancellable(proxy.host, proxy.port, dial, allow_local_override=True)
     except OSError as err:
         solen_plugin.fail("proxy", f"无法连接 SOCKS5 代理 {proxy.host}:{proxy.port}", cause=err)
     try:
-        sock.settimeout(timeout)
+        sock.settimeout(dial.timeout)
         _socks5_auth(sock, proxy)
-        addr_part = _socks5_addr(target_host, remote_dns=proxy.scheme == "socks5h")
-        sock.sendall(bytes([SOCKS5_VER, SOCKS5_CMD_CONNECT, 0x00]) + addr_part + struct.pack("!H", target_port))
+        addr_part = _socks5_addr(
+            target.host,
+            remote_dns=proxy.scheme == "socks5h",
+            allow_local=allow_target_local,
+        )
+        sock.sendall(bytes([SOCKS5_VER, SOCKS5_CMD_CONNECT, 0x00]) + addr_part + struct.pack("!H", target.port))
         ver2, rep, _rsv, atyp = _recv_exact(sock, 4)
         if ver2 != SOCKS5_VER or rep != SOCKS5_REP_SUCCEEDED:
             solen_plugin.fail("proxy", f"SOCKS5 代理连接目标失败（状态码 {rep}）")
         _socks5_consume_bind(sock, atyp)
     except BaseException:
-        sock.close()
+        _close_socket_quietly(sock)
         raise
     return sock
 
 
-def _tunnel_over_tls_proxy(
-    p_ssl: ssl.SSLContext,
+def _send_http_connect(sock: socket.socket, proxy: ParsedProxy, target: _TargetAddr, label: str) -> None:
+    authority = _format_host_port(target.host, target.port)
+    lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+    for k, v in _proxy_basic_auth(proxy).items():
+        lines.append(f"{k}: {v}")
+    sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(1024)
+        if not chunk or len(buf) > MAX_CONNECT_HEADER_BYTES:
+            solen_plugin.fail("proxy", f"{label} 代理 CONNECT 响应异常")
+        buf.extend(chunk)
+    st_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+    if " 407 " in st_line:
+        solen_plugin.fail("proxy", f"{label} 代理要求认证（407）")
+    if " 200 " not in st_line:
+        solen_plugin.fail("proxy", f"{label} 代理 CONNECT 失败：{st_line}")
+
+
+def _tunnel_over_http_proxy(
+    p_ssl: ssl.SSLContext | None,
     target_ssl: ssl.SSLContext,
     proxy: ParsedProxy,
-    target_addr: tuple[str, int],
-    timeout: float,
+    target: _TargetAddr,
+    dial: _DialCtx,
 ) -> ssl.SSLSocket:
-    host, port = target_addr
-    authority = _format_host_port(host, port)
-    raw_ps = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+    raw_ps = _connect_socket_cancellable(proxy.host, proxy.port, dial, allow_local_override=True)
+    tunnel_sock: socket.socket = (
+        _wrap_tls_cancellable(raw_ps, p_ssl, proxy.host, dial.ctx) if p_ssl is not None else raw_ps
+    )
+    label = "HTTPS" if p_ssl is not None else "HTTP"
     try:
-        ps = p_ssl.wrap_socket(raw_ps, server_hostname=proxy.host)
+        _send_http_connect(tunnel_sock, proxy, target, label)
+        return _wrap_tls_cancellable(tunnel_sock, target_ssl, target.host, dial.ctx)
     except BaseException:
-        raw_ps.close()
-        raise
-    try:
-        lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
-        for k, v in _proxy_basic_auth(proxy).items():
-            lines.append(f"{k}: {v}")
-        ps.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = ps.recv(1024)
-            if not chunk or len(buf) > MAX_CONNECT_HEADER_BYTES:
-                solen_plugin.fail("proxy", "HTTPS 代理 CONNECT 响应异常")
-            buf.extend(chunk)
-        st_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-        if " 407 " in st_line:
-            solen_plugin.fail("proxy", "HTTPS 代理要求认证（407）")
-        if " 200 " not in st_line:
-            solen_plugin.fail("proxy", f"HTTPS 代理 CONNECT 失败：{st_line}")
-        return target_ssl.wrap_socket(ps, server_hostname=host)
-    except BaseException:
-        ps.close()
+        _close_socket_quietly(tunnel_sock)
         raise
 
 
 def _open_http_proxy_conn(
-    scheme: str,
-    host: str,
-    port: int,
+    target: _TargetAddr,
     proxy: ParsedProxy,
-    timeout: float,
+    dial: _DialCtx,
 ) -> tuple[http.client.HTTPConnection, str | None]:
-    ssl_ctx = ssl.create_default_context() if scheme == "https" else None
+    _preflight_proxy_target_host(target.host, dial.ctx)
+    ssl_ctx = ssl.create_default_context() if target.scheme == "https" else None
     p_ssl = ssl.create_default_context() if proxy.scheme == "https" else None
     proxy_headers = _proxy_basic_auth(proxy)
     try:
         if ssl_ctx is not None:
-            if p_ssl is not None:
-                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                    host, port, timeout=timeout, context=ssl_ctx
-                )
-                conn.sock = _tunnel_over_tls_proxy(p_ssl, ssl_ctx, proxy, (host, port), timeout)
-            else:
-                conn = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout, context=ssl_ctx)
-                conn.set_tunnel(host, port, headers=proxy_headers)
-                conn.connect()
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                target.host, target.port, timeout=dial.timeout, context=ssl_ctx
+            )
+            conn.sock = _tunnel_over_http_proxy(p_ssl, ssl_ctx, proxy, target, dial)
             return conn, None
-        conn = (
-            http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout, context=p_ssl)
-            if p_ssl is not None
-            else http.client.HTTPConnection(proxy.host, proxy.port, timeout=timeout)
-        )
-        conn.connect()
+        raw_ps = _connect_socket_cancellable(proxy.host, proxy.port, dial, allow_local_override=True)
+        if p_ssl is not None:
+            conn = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=dial.timeout, context=p_ssl)
+            conn.sock = _wrap_tls_cancellable(raw_ps, p_ssl, proxy.host, dial.ctx)
+        else:
+            conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=dial.timeout)
+            conn.sock = raw_ps
     except OSError as err:
         if "407" in str(err):
             solen_plugin.fail("proxy", "HTTP 代理要求认证（407）", cause=err)
@@ -485,46 +735,57 @@ def _open_http_proxy_conn(
 
 
 def _open_connection(
-    scheme: str,
-    host: str,
-    port: int,
+    target: _TargetAddr,
     proxy: ParsedProxy | None,
-    timeout: float,
+    dial: _DialCtx,
 ) -> tuple[http.client.HTTPConnection, str | None]:
-    ssl_ctx = ssl.create_default_context() if scheme == "https" else None
+    ssl_ctx = ssl.create_default_context() if target.scheme == "https" else None
     if proxy is None:
-        conn: http.client.HTTPConnection = (
-            http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_ctx)
-            if ssl_ctx is not None
-            else http.client.HTTPConnection(host, port, timeout=timeout)
-        )
-        conn.connect()
+        raw_sock = _connect_socket_cancellable(target.host, target.port, dial)
+        if ssl_ctx is not None:
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                target.host, target.port, timeout=dial.timeout, context=ssl_ctx
+            )
+            conn.sock = _wrap_tls_cancellable(raw_sock, ssl_ctx, target.host, dial.ctx)
+        else:
+            conn = http.client.HTTPConnection(target.host, target.port, timeout=dial.timeout)
+            conn.sock = raw_sock
         return conn, None
     if proxy.scheme in {"socks5", "socks5h"}:
-        raw_sock = _open_socks5(proxy, host, port, timeout)
-        try:
-            wrapped = ssl_ctx.wrap_socket(raw_sock, server_hostname=host) if ssl_ctx is not None else raw_sock
-        except BaseException:
-            raw_sock.close()
-            raise
+        raw_sock = _open_socks5(proxy, target, dial)
+        wrapped: socket.socket = (
+            _wrap_tls_cancellable(raw_sock, ssl_ctx, target.host, dial.ctx) if ssl_ctx is not None else raw_sock
+        )
         conn = (
-            http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_ctx)
+            http.client.HTTPSConnection(target.host, target.port, timeout=dial.timeout, context=ssl_ctx)
             if ssl_ctx is not None
-            else http.client.HTTPConnection(host, port, timeout=timeout)
+            else http.client.HTTPConnection(target.host, target.port, timeout=dial.timeout)
         )
         conn.sock = wrapped
         return conn, None
-    return _open_http_proxy_conn(scheme, host, port, proxy, timeout)
+    return _open_http_proxy_conn(target, proxy, dial)
 
 
 def _validate_url(url: str, secret_values: Sequence[str]) -> tuple[str, str, int, str]:
-    parsed = urllib.parse.urlsplit(url)
+    parsed = safe_urlsplit(url)
+    if parsed is None:
+        solen_plugin.fail("unsupported", f"影视接口地址格式无效：{redact_secrets(url, secret_values)}")
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
         solen_plugin.fail("unsupported", f"不支持的影视接口地址：{redact_secrets(url, secret_values)}")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("other", "影视接口地址禁止内嵌用户名或密码")
+    canon_host = _canonical_host(host)
+    if not canon_host or not _VALID_HOST_RE.fullmatch(canon_host):
+        solen_plugin.fail("unsupported", "影视接口地址包含非法主机名字符")
+    if canon_host in _ALWAYS_BLOCKED_METADATA_HOSTS:
+        solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
+    if _is_non_canonical_ipv4_host(canon_host):
+        solen_plugin.fail("blocked", "拒绝使用非规范数字格式 IPv4 或数字末段主机名的接口地址")
+    lit_ip = _parse_ip(canon_host)
+    if lit_ip is not None and (lit_ip in _ALWAYS_BLOCKED_METADATA_IPS or lit_ip.is_link_local):
+        solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as err:
@@ -547,7 +808,7 @@ def _classify_err(err: BaseException, secret_values: Sequence[str], *, connect_p
         )
     msg = redact_secrets(str(err) or type(err).__name__, secret_values)
     if isinstance(err, (ConnectionResetError, ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.IncompleteRead)):
-        return solen_plugin.PluginError("reset", f"影视接口连接被重置：{msg}")
+        return solen_plugin.PluginError("reset", "影视接口网络连接被对端断开（站点可能已停服或拒绝连接）")
     if isinstance(err, TimeoutError):
         if connect_phase:
             return solen_plugin.PluginError("unreachable", "连接影视接口超时")
@@ -587,7 +848,11 @@ class StdVodTransport:
     def get(self, req: HttpRequest, *, ctx: solen_plugin.Context | None = None) -> HttpResponse:
         """发送只读 GET 请求；仅允许同源或同主机 HTTP->HTTPS 重定向，防止凭据跨源泄露。"""
         proxy = parse_proxy_url(req.proxy)
-        secret_values = (*req.secrets, proxy.password if proxy else "")
+        secret_values = (
+            *req.secrets,
+            proxy.username if proxy else "",
+            proxy.password if proxy else "",
+        )
         cur_url = req.url
         cur_headers = dict(req.headers)
 
@@ -598,8 +863,10 @@ class StdVodTransport:
             resp = self._single_get(hop, ctx)
             loc = resp.headers.get("location", "").strip()
             if resp.status in REDIRECT_STATUSES and loc:
-                next_url = urllib.parse.urljoin(cur_url, loc)
-                if not _is_safe_redirect(cur_url, next_url, has_secrets=bool(req.secrets)):
+                next_url = safe_urljoin(cur_url, loc)
+                if next_url is None:
+                    solen_plugin.fail("unsupported", "影视接口重定向地址格式无效")
+                if not is_safe_redirect(cur_url, next_url, has_secrets=bool(req.secrets)):
                     solen_plugin.fail("blocked", "拒绝跨源重定向以保护访问凭据安全")
                 cur_url = next_url
                 continue
@@ -610,14 +877,20 @@ class StdVodTransport:
     def _single_get(hop: _GetHop, ctx: solen_plugin.Context | None) -> HttpResponse:
         scheme, host, port, path = _validate_url(hop.url, hop.secret_values)
         try:
-            conn, proxy_auth = _open_connection(scheme, host, port, hop.proxy, hop.timeout)
+            conn, proxy_auth = _open_connection(
+                _TargetAddr(scheme, host, port),
+                hop.proxy,
+                _DialCtx(hop.timeout, ctx),
+            )
         except BaseException as err:
             if ctx is not None and ctx.is_cancelled:
                 raise solen_plugin.CancelledError from err
             raise _classify_err(err, hop.secret_values, connect_phase=True) from err
 
         if ctx is not None:
-            ctx.on_cancel(conn.close)
+            sock = conn.sock
+            if isinstance(sock, socket.socket):
+                ctx.on_cancel(functools.partial(_shutdown_socket_quietly, sock))
         req_target = (
             hop.url if (hop.proxy is not None and scheme == "http" and hop.proxy.scheme in {"http", "https"}) else path
         )
@@ -644,15 +917,29 @@ class StdVodTransport:
                 conn.close()
 
 
-def _is_safe_redirect(cur_url: str, next_url: str, *, has_secrets: bool) -> bool:
+def is_safe_redirect(cur_url: str, next_url: str, *, has_secrets: bool) -> bool:
+    """校验重定向目标是否同源，或为无凭据请求在同主机标准端口上的 HTTP -> HTTPS 升级。"""
     if _is_same_origin(cur_url, next_url):
         return True
     if has_secrets:
         return False
-    pa = urllib.parse.urlsplit(cur_url)
-    pb = urllib.parse.urlsplit(next_url)
+    pa = safe_urlsplit(cur_url)
+    pb = safe_urlsplit(next_url)
+    if pa is None or pb is None:
+        return False
+    try:
+        port_a = pa.port or 80
+        port_b = pb.port or 443
+    except ValueError:
+        return False
+    same_or_default_upgrade = (port_a == HTTP_DEFAULT_PORT and port_b == HTTPS_DEFAULT_PORT) or (port_a == port_b)
     return (
         pa.scheme.lower() == "http"
         and pb.scheme.lower() == "https"
         and _canonical_host(pa.hostname or "") == _canonical_host(pb.hostname or "")
+        and same_or_default_upgrade
     )
+
+
+HTTP_DEFAULT_PORT = 80
+HTTPS_DEFAULT_PORT = 443
