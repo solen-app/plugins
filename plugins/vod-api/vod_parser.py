@@ -52,6 +52,7 @@ MP4_PRIORITY = 1
 OTHER_PRIORITY = 2
 
 _FORBIDDEN_XML_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST)\b", re.IGNORECASE)
+_HTML_PAGE_RE = re.compile(rb"^(?:<!--.*?-->\s*)*(?:<!\s*doctype\s+html\b|<html\b)", re.IGNORECASE | re.DOTALL)
 _SCRIPT_STYLE_RE = re.compile(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>")
 _BLOCK_TAG_RE = re.compile(r"(?i)<\s*(?:br\s*/?|/?(?:p|div|li|tr|h[1-6]|blockquote))\b[^>]*>")
 _ANY_TAG_RE = re.compile(r"<[^>]+>")
@@ -994,6 +995,8 @@ def parse_catalog_response(raw_bytes: bytes, *, base_url: str = "") -> CatalogPa
     if first == b"{":
         return _parse_json_catalog(stripped, base_url=base_url)
     if first == b"<":
+        if _HTML_PAGE_RE.match(stripped[:4096]):
+            solen_plugin.fail("other", "该片源返回了网页而非视频目录接口（站点可能已停服、跳转或触发访问防护）")
         return _parse_xml_catalog(stripped, base_url=base_url)
     return solen_plugin.fail("other", "视频目录接口返回的不是合法的 JSON 或 XML 响应")
 

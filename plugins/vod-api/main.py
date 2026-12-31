@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -59,6 +60,8 @@ MAX_PAGE = 500
 MAX_EPISODE_ID_BYTES = 240
 CATEGORY_CACHE_TTL_SECONDS = 600.0
 CATEGORY_CACHE_MAX_ENTRIES = 128
+PARENT_FALLBACK_MIN_WORKS = 5
+PARENT_FALLBACK_MAX_CHILDREN = 8
 ADULT_CATS_CACHE_FILENAME = "vod_adult_categories.json"
 ADULT_CATS_CACHE_MAX_ENTRIES = 256
 _EMPTY_ADULT_IDS: frozenset[str] = frozenset()
@@ -274,6 +277,45 @@ def _resolve_acyclic_parent_ids(visible: Sequence[RawCategory]) -> dict[str, str
         if not in_cycle:
             safe_parents[cid] = pid
     return safe_parents
+
+
+@dataclass(frozen=True)
+class _BrowseQuery:
+    type_id: str | None
+    page_num: int
+    year_filter: str
+    region_filter: str
+
+
+def _build_browse_params(query: _BrowseQuery, type_id: str | None = None) -> list[tuple[str, str]]:
+    effective_tid = query.type_id if type_id is None else type_id
+    params: list[tuple[str, str]] = [("pg", str(query.page_num))]
+    if effective_tid:
+        params.append(("t", effective_tid))
+    if query.year_filter:
+        params.append(("y", query.year_filter))
+    if query.region_filter:
+        params.append(("area", query.region_filter))
+    return params
+
+
+def _interleave_unique_works(base_works: Sequence[RawWork], pages: Sequence[CatalogPage]) -> list[RawWork]:
+    """将父分类少量结果与各子分类同页作品按轮询交错去重合并，避免单个子分类占满首屏。"""
+    merged: list[RawWork] = []
+    seen_ids: set[str] = set()
+    for work in base_works:
+        if work.id not in seen_ids:
+            seen_ids.add(work.id)
+            merged.append(work)
+    max_len = max((len(p.works) for p in pages), default=0)
+    for idx in range(max_len):
+        for page in pages:
+            if idx < len(page.works):
+                work = page.works[idx]
+                if work.id not in seen_ids:
+                    seen_ids.add(work.id)
+                    merged.append(work)
+    return merged
 
 
 @dataclass(frozen=True)
@@ -651,24 +693,23 @@ class VodApiService:
         if empty_semantic:
             return {"works": []}
 
-        params: list[tuple[str, str]] = [("pg", str(page_num))]
-        if type_id:
-            params.append(("t", type_id))
-        if year_filter:
-            params.append(("y", year_filter))
-        if region_filter:
-            params.append(("area", region_filter))
-
-        catalog = self._fetch_with_fallback(ctx, inst, params)
+        browse_query = _BrowseQuery(
+            type_id=type_id,
+            page_num=page_num,
+            year_filter=year_filter,
+            region_filter=region_filter,
+        )
+        catalog = self._fetch_with_fallback(ctx, inst, _build_browse_params(browse_query))
         if catalog.categories:
             self._store_categories_cache(ctx, inst, catalog.categories)
             cat_map = {**cat_map, **{c.id: c for c in catalog.categories}}
 
+        effective_works, next_cursor, cat_map = self._resolve_browse_works(ctx, inst, browse_query, catalog, cat_map)
         persisted_adult_ids: frozenset[str] = (
             _EMPTY_ADULT_IDS if inst.include_adult else self._peek_adult_type_ids(ctx, inst)
         )
         works = _filter_works(
-            catalog.works,
+            effective_works,
             cat_map,
             _WorkFilter(
                 include_adult=inst.include_adult,
@@ -681,10 +722,109 @@ class VodApiService:
         out: dict[str, object] = {
             "works": [work_to_wire(w, category_map=cat_map, fallback_kind=fallback_kind) for w in works]
         }
-        next_cursor = _build_next_cursor(catalog, page_num)
         if next_cursor is not None:
             out["next"] = next_cursor
         return out
+
+    def _resolve_browse_works(
+        self,
+        ctx: solen_plugin.Context,
+        inst: _InstanceConfig,
+        query: _BrowseQuery,
+        catalog: CatalogPage,
+        cat_map: dict[str, RawCategory],
+    ) -> tuple[Sequence[RawWork], str | None, dict[str, RawCategory]]:
+        """必要时对返回稀疏结果的父分类并发聚合其直接子分类；叶子空分类如实返回空。"""
+        # 许多视频目录接口仅按精确叶子 type_id 查询，传一级父分类 ID 时返回空或仅 1-4 条误挂杂项；
+        # 仅当结果为空或已知该分类存在子分类（且无自身多页数据）时并发聚合子分类，正常叶子分类严格只发 1 次 HTTP。
+        next_cursor = _build_next_cursor(catalog, query.page_num)
+        if not query.type_id or ctx.is_cancelled:
+            return catalog.works, next_cursor, cat_map
+        if len(catalog.works) >= PARENT_FALLBACK_MIN_WORKS or (query.page_num > 1 and catalog.pagecount > 1):
+            return catalog.works, next_cursor, cat_map
+
+        categories = self._peek_cached_categories(inst)
+        if not categories and not catalog.works:
+            categories = self._load_categories_best_effort(ctx, inst)
+        if categories:
+            cat_map = {**cat_map, **{c.id: c for c in categories}}
+        children = [
+            c
+            for c in categories
+            if c.pid == query.type_id and c.id != query.type_id and (inst.include_adult or not c.is_adult)
+        ][:PARENT_FALLBACK_MAX_CHILDREN]
+        if not children:
+            return catalog.works, next_cursor, cat_map
+
+        pages = self._fetch_child_pages(ctx, inst, query, [c.id for c in children])
+        if not pages:
+            return catalog.works, next_cursor, cat_map
+        merged = _interleave_unique_works(catalog.works, pages)
+        has_more = any(_build_next_cursor(p, query.page_num) is not None for p in pages)
+        agg_next = str(query.page_num + 1) if (has_more and merged and query.page_num < MAX_PAGE) else None
+        return merged, agg_next or next_cursor, cat_map
+
+    def _load_categories_best_effort(
+        self,
+        ctx: solen_plugin.Context,
+        inst: _InstanceConfig,
+    ) -> tuple[RawCategory, ...]:
+        categories = self._peek_cached_categories(inst)
+        if categories:
+            return categories
+        try:
+            return self._get_categories_cached(ctx, inst)
+        except solen_plugin.PluginError as err:
+            if err.kind == "cancelled":
+                raise
+            return ()
+
+    def _fetch_single_child_page(
+        self,
+        ctx: solen_plugin.Context,
+        inst: _InstanceConfig,
+        query: _BrowseQuery,
+        child_id: str,
+    ) -> CatalogPage | None:
+        if ctx.is_cancelled:
+            return None
+        try:
+            return self._fetch_with_fallback(ctx, inst, _build_browse_params(query, child_id))
+        except solen_plugin.PluginError as err:
+            if err.kind == "cancelled":
+                raise
+            return None
+
+    def _fetch_child_pages(
+        self,
+        ctx: solen_plugin.Context,
+        inst: _InstanceConfig,
+        query: _BrowseQuery,
+        child_ids: Sequence[str],
+    ) -> list[CatalogPage]:
+        pages: list[CatalogPage] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(child_ids), PARENT_FALLBACK_MAX_CHILDREN)) as ex:
+            futures = [ex.submit(self._fetch_single_child_page, ctx, inst, query, cid) for cid in child_ids]
+            for fut in futures:
+                if ctx.is_cancelled:
+                    break
+                page = self._await_child_future(fut)
+                if page is not None:
+                    pages.append(page)
+        if ctx.is_cancelled:
+            solen_plugin.fail("cancelled", "请求已取消")
+        return pages
+
+    @staticmethod
+    def _await_child_future(fut: concurrent.futures.Future[CatalogPage | None]) -> CatalogPage | None:
+        try:
+            return fut.result()
+        except solen_plugin.CancelledError:
+            return None
+        except solen_plugin.PluginError as err:
+            if err.kind == "cancelled":
+                return None
+            return None
 
     def handle_search(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """按关键词与分页游标跨源搜索作品（单次搜索严格仅发 1 次 HTTP，不额外请求分类目录）。"""

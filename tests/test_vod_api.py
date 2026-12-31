@@ -1293,3 +1293,104 @@ def test_tls_handshake_cancel_empty_userinfo_and_cold_adult_cascade(tmp_path: Pa
         pipe2.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
         pipe2.close()
+
+
+class _ParentFallbackTransport:
+    def __init__(self) -> None:
+        self.requested_t: list[str] = []
+
+    def get(self, req: object, *, ctx: solen_plugin.Context | None = None) -> object:
+        _ = ctx
+        url = str(getattr(req, "url", ""))
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        ac = (qs.get("ac") or [""])[0]
+        tid = (qs.get("t") or [""])[0]
+        pg = int((qs.get("pg") or ["1"])[0])
+        if ac == "list":
+            payload: dict[str, object] = {
+                "code": 1,
+                "class": [
+                    {"type_id": 2, "type_pid": 0, "type_name": "剧集"},
+                    {"type_id": 20, "type_pid": 2, "type_name": "国产剧"},
+                    {"type_id": 21, "type_pid": 2, "type_name": "韩剧"},
+                    {"type_id": 22, "type_pid": 2, "type_name": "空壳子类"},
+                    {"type_id": 23, "type_pid": 2, "type_name": "伦理剧"},
+                ],
+                "list": [],
+            }
+        else:
+            self.requested_t.append(f"{tid}:p{pg}")
+            if tid == "2":
+                payload = {"code": 1, "page": pg, "pagecount": 0, "total": 0, "list": []}
+            elif tid == "20":
+                payload = {
+                    "code": 1,
+                    "page": pg,
+                    "pagecount": 2,
+                    "total": 40,
+                    "list": [
+                        {"vod_id": f"c20-{pg}-1", "vod_name": "国产剧甲", "type_id": 20, "type_name": "国产剧"},
+                        {"vod_id": f"c20-{pg}-2", "vod_name": "国产剧乙", "type_id": 20, "type_name": "国产剧"},
+                    ],
+                }
+            elif tid == "21":
+                payload = {
+                    "code": 1,
+                    "page": pg,
+                    "pagecount": 1,
+                    "total": 1,
+                    "list": [
+                        {"vod_id": f"c21-{pg}-1", "vod_name": "韩剧甲", "type_id": 21, "type_name": "韩剧"},
+                    ],
+                }
+            elif tid == "23":
+                payload = {
+                    "code": 1,
+                    "page": pg,
+                    "pagecount": 1,
+                    "total": 1,
+                    "list": [
+                        {"vod_id": "adult-1", "vod_name": "成人内容", "type_id": 23, "type_name": "伦理剧"},
+                    ],
+                }
+            else:
+                payload = {"code": 1, "page": pg, "pagecount": 0, "total": 0, "list": []}
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return vod_http.HttpResponse(status=200, headers={}, body=body, final_url=url)
+
+
+def test_html_landing_page_error_and_parent_category_child_aggregation(tmp_path: Path) -> None:
+    """验证停站 HTML 网页报可读错误，以及空父分类自动聚合可见子分类且叶子空分类如实返回空。"""
+    for html_doc in (
+        b"<!DOCTYPE html><html lang='en'><head><title>Parked</title></head><body>Notice</body></html>",
+        b"<!-- 123456 -->\n <!doctype HTML>\n<html><body>Challenge</body></html>",
+        b"<html lang='zh'><body>Maintenance</body></html>",
+    ):
+        with pytest.raises(vod_parser.solen_plugin.PluginError) as exc_info:
+            vod_parser.parse_catalog_response(html_doc)
+        assert exc_info.value.kind == "other"
+        assert "返回了网页而非视频目录接口" in exc_info.value.detail
+
+    transport = _ParentFallbackTransport()
+    app, _ = vod_mod.create_plugin(transport_factory=lambda: transport)
+    pipe = _PipeSession(app)
+    try:
+        _hello(pipe, tmp_path)
+        inst = {"fields": {"api": "https://parent-agg.example/vod", "adult": False}}
+        # 冷缓存直接请求空父分类 t=2：应按需读取分类表并并发聚合可见子分类（跳过成人子类 23）
+        res = _obj(pipe.call({"id": 1, "op": "video.browse", "instance": inst, "category": "2"})["ok"])
+        work_ids = [str(w["id"]) for w in _items(res["works"])]
+        assert work_ids == ["c20-1-1", "c21-1-1", "c20-1-2"]
+        assert res.get("next") == "2"
+        assert all(not tag.startswith("23:") for tag in transport.requested_t)
+
+        # 叶子空分类 t=22：不触发子分类聚合，如实返回空
+        before_count = len(transport.requested_t)
+        leaf_res = _obj(pipe.call({"id": 2, "op": "video.browse", "instance": inst, "category": "22"})["ok"])
+        assert _items(leaf_res["works"]) == []
+        assert "next" not in leaf_res
+        assert len(transport.requested_t) == before_count + 1
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
