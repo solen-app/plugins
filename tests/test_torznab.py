@@ -570,3 +570,25 @@ def test_torznab_url_embedded_secret_redaction_and_pubdate_overflow(tmp_path: Pa
     }
     with pytest.raises(RegistryError, match="可执行或脚本扩展名"):
         validate_manifest_compat(bad_pp_ext_manifest)
+
+
+def test_torznab_utf8_byte_truncation_and_control_char_sanitization() -> None:
+    """验证超长中文服务器标题与含控制字符的 RSS 条目标题经清洗截断后严格符合宿主 UTF-8 字节上限。"""
+    max_server_name_bytes = 128
+    max_item_title_bytes = 512
+    long_cjk = "超长中文索引服务器标题" * 10
+    cleaned_server = tz_http.clean_single_line_utf8(long_cjk, max_server_name_bytes)
+    assert len(cleaned_server.encode("utf-8")) <= max_server_name_bytes
+    assert not tz_http.has_control_char(cleaned_server)
+
+    dirty_rss = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>'
+        b"<item><title>" + ("高清合集\t\n\x85" * 80).encode("utf-8") + b"</title>"
+        b'<torznab:attr name="infohash" value="' + (b"a" * 40) + b'"/>'
+        b'<torznab:attr name="size" value="1024"/></item></channel></rss>'
+    )
+    feed = tz_xml.parse_search_feed(dirty_rss)
+    assert len(feed.items) == 1
+    assert len(feed.items[0].name.encode("utf-8")) <= max_item_title_bytes
+    assert not tz_http.has_control_char(feed.items[0].name)

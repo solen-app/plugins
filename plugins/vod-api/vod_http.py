@@ -56,9 +56,18 @@ IPV6_BYTES = 16
 MAX_SOCKS_CREDS_BYTES = 255
 MAX_DOMAIN_BYTES = 255
 
-_SECRET_QUERY_RE = re.compile(r"(?i)((?:api_?key|token|passkey|key|auth|secret)=)[^&\s\"']+")
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)((?:api_?key|access_?token|token|passkey|key|auth|secret|password|passwd|pwd)=)[^&\s\"']+"
+)
 _AUTH_RE = re.compile(r"(?i)\b(Basic|Bearer|Token)\s+[^\s\"',;]+")
 _URL_CREDS_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+_TUN_FAKE_IP_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+_RFC2606_TLDS: tuple[str, ...] = (".example", ".invalid", ".test")
+_RFC2606_DOMAINS: frozenset[str] = frozenset(
+    {"example", "invalid", "test", "example.com", "example.org", "example.net"}
+)
+_RFC2606_DOMAIN_SUFFIXES: tuple[str, ...] = (".example.com", ".example.org", ".example.net")
 
 _ALWAYS_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
@@ -116,8 +125,16 @@ def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None
         addr = ipaddress.ip_address(candidate)
     except ValueError:
         return None
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr.sixtofour is not None:
+            return addr.sixtofour
+        if addr.teredo is not None:
+            server_ip, client_ip = addr.teredo
+            return client_ip if _is_non_public_ip(client_ip) else server_ip
+        if addr in _NAT64_NETWORK:
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return addr
 
 
@@ -143,13 +160,35 @@ def _is_non_canonical_ipv4_host(host: str) -> bool:
     return all(_NON_CANONICAL_IPV4_LABEL_RE.fullmatch(lbl) is not None for lbl in labels)
 
 
+def is_explicit_local_host(raw_host: str) -> bool:
+    """判断主机名是否为用户显式配置的本机/局域网私网主机（排除公网域名与云元数据保留地址）。"""
+    host = _canonical_host(raw_host)
+    if not host or host in _ALWAYS_BLOCKED_METADATA_HOSTS:
+        return False
+    addr = _parse_ip(host)
+    if addr is not None:
+        if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
+            return False
+        return _is_non_public_ip(addr)
+    if _is_non_canonical_ipv4_host(host):
+        return False
+    return host in _LOCAL_HOSTNAMES or host.endswith(_LOCAL_SUFFIXES) or "." not in host
+
+
+def _is_rfc2606_test_host(host: str) -> bool:
+    return host in _RFC2606_DOMAINS or host.endswith(_RFC2606_TLDS) or host.endswith(_RFC2606_DOMAIN_SUFFIXES)
+
+
 def _check_resolved_ip(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
     is_same_instance_host: bool,
+    allow_tun_fake_ip: bool = False,
 ) -> None:
     if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
         solen_plugin.fail("blocked", "拒绝指向云元数据或链路本地保留地址的播放链接")
+    if allow_tun_fake_ip and isinstance(addr, ipaddress.IPv4Address) and addr in _TUN_FAKE_IP_NETWORK:
+        return
     if _is_non_public_ip(addr) and not is_same_instance_host:
         solen_plugin.fail("blocked", "拒绝指向非公网内网或回环地址的播放链接")
 
@@ -157,29 +196,44 @@ def _check_resolved_ip(
 def _default_dns_resolver(host: str) -> list[str]:
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return []
+    except OSError as err:
+        if _is_rfc2606_test_host(host):
+            return []
+        solen_plugin.fail("network", f"无法解析播放地址域名：{host}", cause=err)
     ips: list[str] = []
     for _fam, _kind, _proto, _canon, sockaddr in infos:
         raw_ip = str(sockaddr[0])
         if raw_ip not in ips:
             ips.append(raw_ip)
+    if not ips and not _is_rfc2606_test_host(host):
+        solen_plugin.fail("network", f"无法解析播放地址域名：{host}")
     return ips
 
 
 def _check_stream_host(
-    host: str,
-    allowed_local_host: str,
+    target: tuple[str, str, int],
     *,
+    allowed_local_host: str,
+    allowed_local_origin: tuple[str, str, int] | None,
     dns_resolver: Callable[[str], Sequence[str]] | None,
 ) -> None:
+    scheme, host, port = target
     if not _VALID_HOST_RE.fullmatch(host):
         solen_plugin.fail("unsupported", "播放地址包含非法主机名字符")
     if host in _ALWAYS_BLOCKED_METADATA_HOSTS:
         solen_plugin.fail("blocked", "拒绝指向云元数据或链路保留地址的播放链接")
 
     allow_host = _canonical_host(allowed_local_host)
-    is_same_instance_host = bool(allow_host and host == allow_host)
+    if allowed_local_origin is not None:
+        o_scheme, o_host, o_port = allowed_local_origin
+        norm_o_host = _canonical_host(o_host)
+        is_same_instance_host = is_explicit_local_host(norm_o_host) and (scheme, host, port) == (
+            o_scheme.lower(),
+            norm_o_host,
+            o_port,
+        )
+    else:
+        is_same_instance_host = bool(allow_host and is_explicit_local_host(allow_host) and host == allow_host)
 
     addr = _parse_ip(host)
     if addr is not None:
@@ -196,7 +250,11 @@ def _check_stream_host(
         for ip_str in dns_resolver(host):
             resolved = _parse_ip(ip_str)
             if resolved is not None:
-                _check_resolved_ip(resolved, is_same_instance_host=is_same_instance_host)
+                _check_resolved_ip(
+                    resolved,
+                    is_same_instance_host=is_same_instance_host,
+                    allow_tun_fake_ip=True,
+                )
 
 
 def is_public_poster_host(raw_host: str) -> bool:
@@ -218,6 +276,7 @@ def validate_stream_url(
     raw_url: str,
     *,
     allowed_local_host: str = "",
+    allowed_local_origin: tuple[str, str, int] | None = None,
     resolve_dns: bool = True,
     dns_resolver: Callable[[str], Sequence[str]] | None = None,
 ) -> str:
@@ -235,11 +294,16 @@ def validate_stream_url(
     if not host:
         solen_plugin.fail("unsupported", "播放地址缺少有效主机名")
     try:
-        _ = parsed.port
+        port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as err:
         solen_plugin.fail("unsupported", "播放地址端口无效", cause=err)
     active_resolver = dns_resolver if dns_resolver is not None else (_default_dns_resolver if resolve_dns else None)
-    _check_stream_host(host, allowed_local_host, dns_resolver=active_resolver)
+    _check_stream_host(
+        (scheme, host, port),
+        allowed_local_host=allowed_local_host,
+        allowed_local_origin=allowed_local_origin,
+        dns_resolver=active_resolver,
+    )
     return trimmed
 
 
@@ -423,13 +487,9 @@ class _TargetAddr:
 
 
 def _shutdown_socket_quietly(sock: socket.socket) -> None:
-    """跨线程协作取消仅执行 `SHUT_RDWR` 唤醒内核等待，避免跨线程 `close()` 吞掉 macOS `poll` 唤醒或复用 fd。"""
-    try:
+    """跨线程协作取消仅执行 `SHUT_RDWR`，严禁跨线程 `close()` 引发并发线程 fd 复用竞态。"""
+    with contextlib.suppress(OSError):
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
-    except OSError:
-        # 尚未完成 TCP 握手（ENOTCONN）时，退回 close 中断在途 connect()
-        with contextlib.suppress(OSError):
-            sock.close()
 
 
 def _close_socket_quietly(sock: socket.socket) -> None:
@@ -437,6 +497,17 @@ def _close_socket_quietly(sock: socket.socket) -> None:
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
     with contextlib.suppress(OSError):
         sock.close()
+
+
+def _verify_dial_sockaddr_ip(raw_ip_str: str, *, allow_local: bool) -> None:
+    raw_ip = _parse_ip(raw_ip_str)
+    if raw_ip is None:
+        return
+    if raw_ip in _ALWAYS_BLOCKED_METADATA_IPS or raw_ip.is_link_local:
+        solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
+    is_tun_fake_ip = isinstance(raw_ip, ipaddress.IPv4Address) and raw_ip in _TUN_FAKE_IP_NETWORK
+    if not allow_local and not is_tun_fake_ip and _is_non_public_ip(raw_ip):
+        solen_plugin.fail("blocked", "拒绝公网影视域名解析至内网或本机回环地址")
 
 
 def _connect_socket_cancellable(host: str, port: int, dial: _DialCtx) -> socket.socket:
@@ -449,7 +520,9 @@ def _connect_socket_cancellable(host: str, port: int, dial: _DialCtx) -> socket.
         msg = f"无法解析主机地址：{host}"
         raise OSError(msg)
     last_err: OSError | None = None
+    allow_local = is_explicit_local_host(host)
     for af, socktype, proto, _canon, sockaddr in infos:
+        _verify_dial_sockaddr_ip(str(sockaddr[0]), allow_local=allow_local)
         if dial.ctx is not None:
             dial.ctx.check_cancelled()
         sock = socket.socket(af, socktype, proto)
@@ -629,6 +702,12 @@ def _validate_url(url: str, secret_values: Sequence[str]) -> tuple[str, str, int
         solen_plugin.fail("unsupported", f"不支持的影视接口地址：{redact_secrets(url, secret_values)}")
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("other", "影视接口地址禁止内嵌用户名或密码")
+    canon_host = _canonical_host(host)
+    if canon_host in _ALWAYS_BLOCKED_METADATA_HOSTS:
+        solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
+    lit_ip = _parse_ip(canon_host)
+    if lit_ip is not None and (lit_ip in _ALWAYS_BLOCKED_METADATA_IPS or lit_ip.is_link_local):
+        solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as err:
@@ -691,7 +770,11 @@ class StdVodTransport:
     def get(self, req: HttpRequest, *, ctx: solen_plugin.Context | None = None) -> HttpResponse:
         """发送只读 GET 请求；仅允许同源或同主机 HTTP->HTTPS 重定向，防止凭据跨源泄露。"""
         proxy = parse_proxy_url(req.proxy)
-        secret_values = (*req.secrets, proxy.password if proxy else "")
+        secret_values = (
+            *req.secrets,
+            proxy.username if proxy else "",
+            proxy.password if proxy else "",
+        )
         cur_url = req.url
         cur_headers = dict(req.headers)
 

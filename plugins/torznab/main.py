@@ -16,6 +16,7 @@ from torznab_http import (
     HttpRequest,
     StdTorznabTransport,
     TorznabTransport,
+    clean_single_line_utf8,
     has_control_char,
     redact_secrets,
 )
@@ -63,7 +64,7 @@ def _normalize_api_url(raw_url: str) -> tuple[str, list[tuple[str, str]]]:
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
         solen_plugin.fail("other", "Torznab 接口地址须以 http:// 或 https:// 开头")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("other", "请勿在接口地址中拼接用户名或密码")
     try:
         port = parsed.port
@@ -92,7 +93,10 @@ def _build_torznab_url(
     merged.extend(params)
     secret_values: list[str] = []
     for k, v in existing:
-        if k.lower() in {"apikey", "api_key", "token", "passkey"} and v.strip():
+        if (
+            k.lower() in {"apikey", "api_key", "access_token", "token", "passkey", "key", "auth", "secret"}
+            and v.strip()
+        ):
             secret_values.append(v.strip())
     if api_key.strip():
         merged.append(("apikey", api_key.strip()))
@@ -159,8 +163,9 @@ def _dedupe_and_sort(items: Sequence[TorznabItem], sort_mode: str) -> list[Torzn
 
 
 def _item_to_wire(item: TorznabItem) -> dict[str, object]:
+    safe_name = clean_single_line_utf8(item.name, 512) or item.infohash
     out: dict[str, object] = {
-        "name": item.name,
+        "name": safe_name,
         "infohash": item.infohash,
         "size": item.size,
         "seeders": item.seeders,
@@ -203,11 +208,17 @@ class TorznabService:
                 return {"ok": False, "reason": f"Torznab 实例返回异常状态码 HTTP {resp.status}"}
             caps = parse_caps_xml(resp.body)
         except solen_plugin.PluginError as err:
-            return {"ok": False, "reason": redact_secrets(err.detail, all_secrets)}
+            reason = clean_single_line_utf8(redact_secrets(err.detail, all_secrets), 256) or "Torznab 实例校验失败"
+            return {"ok": False, "reason": reason}
 
         host_fallback = urllib.parse.urlsplit(api_url).hostname or "Torznab"
-        final_name = custom_name or caps.server_title or host_fallback
-        return {"ok": True, "name": final_name[:128]}
+        final_name = (
+            clean_single_line_utf8(custom_name, 128)
+            or clean_single_line_utf8(caps.server_title, 128)
+            or clean_single_line_utf8(host_fallback, 128)
+            or "Torznab"
+        )
+        return {"ok": True, "name": final_name}
 
     def handle_search(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """向用户配置的 Torznab 实例发起标准 `?t=search` 查询并返回去重排序后的种子列表。"""

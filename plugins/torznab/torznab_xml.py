@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from xml.parsers import expat
 
 import solen_plugin
+from torznab_http import clean_single_line_utf8
 
 MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_XML_DEPTH = 64
@@ -298,7 +299,7 @@ def _extract_item_size(item_node: _XmlNode, t_attrs: dict[str, str]) -> int:
 
 
 def _parse_single_item(item_node: _XmlNode) -> TorznabItem | None:
-    title = _first_child_text(item_node, "title")
+    title = clean_single_line_utf8(_first_child_text(item_node, "title"), 512)
     if not title:
         return None
     t_attrs = _extract_item_attrs(item_node)
@@ -332,7 +333,8 @@ def parse_search_feed(raw_xml: bytes) -> TorznabSearchFeed:
             solen_plugin.fail("blocked", f"Torznab API Key 无效或未授权（code={err.code}）")
         if err.code == TORZNAB_RATE_LIMIT_CODE:
             solen_plugin.fail("rate_limited", "Torznab 实例请求过于频繁，请稍后重试")
-        solen_plugin.fail("network", f"Torznab 实例返回错误（code={err.code}）：{err.description or '查询失败'}")
+        safe_desc = clean_single_line_utf8(err.description, 200) or "查询失败"
+        solen_plugin.fail("network", f"Torznab 实例返回错误（code={err.code}）：{safe_desc}")
 
     channel = next((c for c in root.children if c.tag == "channel"), None) if root.tag == "rss" else None
     if channel is None:

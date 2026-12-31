@@ -29,6 +29,7 @@ from vod_http import (
     StdVodTransport,
     VodTransport,
     has_control_char,
+    is_explicit_local_host,
     redact_secrets,
     validate_stream_url,
 )
@@ -61,7 +62,7 @@ MAX_EPISODE_ID_BYTES = 240
 CATEGORY_CACHE_TTL_SECONDS = 600.0
 CATEGORY_CACHE_MAX_ENTRIES = 128
 PARENT_FALLBACK_MIN_WORKS = 5
-PARENT_FALLBACK_MAX_CHILDREN = 8
+PARENT_FALLBACK_MAX_CHILDREN = 24
 ADULT_CATS_CACHE_FILENAME = "vod_adult_categories.json"
 ADULT_CATS_CACHE_MAX_ENTRIES = 256
 _EMPTY_ADULT_IDS: frozenset[str] = frozenset()
@@ -71,7 +72,9 @@ MIN_INLINE_PARTS = 3
 MAX_REASON_BYTES = 256
 DEFAULT_PORT_HTTP = 80
 DEFAULT_PORT_HTTPS = 443
-_SECRET_QUERY_KEYS: frozenset[str] = frozenset({"apikey", "api_key", "token", "passkey", "key", "auth", "secret"})
+_SECRET_QUERY_KEYS: frozenset[str] = frozenset(
+    {"apikey", "api_key", "access_token", "token", "passkey", "key", "auth", "secret", "password", "passwd", "pwd"}
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,7 @@ class _InstanceConfig:
     api_key: str
     include_adult: bool
     host: str
+    local_origin: tuple[str, str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -117,13 +121,21 @@ def _extract_instance(req: Mapping[str, object]) -> _InstanceConfig:
     custom_name = _as_str(fields.get("name")).strip()
     api_key = _as_str(fields.get("api_key")).strip()
     include_adult = _as_bool(fields.get("adult"))
-    host = (urllib.parse.urlsplit(api_url).hostname or "").strip().lower()
+    parsed = urllib.parse.urlsplit(api_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    local_origin: tuple[str, str, int] | None = None
+    if scheme in {"http", "https"} and is_explicit_local_host(host):
+        with contextlib.suppress(ValueError):
+            port = parsed.port or (DEFAULT_PORT_HTTPS if scheme == "https" else DEFAULT_PORT_HTTP)
+            local_origin = (scheme, host, port)
     return _InstanceConfig(
         api_url=api_url,
         custom_name=custom_name,
         api_key=api_key,
         include_adult=include_adult,
         host=host,
+        local_origin=local_origin,
     )
 
 
@@ -423,7 +435,13 @@ class VodApiService:
     @staticmethod
     def _cache_key(inst: _InstanceConfig) -> tuple[str, str]:
         key_digest = hashlib.sha256(inst.api_key.encode("utf-8")).hexdigest() if inst.api_key else ""
-        return (inst.api_url, key_digest)
+        try:
+            canon_url, existing = _normalize_api_url(inst.api_url)
+            if existing:
+                canon_url = f"{canon_url}?{urllib.parse.urlencode(existing)}"
+        except solen_plugin.PluginError:
+            canon_url = inst.api_url
+        return (canon_url, key_digest)
 
     @classmethod
     def _adult_cache_hash(cls, inst: _InstanceConfig) -> str:
@@ -473,14 +491,27 @@ class VodApiService:
                 tmp_path.write_text(json.dumps(payload, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
                 tmp_path.replace(path)
 
-    def _peek_adult_type_ids(self, ctx: solen_plugin.Context, inst: _InstanceConfig) -> frozenset[str]:
+    def _peek_adult_type_ids(self, ctx: solen_plugin.Context, inst: _InstanceConfig) -> tuple[bool, frozenset[str]]:
         cache_dir = getattr(ctx, "cache_dir", "")
         if not cache_dir:
-            return _EMPTY_ADULT_IDS
+            return False, _EMPTY_ADULT_IDS
         inst_hash = self._adult_cache_hash(inst)
         with self._cat_lock:
             disk_map = self._load_adult_disk_map_locked(cache_dir)
-            return frozenset(disk_map.get(inst_hash, ()))
+            if inst_hash in disk_map:
+                return True, frozenset(disk_map[inst_hash])
+            return False, _EMPTY_ADULT_IDS
+
+    def _resolve_adult_filter_context(
+        self,
+        ctx: solen_plugin.Context,
+        inst: _InstanceConfig,
+        cat_map: dict[str, RawCategory],
+    ) -> tuple[dict[str, RawCategory], frozenset[str]]:
+        if inst.include_adult:
+            return cat_map, _EMPTY_ADULT_IDS
+        _, persisted_ids = self._peek_adult_type_ids(ctx, inst)
+        return cat_map, persisted_ids
 
     def _request_raw(
         self,
@@ -549,13 +580,13 @@ class VodApiService:
                 raise primary_err from None
             raise
 
-    def _peek_cached_categories(self, inst: _InstanceConfig) -> tuple[RawCategory, ...]:
+    def _peek_cached_categories(self, inst: _InstanceConfig, *, allow_stale: bool = False) -> tuple[RawCategory, ...]:
         """纯内存读取已缓存的分类表，绝不发起额外远端 HTTP 请求。"""
         cache_key = self._cache_key(inst)
         now = time.monotonic()
         with self._cat_lock:
             entry = self._cat_cache.get(cache_key)
-            if entry is not None and (now - entry.fetched_at) <= CATEGORY_CACHE_TTL_SECONDS:
+            if entry is not None and (allow_stale or (now - entry.fetched_at) <= CATEGORY_CACHE_TTL_SECONDS):
                 return entry.categories
         return ()
 
@@ -590,7 +621,10 @@ class VodApiService:
 
         page = self._fetch_catalog(ctx, inst, (("ac", "list"),))
         categories = page.categories
-        self._store_categories_cache(ctx, inst, categories)
+        if categories:
+            self._store_categories_cache(ctx, inst, categories)
+        else:
+            self._persist_adult_ids(ctx, inst, ())
         return categories
 
     def handle_validate_instance(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
@@ -705,9 +739,7 @@ class VodApiService:
             cat_map = {**cat_map, **{c.id: c for c in catalog.categories}}
 
         effective_works, next_cursor, cat_map = self._resolve_browse_works(ctx, inst, browse_query, catalog, cat_map)
-        persisted_adult_ids: frozenset[str] = (
-            _EMPTY_ADULT_IDS if inst.include_adult else self._peek_adult_type_ids(ctx, inst)
-        )
+        cat_map, persisted_adult_ids = self._resolve_adult_filter_context(ctx, inst, cat_map)
         works = _filter_works(
             effective_works,
             cat_map,
@@ -740,10 +772,10 @@ class VodApiService:
         next_cursor = _build_next_cursor(catalog, query.page_num)
         if not query.type_id or ctx.is_cancelled:
             return catalog.works, next_cursor, cat_map
-        if len(catalog.works) >= PARENT_FALLBACK_MIN_WORKS or (query.page_num > 1 and catalog.pagecount > 1):
+        if len(catalog.works) >= PARENT_FALLBACK_MIN_WORKS:
             return catalog.works, next_cursor, cat_map
 
-        categories = self._peek_cached_categories(inst)
+        categories = self._peek_cached_categories(inst, allow_stale=True)
         if not categories and not catalog.works:
             categories = self._load_categories_best_effort(ctx, inst)
         if categories:
@@ -758,11 +790,12 @@ class VodApiService:
 
         pages = self._fetch_child_pages(ctx, inst, query, [c.id for c in children])
         if not pages:
-            return catalog.works, next_cursor, cat_map
-        merged = _interleave_unique_works(catalog.works, pages)
+            return catalog.works if query.page_num == 1 else (), None, cat_map
+        base_works = catalog.works if (query.page_num == 1 or catalog.page >= query.page_num) else ()
+        merged = _interleave_unique_works(base_works, pages)
         has_more = any(_build_next_cursor(p, query.page_num) is not None for p in pages)
         agg_next = str(query.page_num + 1) if (has_more and merged and query.page_num < MAX_PAGE) else None
-        return merged, agg_next or next_cursor, cat_map
+        return merged, agg_next, cat_map
 
     def _load_categories_best_effort(
         self,
@@ -789,11 +822,16 @@ class VodApiService:
         if ctx.is_cancelled:
             return None
         try:
-            return self._fetch_with_fallback(ctx, inst, _build_browse_params(query, child_id))
+            page = self._fetch_with_fallback(ctx, inst, _build_browse_params(query, child_id))
         except solen_plugin.PluginError as err:
             if err.kind == "cancelled":
                 raise
             return None
+        if query.page_num > 1 and (
+            (page.pagecount > 0 and query.page_num > page.pagecount) or page.page < query.page_num
+        ):
+            return None
+        return page
 
     def _fetch_child_pages(
         self,
@@ -842,9 +880,7 @@ class VodApiService:
             self._store_categories_cache(ctx, inst, catalog.categories)
             cat_map.update({c.id: c for c in catalog.categories})
 
-        persisted_adult_ids: frozenset[str] = (
-            _EMPTY_ADULT_IDS if inst.include_adult else self._peek_adult_type_ids(ctx, inst)
-        )
+        cat_map, persisted_adult_ids = self._resolve_adult_filter_context(ctx, inst, cat_map)
         works = _filter_works(
             catalog.works,
             cat_map,
@@ -877,6 +913,9 @@ class VodApiService:
 
         work = self._fetch_work_detail(ctx, inst, work_id)
         cat_map = {c.id: c for c in self._peek_cached_categories(inst)}
+        cat_map, persisted_adult_ids = self._resolve_adult_filter_context(ctx, inst, cat_map)
+        if not inst.include_adult and _is_work_adult(work, cat_map, persisted_adult_ids):
+            solen_plugin.fail("blocked", "该作品属于成人分类内容，当前已按设置隐藏")
         lines = parse_play_lines(work)
         return {
             "work": work_to_wire(work, category_map=cat_map),
@@ -908,7 +947,12 @@ class VodApiService:
             raw_url = ep.url
             resolve_kind = "hls" if (ep.stream_format == "m3u8" or lines[line_idx].format == "m3u8") else "file"
 
-        safe_url = validate_stream_url(raw_url, allowed_local_host=inst.host, resolve_dns=not bool(ctx.proxy))
+        safe_url = validate_stream_url(
+            raw_url,
+            allowed_local_host=inst.host,
+            allowed_local_origin=inst.local_origin,
+            resolve_dns=True,
+        )
         final_kind: VideoResolveKind = (
             "hls" if (resolve_kind == "hls" or _resolve_kind_for_url(safe_url) == "hls") else "file"
         )

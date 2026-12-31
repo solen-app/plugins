@@ -806,6 +806,25 @@ def test_vod_api_security_and_contract_edge_regressions(tmp_path: Path) -> None:
             dns_resolver=_rebind_dns,
         )
 
+    # Clash / Surge TUN Fake-IP (198.18.0.0/15)：公网域名 DNS 解析命中放行，字面量 IP 直连仍阻断
+    def _fake_ip_dns(_host: str) -> list[str]:
+        return ["198.18.0.42"]
+
+    assert (
+        vod_http.validate_stream_url(
+            "https://cdn.public-vod.example/play/index.m3u8",
+            allowed_local_host="catalog.example",
+            dns_resolver=_fake_ip_dns,
+        )
+        == "https://cdn.public-vod.example/play/index.m3u8"
+    )
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://198.18.0.42/play/index.m3u8",
+            allowed_local_host="catalog.example",
+            resolve_dns=False,
+        )
+
     # 2. 分类关键词优先级与父子继承：剧情片/喜剧片/欧美电影/电影->欧美 均精准映射为 movie
     cat_doc = json.dumps(
         {
@@ -1384,6 +1403,14 @@ def test_html_landing_page_error_and_parent_category_child_aggregation(tmp_path:
         assert res.get("next") == "2"
         assert all(not tag.startswith("23:") for tag in transport.requested_t)
 
+        # 第 2 页聚合：仅保留 pagecount >= 2 的子类 20，已耗尽子类 21 不重复回卷
+        page2_res = _obj(
+            pipe.call({"id": 20, "op": "video.browse", "instance": inst, "category": "2", "cursor": "2"})["ok"]
+        )
+        page2_ids = [str(w["id"]) for w in _items(page2_res["works"])]
+        assert page2_ids == ["c20-2-1", "c20-2-2"]
+        assert "next" not in page2_res
+
         # 叶子空分类 t=22：不触发子分类聚合，如实返回空
         before_count = len(transport.requested_t)
         leaf_res = _obj(pipe.call({"id": 2, "op": "video.browse", "instance": inst, "category": "22"})["ok"])
@@ -1394,3 +1421,66 @@ def test_html_landing_page_error_and_parent_category_child_aggregation(tmp_path:
         pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
         pipe.close()
+
+
+def test_public_same_host_ssrf_block_and_cms_dirty_fields_sanitization() -> None:
+    """验证公网域名同主机不再跨端口放行私网/NAT64 IP，并清洗采集站脏备注、假高分与乱码分类。"""
+
+    def _local_dns(_host: str) -> list[str]:
+        return ["127.0.0.1"]
+
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://evil.example:6379/secret.m3u8",
+            allowed_local_host="evil.example",
+            dns_resolver=_local_dns,
+        )
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://[64:ff9b::a9fe:a9fe]/a.m3u8",
+            allowed_local_host="catalog.example",
+            resolve_dns=False,
+        )
+    # 显式私网实例仅放行精确同 (scheme, host, port)，跨端口拒绝
+    assert (
+        vod_http.validate_stream_url(
+            "http://192.168.1.50:8096/v.m3u8",
+            allowed_local_host="192.168.1.50",
+            allowed_local_origin=("http", "192.168.1.50", 8096),
+            resolve_dns=False,
+        )
+        == "http://192.168.1.50:8096/v.m3u8"
+    )
+    with pytest.raises(vod_http.solen_plugin.PluginError):
+        vod_http.validate_stream_url(
+            "http://192.168.1.50:6379/v.m3u8",
+            allowed_local_host="192.168.1.50",
+            allowed_local_origin=("http", "192.168.1.50", 8096),
+            resolve_dns=False,
+        )
+
+    page = vod_parser.parse_catalog_response(
+        json.dumps(
+            {
+                "code": 1,
+                "list": [
+                    {
+                        "vod_id": 1,
+                        "vod_name": "无声的回响.",
+                        "type_id": 6,
+                        "type_name": "动作片",
+                        "vod_class": "35wanghongtoutiao",
+                        "vod_remarks": "1",
+                        "vod_douban_score": "0.0",
+                        "vod_score": "10.0",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    wire = vod_parser.work_to_wire(page.works[0])
+    assert wire["title"] == "无声的回响"
+    assert wire["kind"] == "动作片"
+    assert "update_badge" not in wire
+    assert "rating" not in wire

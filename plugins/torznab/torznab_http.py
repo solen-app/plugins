@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import http.client
+import ipaddress
 import re
 import socket
 import ssl
 import struct
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -52,14 +55,47 @@ IPV6_BYTES = 16
 MAX_SOCKS_CREDS_BYTES = 255
 MAX_DOMAIN_BYTES = 255
 
-_APIKEY_QUERY_RE = re.compile(r"(?i)((?:api_?key|token|passkey)=)[^&\s\"']+")
+_APIKEY_QUERY_RE = re.compile(
+    r"(?i)((?:api_?key|access_?token|token|passkey|key|auth|secret|password|passwd|pwd)=)[^&\s\"']+"
+)
 _AUTH_RE = re.compile(r"(?i)\b(Basic|Bearer|Token)\s+[^\s\"',;]+")
 _URL_CREDS_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_ALWAYS_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+    }
+)
+_ALWAYS_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.170.2"),
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
 
 
 def has_control_char(text: str) -> bool:
-    """判断字符串是否包含 ASCII 控制字符。"""
-    return any(ord(ch) < ASCII_CONTROL_MIN or ord(ch) == ASCII_DEL for ch in text)
+    """判断字符串是否包含任何 Unicode 控制字符（与宿主 `char::is_control()` 一致）。"""
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def clean_single_line_utf8(raw: object, max_bytes: int) -> str:
+    """去除 Unicode 控制字符并折叠为单行文本，严格按 UTF-8 字节数安全截断。"""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    cleaned = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in solen_plugin.clean_str(str(raw)))
+    collapsed = " ".join(cleaned.split())
+    encoded = collapsed.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return collapsed
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
 
 
 def redact_secrets(text: str, secret_values: Sequence[str] = ()) -> str:
@@ -373,8 +409,17 @@ def _validate_url(url: str, secret_values: Sequence[str]) -> tuple[str, str, int
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
         solen_plugin.fail("unsupported", f"不支持的 Torznab 地址：{redact_secrets(url, secret_values)}")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("other", "Torznab 接口地址禁止内嵌用户名或密码")
+    canon_host = host.lower().strip("[]").rstrip(".")
+    if canon_host in _ALWAYS_BLOCKED_METADATA_HOSTS:
+        solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
+    with contextlib.suppress(ValueError):
+        ip_obj = ipaddress.ip_address(canon_host.split("%", 1)[0])
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        if ip_obj in _ALWAYS_BLOCKED_METADATA_IPS or ip_obj.is_link_local:
+            solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as err:
@@ -437,7 +482,11 @@ class StdTorznabTransport:
     def get(self, req: HttpRequest, *, ctx: solen_plugin.Context | None = None) -> HttpResponse:
         """发送只读 GET 请求；仅允许同源重定向，防止跨源泄露 API Key。"""
         proxy = parse_proxy_url(req.proxy)
-        secret_values = (*req.secrets, proxy.password if proxy else "")
+        secret_values = (
+            *req.secrets,
+            proxy.username if proxy else "",
+            proxy.password if proxy else "",
+        )
         cur_url = req.url
         cur_headers = dict(req.headers)
 
@@ -467,7 +516,9 @@ class StdTorznabTransport:
             raise _classify_err(err, hop.secret_values, connect_phase=True) from err
 
         if ctx is not None:
-            ctx.on_cancel(conn.close)
+            sock = conn.sock
+            if isinstance(sock, socket.socket):
+                ctx.on_cancel(functools.partial(_shutdown_torznab_sock, sock))
         req_target = (
             hop.url if (hop.proxy is not None and scheme == "http" and hop.proxy.scheme in {"http", "https"}) else path
         )
@@ -492,3 +543,8 @@ class StdTorznabTransport:
         finally:
             with contextlib.suppress(Exception):
                 conn.close()
+
+
+def _shutdown_torznab_sock(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)

@@ -10,7 +10,7 @@
     "zh-Hant": "Torznab 協定連接器",
     "en": "Torznab Protocol Connector"
   },
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "纯标准库零内置站点的 Torznab XML 协议连接器，对接用户自建 Prowlarr、Jackett 与 Bitmagnet 标准索引实例。",
   "description_i18n": {
     "zh-Hans": "纯标准库零内置站点的 Torznab XML 协议连接器，对接用户自建 Prowlarr、Jackett 与 Bitmagnet 标准索引实例。",
@@ -25,7 +25,8 @@
     "stable": { "prerelease": false }
   },
   "session": {
-    "mode": "stateless"
+    "mode": "multiplex",
+    "scope": "plugin"
   },
   "provides": {
     "torrent": {
@@ -38,6 +39,7 @@
           {
             "type": "text",
             "key": "api",
+            "required": true,
             "label": "Torznab 接口地址",
             "label_i18n": {
               "zh-Hans": "Torznab 接口地址",
