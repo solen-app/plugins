@@ -651,7 +651,7 @@ def _classify_err(err: BaseException, secret_values: Sequence[str], *, connect_p
         )
     msg = redact_secrets(str(err) or type(err).__name__, secret_values)
     if isinstance(err, (ConnectionResetError, ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.IncompleteRead)):
-        return solen_plugin.PluginError("reset", f"影视接口连接被重置：{msg}")
+        return solen_plugin.PluginError("reset", "影视接口网络连接被对端断开（站点可能已停服或拒绝连接）")
     if isinstance(err, TimeoutError):
         if connect_phase:
             return solen_plugin.PluginError("unreachable", "连接影视接口超时")
