@@ -129,10 +129,14 @@ def _extract_instance(req: Mapping[str, object]) -> _InstanceConfig:
     scheme = parsed.scheme.lower() if parsed is not None else ""
     host = (parsed.hostname or "").strip().lower() if parsed is not None else ""
     local_origin: tuple[str, str, int] | None = None
-    if parsed is not None and scheme in {"http", "https"} and is_explicit_local_host(host):
-        with contextlib.suppress(ValueError):
+    if parsed is not None:
+        try:
             port = parsed.port or (DEFAULT_PORT_HTTPS if scheme == "https" else DEFAULT_PORT_HTTP)
-            local_origin = (scheme, host, port)
+        except ValueError:
+            host = ""
+        else:
+            if scheme in {"http", "https"} and is_explicit_local_host(host):
+                local_origin = (scheme, host, port)
     return _InstanceConfig(
         api_url=api_url,
         custom_name=custom_name,
@@ -962,7 +966,6 @@ class VodApiService:
 
         safe_url = validate_stream_url(
             raw_url,
-            allowed_local_host=inst.host,
             allowed_local_origin=inst.local_origin,
             resolve_dns=True,
         )

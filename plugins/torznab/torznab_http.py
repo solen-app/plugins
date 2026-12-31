@@ -100,6 +100,14 @@ def safe_urlsplit(raw_url: str) -> urllib.parse.SplitResult | None:
         return None
 
 
+def safe_urljoin(base_url: str, ref_url: str) -> str | None:
+    """安全调用 `urllib.parse.urljoin`，捕获畸形 `Location` 引发的 `ValueError`。"""
+    try:
+        return urllib.parse.urljoin(base_url, ref_url)
+    except ValueError:
+        return None
+
+
 def _canonical_host(raw_host: str) -> str:
     return raw_host.strip().lower().strip("[]").rstrip(".")
 
@@ -716,7 +724,9 @@ class StdTorznabTransport:
             resp = self._single_get(hop, ctx)
             loc = resp.headers.get("location", "").strip()
             if resp.status in REDIRECT_STATUSES and loc:
-                next_url = urllib.parse.urljoin(cur_url, loc)
+                next_url = safe_urljoin(cur_url, loc)
+                if next_url is None:
+                    solen_plugin.fail("unsupported", "Torznab 重定向地址格式无效")
                 if not _is_same_origin(cur_url, next_url):
                     solen_plugin.fail("blocked", "拒绝跨源重定向以保护 Torznab API Key 安全")
                 cur_url = next_url

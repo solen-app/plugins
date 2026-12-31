@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from xml.parsers import expat
 
 import solen_plugin
-from vod_http import is_public_poster_host, safe_urlsplit
+from vod_http import is_public_poster_host, safe_urljoin, safe_urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -507,7 +507,10 @@ def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
     elif raw.startswith(("https://", "http://")):
         candidate = raw
     elif base_url and raw.startswith("/"):
-        candidate = urllib.parse.urljoin(base_url, raw)
+        joined = safe_urljoin(base_url, raw)
+        if joined is None:
+            return None
+        candidate = joined
     else:
         return None
 

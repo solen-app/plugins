@@ -1545,8 +1545,10 @@ def test_vod_api_review_hardening_proxy_ssrf_whatwg_host_cancel_and_redaction(
         assert "my_secret" not in redacted
     assert "secret123" not in vod_http.redact_secrets("bad Bearer+secret123", ("Bearer secret123",))
 
-    # 5. 畸形方括号 URL 与 WHATWG 纯数字/十六进制末段海报主机绝不崩溃或透传非法海报
+    # 5. 畸形方括号 URL / base_url 与 WHATWG 纯数字/十六进制末段海报主机绝不崩溃或透传非法海报
     assert vod_parser.normalize_poster_url("https://cdn[1].example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("/p.jpg", base_url="https://[::1:8080/vod") is None
+    assert vod_http.safe_urljoin("https://catalog.example/vod", "//bad[host/evil") is None
     assert vod_parser.normalize_poster_url("https://img.server.01/p.jpg") is None
     assert vod_parser.normalize_poster_url("https://cdn.0x10/p.jpg") is None
 
@@ -1619,6 +1621,17 @@ def test_vod_api_review_hardening_proxy_ssrf_whatwg_host_cancel_and_redaction(
             }
         )
         assert _obj(cancelled_wire["error"])["kind"] == "cancelled"
+
+        # 非法端口本地实例搭配内联 episode_id 绝不退回无端口校验放行跨端口本地地址
+        cross_port_ep = pipe.call(
+            {
+                "id": 22,
+                "op": "video.resolve",
+                "instance": {"fields": {"api": "http://127.0.0.1:99999/vod"}},
+                "episode_id": "u:h:aHR0cDovLzEyNy4wLjAuMTo2Mzc5L3NlY3JldC5tM3U4",
+            }
+        )
+        assert _obj(cross_port_ep["error"])["kind"] == "blocked"
         pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
         pipe.close()

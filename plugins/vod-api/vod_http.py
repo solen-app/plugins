@@ -106,6 +106,14 @@ def safe_urlsplit(raw_url: str) -> urllib.parse.SplitResult | None:
         return None
 
 
+def safe_urljoin(base_url: str, ref_url: str) -> str | None:
+    """安全调用 `urllib.parse.urljoin`，捕获畸形 `Location` 或 `base_url` 引发的 `ValueError`。"""
+    try:
+        return urllib.parse.urljoin(base_url, ref_url)
+    except ValueError:
+        return None
+
+
 def has_control_char(text: str) -> bool:
     """判断字符串是否包含任何 Unicode 控制字符（与宿主 `char::is_control()` 一致）。"""
     return any(unicodedata.category(ch) == "Cc" for ch in text)
@@ -855,7 +863,9 @@ class StdVodTransport:
             resp = self._single_get(hop, ctx)
             loc = resp.headers.get("location", "").strip()
             if resp.status in REDIRECT_STATUSES and loc:
-                next_url = urllib.parse.urljoin(cur_url, loc)
+                next_url = safe_urljoin(cur_url, loc)
+                if next_url is None:
+                    solen_plugin.fail("unsupported", "影视接口重定向地址格式无效")
                 if not is_safe_redirect(cur_url, next_url, has_secrets=bool(req.secrets)):
                     solen_plugin.fail("blocked", "拒绝跨源重定向以保护访问凭据安全")
                 cur_url = next_url
