@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from xml.parsers import expat
 
 import solen_plugin
-from torznab_http import clean_single_line_utf8
+from torznab_http import clean_single_line_utf8, safe_urlsplit
 
 MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_XML_DEPTH = 64
@@ -186,7 +186,9 @@ def extract_infohash_from_magnet(raw_url: str) -> str | None:
     trimmed = raw_url.strip()
     if not trimmed.lower().startswith("magnet:?"):
         return None
-    parsed = urllib.parse.urlsplit(trimmed)
+    parsed = safe_urlsplit(trimmed)
+    if parsed is None:
+        return None
     params = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
     for xt in params.get("xt", ()):
         if xt.strip().lower().startswith(_BTIH_PREFIX):

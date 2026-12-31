@@ -19,6 +19,7 @@ from torznab_http import (
     clean_single_line_utf8,
     has_control_char,
     redact_secrets,
+    safe_urlsplit,
 )
 from torznab_xml import TorznabItem, parse_caps_xml, parse_search_feed
 
@@ -27,9 +28,12 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "torznab"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-Torznab-Plugin/0.1.0"
+USER_AGENT = "Solen-Torznab-Plugin/0.1.1"
 DEFAULT_PAGE_LIMIT = 50
 MAX_OFFSET = 10000
+_SECRET_QUERY_KEYS: frozenset[str] = frozenset(
+    {"apikey", "api_key", "access_token", "token", "passkey", "key", "auth", "secret", "password", "passwd", "pwd"}
+)
 
 _CATEGORY_MAP: dict[str, str] = {
     "movie": "2000",
@@ -54,12 +58,19 @@ def _as_dict(value: object) -> dict[str, object]:
     return dict(mapped) if mapped is not None else {}
 
 
+def _effective_proxy(req: Mapping[str, object], ctx: solen_plugin.Context) -> str:
+    raw = req.get("proxy")
+    return raw.strip() if isinstance(raw, str) else ctx.proxy
+
+
 def _normalize_api_url(raw_url: str) -> tuple[str, list[tuple[str, str]]]:
     """校验并拆分用户输入的 Torznab API 地址，保留其基础路径与已有非冲突查询参数。"""
     trimmed = raw_url.strip()
     if not trimmed or has_control_char(trimmed):
         solen_plugin.fail("other", "Torznab 接口地址为空或包含非法字符")
-    parsed = urllib.parse.urlsplit(trimmed)
+    parsed = safe_urlsplit(trimmed)
+    if parsed is None:
+        solen_plugin.fail("other", "Torznab 接口地址 URL 格式无效")
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
@@ -93,10 +104,7 @@ def _build_torznab_url(
     merged.extend(params)
     secret_values: list[str] = []
     for k, v in existing:
-        if (
-            k.lower() in {"apikey", "api_key", "access_token", "token", "passkey", "key", "auth", "secret"}
-            and v.strip()
-        ):
+        if k.lower() in _SECRET_QUERY_KEYS and v.strip():
             secret_values.append(v.strip())
     if api_key.strip():
         merged.append(("apikey", api_key.strip()))
@@ -188,6 +196,7 @@ class TorznabService:
     def handle_validate_instance(self, ctx: solen_plugin.Context, req: Mapping[str, object]) -> dict[str, object]:
         """调用 `?t=caps` 校验 Torznab 实例有效性并返回默认实例名称。"""
         api_url, custom_name, api_key = _extract_instance_fields(req)
+        effective_proxy = _effective_proxy(req, ctx)
         all_secrets: tuple[str, ...] = (api_key,) if api_key else ()
         try:
             caps_url, all_secrets = _build_torznab_url(api_url, api_key=api_key, params=(("t", "caps"),))
@@ -195,7 +204,7 @@ class TorznabService:
                 HttpRequest(
                     url=caps_url,
                     headers={"User-Agent": USER_AGENT, "Accept": "application/xml, application/rss+xml, text/xml"},
-                    proxy=ctx.proxy,
+                    proxy=effective_proxy,
                     secrets=all_secrets,
                 ),
                 ctx=ctx,
@@ -207,11 +216,16 @@ class TorznabService:
             if resp.status != HTTP_OK:
                 return {"ok": False, "reason": f"Torznab 实例返回异常状态码 HTTP {resp.status}"}
             caps = parse_caps_xml(resp.body)
+        except solen_plugin.CancelledError:
+            raise
         except solen_plugin.PluginError as err:
+            if err.kind == "cancelled":
+                raise
             reason = clean_single_line_utf8(redact_secrets(err.detail, all_secrets), 256) or "Torznab 实例校验失败"
             return {"ok": False, "reason": reason}
 
-        host_fallback = urllib.parse.urlsplit(api_url).hostname or "Torznab"
+        parsed_api = safe_urlsplit(api_url)
+        host_fallback = (parsed_api.hostname if parsed_api is not None else None) or "Torznab"
         final_name = (
             clean_single_line_utf8(custom_name, 128)
             or clean_single_line_utf8(caps.server_title, 128)
@@ -246,7 +260,7 @@ class TorznabService:
             HttpRequest(
                 url=search_url,
                 headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/xml, text/xml"},
-                proxy=ctx.proxy,
+                proxy=_effective_proxy(req, ctx),
                 secrets=secret_values,
             ),
             ctx=ctx,

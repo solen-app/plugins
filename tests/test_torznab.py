@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import json
 import os
 import queue
+import socket
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,7 +32,7 @@ from registry_pack import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     import solen_plugin
 
@@ -592,3 +595,151 @@ def test_torznab_utf8_byte_truncation_and_control_char_sanitization() -> None:
     assert len(feed.items) == 1
     assert len(feed.items[0].name.encode("utf-8")) <= max_item_title_bytes
     assert not tz_http.has_control_char(feed.items[0].name)
+
+
+def test_torznab_ssrf_and_dns_rebinding_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归 Torznab SSRF/NAT64/非规范 IPv4 与公网域名 DNS 重绑定拦截。"""
+    transport = tz_http.StdTorznabTransport()
+
+    for bad_url in (
+        "http://169.254.43518/api",
+        "http://2852039166/api",
+        "http://[64:ff9b::a9fe:a9fe]/api",
+        "http://[2002:a9fe:a9fe::1]/api",
+        "http://198.18.1/api",
+    ):
+        with pytest.raises(tz_http.solen_plugin.PluginError) as exc_info:
+            transport.get(tz_http.HttpRequest(url=bad_url))
+        assert exc_info.value.kind == "blocked"
+
+    def _rebind_dns(host: object, port: object, *_extra: object) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        p = int(port) if isinstance(port, int) else 80
+        ip = "169.254.169.254" if "meta" in str(host) else "127.0.0.1"
+        return [(2, 1, 6, "", (ip, p))]
+
+    monkeypatch.setattr(tz_http.socket, "getaddrinfo", _rebind_dns)
+    for host in ("evil-meta.example", "evil-local.example"):
+        with pytest.raises(tz_http.solen_plugin.PluginError) as dns_exc:
+            transport.get(tz_http.HttpRequest(url=f"https://{host}/api"))
+        assert dns_exc.value.kind == "blocked"
+
+
+def test_torznab_cancellable_tls_handshake() -> None:
+    """回归 Torznab TLS 握手挂起期间触发取消回调须立即中断，绝不卡满 20s。"""
+    transport = tz_http.StdTorznabTransport()
+    max_cancel_elapsed = 2.0
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    stalled_port = srv.getsockname()[1]
+    accepted: list[socket.socket] = []
+    registered = threading.Event()
+    cancelled = threading.Event()
+    done = threading.Event()
+    callbacks: list[Callable[[], None]] = []
+
+    def _accept_and_stall() -> None:
+        with contextlib.suppress(OSError):
+            client, _ = srv.accept()
+            accepted.append(client)
+            done.wait(timeout=5.0)
+
+    class _FakeCancelCtx:
+        @property
+        def is_cancelled(self) -> bool:
+            return cancelled.is_set()
+
+        def check_cancelled(self) -> None:
+            if cancelled.is_set():
+                raise tz_http.solen_plugin.CancelledError
+
+        def on_cancel(self, cb: Callable[[], None]) -> None:
+            callbacks.append(cb)
+            registered.set()
+
+    def _trigger_cancel() -> None:
+        registered.wait(timeout=max_cancel_elapsed)
+        cancelled.set()
+        for cb in callbacks:
+            cb()
+
+    srv_thread = threading.Thread(target=_accept_and_stall, daemon=True)
+    srv_thread.start()
+    threading.Thread(target=_trigger_cancel, daemon=True).start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(tz_http.solen_plugin.CancelledError):
+            transport.get(
+                tz_http.HttpRequest(url=f"https://127.0.0.1:{stalled_port}/api", timeout=20.0),
+                ctx=_FakeCancelCtx(),
+            )
+        assert (time.monotonic() - started) < max_cancel_elapsed
+    finally:
+        done.set()
+        srv.close()
+        srv_thread.join(timeout=1.0)
+        for c in accepted:
+            c.close()
+
+
+def test_torznab_multiplex_proxy_override_and_secret_redaction(tmp_path: Path) -> None:
+    """回归 multiplex 下单请求 proxy 覆盖进程默认代理、URL 内嵌 password 脱敏、畸形 IPv6 容错与取消透传。"""
+    seen_proxies: list[str] = []
+    raise_cancel = False
+
+    class _InspectTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            seen_proxies.append(str(getattr(req, "proxy", "")))
+            if raise_cancel:
+                raise tz_http.solen_plugin.CancelledError
+            return tz_http.HttpResponse(
+                status=200,
+                headers={},
+                body=b'<error code="201" description="bad MY_PASS_999 and Bearer+sec999"/>',
+            )
+
+    app, _ = tz_mod.create_plugin(transport_factory=_InspectTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "session": {"mode": "multiplex", "scope": "plugin"},
+                "contracts": {"torrent": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "proxy": "http://127.0.0.1:7890",
+            }
+        )
+        malformed = _obj(
+            pipe.call({"id": 1, "op": "torrent.validate_instance", "fields": {"api": "http://[::1:9696/api"}})["ok"]
+        )
+        assert malformed["ok"] is False
+
+        failed_pw = _obj(
+            pipe.call(
+                {
+                    "id": 2,
+                    "op": "torrent.validate_instance",
+                    "fields": {"api": "http://127.0.0.1:9696/api?password=MY_PASS_999", "api_key": "Bearer sec999"},
+                    "proxy": "",
+                }
+            )["ok"]
+        )
+        assert failed_pw["ok"] is False
+        assert "MY_PASS_999" not in str(failed_pw["reason"])
+        assert "sec999" not in str(failed_pw["reason"])
+        assert seen_proxies[-1] == ""
+
+        raise_cancel = True
+        cancel_res = pipe.call(
+            {"id": 3, "op": "torrent.validate_instance", "fields": {"api": "https://idx.example/api"}}
+        )
+        assert _obj(cancel_res["error"])["kind"] == "cancelled"
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()

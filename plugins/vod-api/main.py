@@ -31,6 +31,7 @@ from vod_http import (
     has_control_char,
     is_explicit_local_host,
     redact_secrets,
+    safe_urlsplit,
     validate_stream_url,
 )
 from vod_parser import (
@@ -85,6 +86,7 @@ class _InstanceConfig:
     include_adult: bool
     host: str
     local_origin: tuple[str, str, int] | None = None
+    proxy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -121,11 +123,13 @@ def _extract_instance(req: Mapping[str, object]) -> _InstanceConfig:
     custom_name = _as_str(fields.get("name")).strip()
     api_key = _as_str(fields.get("api_key")).strip()
     include_adult = _as_bool(fields.get("adult"))
-    parsed = urllib.parse.urlsplit(api_url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").strip().lower()
+    raw_proxy = req.get("proxy")
+    req_proxy = raw_proxy.strip() if isinstance(raw_proxy, str) else None
+    parsed = safe_urlsplit(api_url)
+    scheme = parsed.scheme.lower() if parsed is not None else ""
+    host = (parsed.hostname or "").strip().lower() if parsed is not None else ""
     local_origin: tuple[str, str, int] | None = None
-    if scheme in {"http", "https"} and is_explicit_local_host(host):
+    if parsed is not None and scheme in {"http", "https"} and is_explicit_local_host(host):
         with contextlib.suppress(ValueError):
             port = parsed.port or (DEFAULT_PORT_HTTPS if scheme == "https" else DEFAULT_PORT_HTTP)
             local_origin = (scheme, host, port)
@@ -136,6 +140,7 @@ def _extract_instance(req: Mapping[str, object]) -> _InstanceConfig:
         include_adult=include_adult,
         host=host,
         local_origin=local_origin,
+        proxy=req_proxy,
     )
 
 
@@ -144,12 +149,14 @@ def _normalize_api_url(raw_url: str) -> tuple[str, list[tuple[str, str]]]:
     trimmed = raw_url.strip()
     if not trimmed or has_control_char(trimmed):
         solen_plugin.fail("other", "影视接口地址为空或包含非法字符")
-    parsed = urllib.parse.urlsplit(trimmed)
+    parsed = safe_urlsplit(trimmed)
+    if parsed is None:
+        solen_plugin.fail("other", "影视接口地址 URL 格式无效")
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").strip()
     if scheme not in {"http", "https"} or not host:
         solen_plugin.fail("other", "影视接口地址须以 http:// 或 https:// 开头")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         solen_plugin.fail("other", "请勿在接口地址中拼接用户名或密码")
     try:
         port = parsed.port
@@ -202,7 +209,8 @@ def _parse_page_cursor(raw_cursor: str) -> int:
 
 
 def _friendly_host_name(raw_url: str) -> str:
-    host = (urllib.parse.urlsplit(raw_url).hostname or "").strip().lower()
+    parsed = safe_urlsplit(raw_url)
+    host = (parsed.hostname or "").strip().lower() if parsed is not None else ""
     if not host:
         return "视频目录源"
     cleaned = host.removeprefix("www.").removeprefix("api.")
@@ -520,11 +528,12 @@ class VodApiService:
         params: Sequence[tuple[str, str]],
     ) -> tuple[HttpResponse, tuple[str, ...]]:
         url, headers, secret_values = _build_api_request(inst, params)
+        effective_proxy = inst.proxy if inst.proxy is not None else ctx.proxy
         resp = self._transport.get(
             HttpRequest(
                 url=url,
                 headers=headers,
-                proxy=ctx.proxy,
+                proxy=effective_proxy,
                 secrets=secret_values,
             ),
             ctx=ctx,
@@ -642,7 +651,11 @@ class VodApiService:
             catalog = parse_catalog_response(resp.body, base_url=resp.final_url or inst.api_url)
             if not catalog.has_list_field and not catalog.has_class_field:
                 return {"ok": False, "reason": "接口未返回有效的视频列表或分类目录"}
+        except solen_plugin.CancelledError:
+            raise
         except solen_plugin.PluginError as err:
+            if err.kind == "cancelled":
+                raise
             reason = (
                 clean_single_line(redact_secrets(err.detail, secret_values), MAX_REASON_BYTES) or "影视接口校验失败"
             )

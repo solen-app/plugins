@@ -1484,3 +1484,141 @@ def test_public_same_host_ssrf_block_and_cms_dirty_fields_sanitization() -> None
     assert wire["kind"] == "动作片"
     assert "update_badge" not in wire
     assert "rating" not in wire
+
+
+def test_vod_api_review_hardening_proxy_ssrf_whatwg_host_cancel_and_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归代理路径目标 SSRF 拦截、非规范 IPv4 阻断、跨端口升级拦截、WHATWG 海报主机、单请求 proxy 与取消透传。"""
+    transport = vod_http.StdVodTransport()
+
+    # 1. 非规范 IPv4（169.254.43518 / 198.18.1 / 0xc6120001）与字面量 Fake-IP 无论直连或走代理均须被拦截
+    for bad_url, proxy in (
+        ("http://169.254.43518/latest/meta-data/", "http://127.0.0.1:7890"),
+        ("http://198.18.1/vod", ""),
+        ("http://0xc6120001/vod", ""),
+        ("http://198.18.0.1/vod", ""),
+        ("http://instance-data/latest/meta-data/", "socks5h://127.0.0.1:1080"),
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as exc_info:
+            transport.get(vod_http.HttpRequest(url=bad_url, proxy=proxy))
+        assert exc_info.value.kind == "blocked"
+
+    # 2. 代理模式下公网域名 DNS 重绑定指向 127.0.0.1 或 169.254.169.254 须在连接代理前阻断
+    def _rebind_getaddrinfo(
+        host: object,
+        port: object,
+        *_extra: object,
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[str, int]]]:
+        p = int(port) if isinstance(port, int) else 80
+        if str(host) == "rebind.attacker.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", p))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
+
+    monkeypatch.setattr(vod_http.socket, "getaddrinfo", _rebind_getaddrinfo)
+    for proxy_url in ("http://127.0.0.1:7890", "socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as rebind_exc:
+            transport.get(vod_http.HttpRequest(url="http://rebind.attacker.example/vod", proxy=proxy_url))
+        assert rebind_exc.value.kind == "blocked"
+    monkeypatch.undo()
+
+    # 3. http -> https 升级仅允许 80->443 或同端口，跨端口重定向拒绝
+    assert vod_http.is_safe_redirect(
+        "http://catalog.example/vod",
+        "https://catalog.example/vod",
+        has_secrets=False,
+    )
+    assert not vod_http.is_safe_redirect(
+        "http://192.168.1.50:8080/vod",
+        "https://192.168.1.50:6379/vod",
+        has_secrets=False,
+    )
+
+    # 4. 单段/空用户名/空密码 userinfo 与 + 编码含空格密钥全量脱敏
+    for cred_url in (
+        "ftp://my_secret_token_123@files.example/vod",
+        "ftp://:my_secret_pass_123@files.example/vod",
+        "ftp://my_secret_user_123:@files.example/vod",
+    ):
+        redacted = vod_http.redact_secrets(cred_url)
+        assert "my_secret" not in redacted
+    assert "secret123" not in vod_http.redact_secrets("bad Bearer+secret123", ("Bearer secret123",))
+
+    # 5. 畸形方括号 URL 与 WHATWG 纯数字/十六进制末段海报主机绝不崩溃或透传非法海报
+    assert vod_parser.normalize_poster_url("https://cdn[1].example/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://img.server.01/p.jpg") is None
+    assert vod_parser.normalize_poster_url("https://cdn.0x10/p.jpg") is None
+
+    # 6. multiplex 单请求 proxy 覆盖进程默认代理，且 validate_instance 收到 CancelledError 如实上抛
+    seen_proxies: list[str] = []
+    should_cancel = False
+
+    class _ProxyCancelTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            seen_proxies.append(str(getattr(req, "proxy", "")))
+            if should_cancel:
+                raise vod_http.solen_plugin.CancelledError
+            return vod_http.HttpResponse(
+                status=200,
+                headers={},
+                body=b'{"code": 1, "class": [{"type_id": 1, "type_name": "Movie"}]}',
+            )
+
+    app, _ = vod_mod.create_plugin(transport_factory=_ProxyCancelTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "session": {"mode": "multiplex", "scope": "plugin"},
+                "contracts": {"video": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "proxy": "http://127.0.0.1:7890",
+            }
+        )
+        # 空 userinfo 与畸形 IPv6 优雅返回 ok=False，绝不抛未捕获 ValueError
+        for req_id, invalid_api in enumerate(("https://:@catalog.example/vod", "http://[::1:8080/vod"), start=10):
+            res = _obj(
+                pipe.call(
+                    {
+                        "id": req_id,
+                        "op": "video.validate_instance",
+                        "fields": {"api": invalid_api},
+                    }
+                )["ok"]
+            )
+            assert res["ok"] is False
+
+        # 单请求显式 NO_PROXY (proxy="") 必须覆盖进程级 hello proxy
+        ok_res = _obj(
+            pipe.call(
+                {
+                    "id": 20,
+                    "op": "video.validate_instance",
+                    "fields": {"api": "http://127.0.0.1:8080/vod"},
+                    "proxy": "",
+                }
+            )["ok"]
+        )
+        assert ok_res["ok"] is True
+        assert seen_proxies[-1] == ""
+
+        # CancelledError 必须返回协议级 cancelled 错误，不能被吞成 {"ok": False}
+        should_cancel = True
+        cancelled_wire = pipe.call(
+            {
+                "id": 21,
+                "op": "video.validate_instance",
+                "fields": {"api": "https://catalog.example/vod"},
+            }
+        )
+        assert _obj(cancelled_wire["error"])["kind"] == "cancelled"
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()

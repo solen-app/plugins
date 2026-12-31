@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from xml.parsers import expat
 
 import solen_plugin
-from vod_http import is_public_poster_host
+from vod_http import is_public_poster_host, safe_urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -511,8 +511,8 @@ def normalize_poster_url(raw_pic: object, *, base_url: str = "") -> str | None:
     else:
         return None
 
-    parsed = urllib.parse.urlsplit(candidate)
-    if parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
+    parsed = safe_urlsplit(candidate)
+    if parsed is None or parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
         return None
     if not is_public_poster_host(parsed.hostname or ""):
         return None
@@ -615,18 +615,20 @@ def _normalize_media_url(raw_url: str) -> str | None:
     cleaned = html.unescape(raw_url).strip()
     if not cleaned or _CTRL_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
         return None
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
+    parsed = safe_urlsplit(cleaned)
+    if parsed is None or parsed.scheme.lower() not in {"http", "https"} or not _is_valid_url_authority(parsed):
         return None
     return cleaned
 
 
 def detect_stream_format(url: str) -> VideoLineFormat | None:
     """识别单集 URL 的媒体直链格式（`m3u8` / `mp4`），网页播放页返回 `None`。"""
-    parsed = urllib.parse.urlsplit(url)
+    parsed = safe_urlsplit(url)
+    if parsed is None:
+        return None
     path_lower = urllib.parse.unquote(parsed.path or "").lower()
     query_lower = urllib.parse.unquote(parsed.query or "").lower()
-    if path_lower.endswith(".m3u8") or ".m3u8" in path_lower:
+    if ".m3u8" in path_lower:
         return "m3u8"
     if any(path_lower.endswith(ext) for ext in _DIRECT_VIDEO_EXTS):
         return "mp4"
@@ -634,9 +636,7 @@ def detect_stream_format(url: str) -> VideoLineFormat | None:
         return None
     if ".m3u8" in query_lower:
         return "m3u8"
-    if any(ext in query_lower for ext in (".mp4", ".mkv", ".flv")):
-        return "mp4"
-    return None
+    return "mp4" if any(ext in query_lower for ext in (".mp4", ".mkv", ".flv")) else None
 
 
 def _infer_quality(line_name: str, episodes: Sequence[ParsedEpisode]) -> str | None:
