@@ -94,7 +94,7 @@ KNOWN_OPS: frozenset[str] = V1_OPS | V2_ONLY_OPS | V3_ONLY_OPS
 PROVIDES_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"claims", "video", "torrent", "storage", "generic", "postprocess", "cloud"}
 )
-PROVIDES_CLOUD_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "offload_schemes", "accounts"})
+PROVIDES_CLOUD_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "schemes", "offload_schemes", "accounts"})
 CLOUD_OFFLOAD_SCHEMES: frozenset[str] = frozenset({"magnet", "ed2k", "torrent"})
 PROVIDES_CLAIMS_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "hosts", "patterns", "any_host", "refuse", "ask"})
 PROVIDES_STORAGE_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "accounts"})
@@ -1278,6 +1278,25 @@ def _check_provides_torrent_ops(raw: object, op_set: set[str]) -> None:
     _check_required_ops("torrent", req_torrent, op_set)
 
 
+def _validate_cloud_scheme_list(raw_schemes: object, field_name: str) -> list[str]:
+    if not isinstance(raw_schemes, list) or not raw_schemes:
+        msg = f"provides.cloud.{field_name} 须为非空数组"
+        raise RegistryError(msg)
+    schemes = cast("list[object]", raw_schemes)
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for raw_s in schemes:
+        if not isinstance(raw_s, str) or raw_s not in CLOUD_OFFLOAD_SCHEMES:
+            msg = f"provides.cloud.{field_name} 仅支持 {sorted(CLOUD_OFFLOAD_SCHEMES)}，收到 {raw_s!r}"
+            raise RegistryError(msg)
+        if raw_s in seen:
+            msg = f"provides.cloud.{field_name} 中存在重复项：{raw_s}"
+            raise RegistryError(msg)
+        seen.add(raw_s)
+        parsed.append(raw_s)
+    return parsed
+
+
 def _validate_provides_cloud(raw: object) -> bool:
     obj = as_dict(raw)
     if obj is None:
@@ -1288,21 +1307,12 @@ def _validate_provides_cloud(raw: object) -> bool:
         msg = f"provides.cloud 包含未知字段：{sorted(unknown)}"
         raise RegistryError(msg)
     _validate_contract_version(obj, "cloud")
-    if "offload_schemes" in obj:
-        raw_schemes = obj["offload_schemes"]
-        if not isinstance(raw_schemes, list) or not raw_schemes:
-            msg = "provides.cloud.offload_schemes 须为非空数组"
-            raise RegistryError(msg)
-        schemes = cast("list[object]", raw_schemes)
-        seen: set[str] = set()
-        for raw_s in schemes:
-            if not isinstance(raw_s, str) or raw_s not in CLOUD_OFFLOAD_SCHEMES:
-                msg = f"provides.cloud.offload_schemes 仅支持 {sorted(CLOUD_OFFLOAD_SCHEMES)}，收到 {raw_s!r}"
-                raise RegistryError(msg)
-            if raw_s in seen:
-                msg = f"provides.cloud.offload_schemes 中存在重复项：{raw_s}"
-                raise RegistryError(msg)
-            seen.add(raw_s)
+    if "schemes" in obj and "offload_schemes" in obj:
+        msg = "provides.cloud 不可同时声明 schemes 与 offload_schemes"
+        raise RegistryError(msg)
+    for scheme_key in ("schemes", "offload_schemes"):
+        if scheme_key in obj:
+            _validate_cloud_scheme_list(obj[scheme_key], scheme_key)
     accounts = obj.get("accounts", False)
     if not isinstance(accounts, bool):
         msg = f"provides.cloud.accounts 须为布尔值，收到 {accounts!r}"

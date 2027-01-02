@@ -1,0 +1,63 @@
+{
+  "protocol": 3,
+  "id": "pikpak",
+  "min_solen_version": "0.9.0",
+  "name": "PikPak 云离线",
+  "badge": "PP",
+  "icon": "icon.png",
+  "name_i18n": {
+    "zh-Hans": "PikPak 云离线",
+    "zh-Hant": "PikPak 雲端離線",
+    "en": "PikPak Cloud Offline"
+  },
+  "version": "0.1.0",
+  "description": "通过官方设备授权码登录本人 PikPak 账号，支持磁力链接、eD2k 与种子云端离线下载、分块 SHA-1 GCID 完整性校验与多连接断点取回。",
+  "description_i18n": {
+    "zh-Hans": "通过官方设备授权码登录本人 PikPak 账号，支持磁力链接、eD2k 与种子云端离线下载、分块 SHA-1 GCID 完整性校验与多连接断点取回。",
+    "zh-Hant": "透過官方裝置授權碼登入本人 PikPak 帳號，支援磁力連結、eD2k 與種子雲端離線下載、分塊 SHA-1 GCID 完整性校驗與多連線斷點取回。",
+    "en": "Sign in to your own PikPak account via device authorization to offload magnet, eD2k, and torrent tasks with chunked SHA-1 GCID verification and multi-connection retrieval."
+  },
+  "author": "solen",
+  "entry": "main.py",
+  "ops": [
+    "login",
+    "logout",
+    "cloud.offload",
+    "cloud.poll",
+    "cloud.files",
+    "cloud.link",
+    "cloud.cleanup"
+  ],
+  "runtimes": ["python"],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "session": {
+    "mode": "multiplex",
+    "scope": "account"
+  },
+  "ui": {
+    "version": 2,
+    "entries": []
+  },
+  "provides": {
+    "cloud": {
+      "version": 1,
+      "schemes": ["magnet", "ed2k", "torrent"],
+      "accounts": true
+    }
+  },
+  "settings": [
+    {
+      "key": "delete_cloud_files",
+      "title": "下载校验完成后同步清理 PikPak 云端文件（释放网盘空间）",
+      "title_i18n": {
+        "zh-Hans": "下载校验完成后同步清理 PikPak 云端文件（释放网盘空间）",
+        "zh-Hant": "下載校驗完成後同步清理 PikPak 雲端檔案（釋放網碟空間）",
+        "en": "Delete cloud files from PikPak after local checksum verification"
+      },
+      "type": "bool",
+      "default": false
+    }
+  ]
+}

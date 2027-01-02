@@ -8,7 +8,7 @@
     "zh-Hant": "圖文與播客合集",
     "en": "Galleries & Podcasts"
   },
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "解析 Wikimedia Commons 分类与文件、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",
   "description_i18n": {
     "zh-Hans": "解析 Wikimedia Commons 分类与文件、播客 RSS 与 JSON Feed 链接，一键展开批量下载。",

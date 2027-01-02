@@ -10,7 +10,7 @@
     "zh-Hant": "通用影視介面",
     "en": "Generic Video Catalog API"
   },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "纯标准库零内置站点的通用视频目录协议连接器，支持标准 JSON 与 XML 双格式、一二级分类映射、分页浏览、跨源搜索与直链线路优选。",
   "description_i18n": {
     "zh-Hans": "纯标准库零内置站点的通用视频目录协议连接器，支持标准 JSON 与 XML 双格式、一二级分类映射、分页浏览、跨源搜索与直链线路优选。",

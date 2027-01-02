@@ -2,7 +2,7 @@
 
 [Solen](https://github.com/solen-app/solen) 官方公开合规插件仓库。可在 [官网插件目录](https://solenapp.org/plugins) 在线浏览全部官方插件，或在 Solen 应用「插件」页核对来源、权限与沙盒隔离状态后一键安装启用（应用会自动安装所需运行时与经 SHA-256 校验的离线依赖）。从零开发与提交插件请参见 [Solen 插件开发者文档](https://solenapp.org/plugins/develop) 与主仓库 [PLUGINS.md](https://github.com/solen-app/solen/blob/dev/PLUGINS.md)。
 
-## 官方公开合规插件（10 款）
+## 官方公开合规插件（11 款）
 
 | 插件 | ID | 协议与契约 | 核心能力 |
 |---|---|---|---|
@@ -12,16 +12,17 @@
 | [**Hugging Face**](plugins/huggingface/README.md) | `huggingface` | 协议 3（`provides.claims` / `provides.generic`） | 搜索与高速续传开源及已获授权的 Gated 模型与数据集，按 GGUF 量化精度筛选，锁定 40 位提交 SHA、支持 `hf-mirror.com` 换源并自动核验 Git LFS SHA-256 |
 | [**WebDAV / OpenList**](plugins/webdav/README.md) | `webdav` | 协议 3（`provides.claims` / `provides.storage`） | 纯 Python 标准库零依赖，只读直连 OpenList、AList、Nextcloud、群晖 DSM 与标准 RFC 4918 WebDAV，支持多账号位置浏览、跨目录多选与短期直链过期自动刷新续传 |
 | [**S3 对象存储**](plugins/s3/README.md) | `s3` | 协议 3（`provides.storage`） | 纯 Python 标准库 AWS SigV4 只读对象存储连接器，兼容 AWS S3、Cloudflare R2、阿里云 OSS、腾讯云 COS 与 MinIO，通过短期预签名 GET 直链交由宿主高速多连接分段下载 |
+| [**PikPak 云离线**](plugins/pikpak/README.md) | `pikpak` | 协议 3（`provides.cloud`，`>= 0.9.0`） | 纯 Python 标准库零依赖，通过官方设备授权码登录用户本人账号（不经手密码、不规避服务端限速），支持 `magnet:`、`ed2k://` 与 `.torrent` 云端离线提交、分块 SHA-1 `GCID` 完整性校验与宿主多连接断点取回 |
 | [**图文与播客合集 / Galleries & Podcasts**](plugins/gallery/README.md) | `gallery` | 协议 3（`provides.claims`） | 纯 Python 标准库零依赖，解析 Wikimedia Commons 图集（`Category:` / `File:`）、Podcast RSS / Atom 与 JSON Feed 1.1 媒体合集，一键展开批量下载 |
 | [**AI 媒体工作流连接器**](plugins/ai-workflow/README.md) | `ai-workflow` | 协议 3（`provides.postprocess`，`>= 0.8.1`） | 纯协议轻量后处理桥接（零模型权重依赖），连接本机/局域网自建 ComfyUI 工作流与 OpenAI 兼容 Whisper 语音转 `.srt` 字幕接口，严格只读源件并输出至临时沙盒 |
-| [**Torznab 协议连接器**](plugins/torznab/README.md) | `torznab` | 协议 3（`provides.torrent`，`>= 0.9.0`） | 100% 零内置第三方站点的纯标准库 Torznab XML 连接器，对接用户自建 Prowlarr / Jackett / Bitmagnet 实例，支持 `?t=caps` 探活、防 XXE 解析与 Base32/Hex `infohash` 规范化 |
+| [**磁力聚合搜索**](plugins/torznab/README.md) | `torznab` | 协议 3（`provides.torrent`，`>= 0.9.0`） | 纯 Python 标准库多源磁力聚合搜索引擎，开箱预置主流公开 JSON 与 BT RSS 索引源，并支持自定义添加标准 BT RSS、JSON 接口与自建 Torznab（Prowlarr / Jackett / Bitmagnet）实例，内置防 XXE 解析与 Base32/Hex `infohash` 规范化 |
 | [**通用影视接口**](plugins/vod-api/README.md) | `vod-api` | 协议 3（`provides.video`，`>= 0.9.0`） | 100% 零内置第三方站点的纯标准库视频目录协议连接器，支持标准 JSON / XML（防 XXE）双格式自动识别、一二级分类映射与分页、`ac=videolist`/`ac=detail` 回退与 `.m3u8`/`.mp4` 直链线路优选 |
 
 - [**Python 示例插件**](examples/example/README.md) 与 [**TypeScript 多源示例插件**](examples/ts-multi-instance/README.md) 位于 `examples/` 目录，分别演示 Python 协议第 1 版与 QuickJS-NG / `@solen/plugin-sdk` 协议第 3 版多源实例开发（参与 CI 沙盒与真实 QuickJS-NG 校验，绝不进入公开索引）。
 
 ## 收录范围与合规边界
 
-本仓库**仅收录公开合规、无版权或逆向争议、简/繁/英三语齐全的正式插件**（如通用开源媒体解析工具封装、公开站点协议适配、标准开放接口连接器与受控成品后处理插件）。非官方逆向网盘、资源搜索与采集站等插件不在本仓库收录范围内。
+本仓库**仅收录公开合规、无版权或逆向争议、简/繁/英三语齐全的正式插件**（如通用开源媒体解析工具封装、公开站点协议适配、标准开放接口与公开索引连接器、仅使用用户本人账号登录且不规避服务端限速的云存储与离线连接器，以及受控成品后处理插件）。非官方破解或规避限速的逆向网盘与未公开采集站等插件不在本仓库收录范围内。
 
 ## 协议第 3 版 `provides` 契约与旧宿主兼容
 
