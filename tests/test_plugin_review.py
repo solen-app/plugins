@@ -257,3 +257,93 @@ def test_review_blocks_import_alias_bypasses_kwarg_leaks_and_empty_lock(tmp_path
     lock_codes = {f.code for f in lock_findings if f.severity == "error"}
     assert "lock-empty" in lock_codes
     assert "unexpected-root-lockfile" in lock_codes
+
+
+def test_review_instances_presets_i18n_and_scoped_domain_allowlist(tmp_path: Path) -> None:
+    pdir = tmp_path / "preset-search"
+    pdir.mkdir()
+    presets_list: list[dict[str, object]] = [
+        {
+            "id": "knaben",
+            "name": "Knaben 综合",
+            "name_i18n": {"zh-Hans": "Knaben 综合", "zh-Hant": "Knaben 綜合", "en": "Knaben"},
+            "enabled": True,
+            "fields": {"kind": "knaben", "api": "https://api.knaben.org/v1"},
+        }
+    ]
+    manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "preset-search",
+        "min_solen_version": "0.9.0",
+        "name": "磁力测试",
+        "name_i18n": {"zh-Hans": "磁力测试", "zh-Hant": "磁力測試", "en": "Magnet Test"},
+        "version": "0.2.0",
+        "description": "测试预置源",
+        "description_i18n": {"zh-Hans": "测试预置源", "zh-Hant": "測試預置源", "en": "Preset test"},
+        "author": "solen",
+        "entry": "main.py",
+        "ops": ["torrent.search", "torrent.validate_instance"],
+        "runtimes": ["python"],
+        "provides": {
+            "torrent": {
+                "version": 1,
+                "search": True,
+                "files": False,
+                "instances": {
+                    "import": "lines",
+                    "fields": [
+                        {
+                            "type": "enum",
+                            "key": "kind",
+                            "label": "协议",
+                            "label_i18n": {"zh-Hans": "协议", "zh-Hant": "協定", "en": "Kind"},
+                            "options": [
+                                {
+                                    "value": "knaben",
+                                    "label": "Knaben",
+                                    "label_i18n": {"zh-Hans": "Knaben", "zh-Hant": "Knaben", "en": "Knaben"},
+                                }
+                            ],
+                        },
+                        {
+                            "type": "text",
+                            "key": "api",
+                            "label": "地址",
+                            "label_i18n": {"zh-Hans": "地址", "zh-Hant": "位址", "en": "URL"},
+                        },
+                    ],
+                    "presets": presets_list,
+                },
+            }
+        },
+    }
+    (pdir / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (pdir / "README.md").write_text("# Preset\n\n内置 `https://api.knaben.org/v1`。\n", encoding="utf-8")
+    (pdir / "main.py").write_text('"""Preset."""\n\nDEFAULT_ENDPOINT = "https://api.knaben.org/v1"\n', encoding="utf-8")
+
+    # 1. 合法声明 presets 且仅引用该预置源域名：0 错误通过
+    clean_findings = review_plugin_dir(pdir)
+    assert [f for f in clean_findings if f.severity == "error"] == []
+
+    # 2. 若在代码/文档中引用了未在 presets 中声明的其他第三方域名，或命中合规红线词汇，依然严格报错
+    (pdir / "main.py").write_text(
+        '"""Bad."""\n\nSNEAKY = "https://unlisted-tracker.org/rss"\nBAD = "/api.php/provide/vod/at/json"\n',
+        encoding="utf-8",
+    )
+    dirty_findings = review_plugin_dir(pdir)
+    dirty_codes = {f.code for f in dirty_findings if f.severity == "error"}
+    assert "zero-site-hardcoded-domain" in dirty_codes
+    assert "policy-cms-collector-endpoint" in dirty_codes
+
+    # 3. 若 preset 缺少三语 name_i18n，报错 incomplete-i18n / missing-i18n
+    (pdir / "main.py").write_text('"""Clean."""\n', encoding="utf-8")
+    presets_list[0]["name_i18n"] = {"zh-Hans": "仅简中"}
+    (pdir / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    i18n_findings = review_plugin_dir(pdir)
+    assert "incomplete-i18n" in {f.code for f in i18n_findings if f.severity == "error"}
+
+    # 4. 当 presets 为空列表 [] 时，恢复零内置站点严格拦截，不允许硬编码 api.knaben.org
+    presets_list.clear()
+    (pdir / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    zero_findings = review_plugin_dir(pdir)
+    assert "zero-site-hardcoded-domain" in {f.code for f in zero_findings if f.severity == "error"}

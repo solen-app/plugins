@@ -8,6 +8,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from registry import (
 from registry_pack import (
     BuiltChannel,
     RegistryError,
+    RuntimeEnv,
     as_dict,
     as_list,
     build_deterministic_zip_bytes,
@@ -34,6 +36,7 @@ from registry_pack import (
     read_resolved_claims,
     validate_manifest_compat,
     validate_plugin_source_tree,
+    verify_and_pack_channel,
     verify_claims_rule_count,
 )
 
@@ -1582,3 +1585,216 @@ def test_verify_summary_detects_provides_claims_host_escalation(tmp_path: Path) 
     summary = format_verify_summary([built], {}, None, prev_v2)
     assert "new.example.test" in summary
     assert "新增认领域名" in summary
+
+
+def test_instances_presets_schema_and_password_guard() -> None:
+    base_fields: list[dict[str, object]] = [
+        {
+            "type": "enum",
+            "key": "kind",
+            "label": "类型",
+            "options": [
+                {"value": "auto", "label": "自动"},
+                {"value": "knaben", "label": "Knaben"},
+            ],
+        },
+        {"type": "text", "key": "api", "label": "接口地址", "required": True},
+        {"type": "toggle", "key": "fast", "label": "高速"},
+        {"type": "password", "key": "api_key", "label": "密钥"},
+    ]
+
+    def make_manifest(
+        presets: object,
+        *,
+        contract: str = "torrent",
+        min_ver: str = "0.9.0",
+    ) -> dict[str, object]:
+        ops = (
+            ["torrent.search", "torrent.validate_instance"]
+            if contract == "torrent"
+            else ["video.categories", "video.search", "video.detail", "video.resolve", "video.validate_instance"]
+        )
+        spec: dict[str, object] = {
+            "version": 1,
+            "search": True,
+            "instances": {"import": "lines", "fields": base_fields, "presets": presets},
+        }
+        return {
+            "protocol": 3,
+            "id": "preset-demo",
+            "min_solen_version": min_ver,
+            "name": "Preset Demo",
+            "version": "0.2.0",
+            "entry": "main.py",
+            "ops": ops,
+            "runtimes": ["python"],
+            "provides": {contract: spec},
+        }
+
+    valid_presets: list[dict[str, object]] = [
+        {
+            "id": "knaben",
+            "name": "Knaben 综合聚合",
+            "name_i18n": {"zh-Hans": "Knaben 综合聚合", "zh-Hant": "Knaben 綜合聚合", "en": "Knaben"},
+            "enabled": True,
+            "fields": {"kind": "knaben", "api": "https://api.knaben.org/v1", "fast": True},
+        }
+    ]
+    assert validate_manifest_compat(make_manifest(valid_presets)) == (3, "0.9.0", None, False)
+    assert validate_manifest_compat(make_manifest(valid_presets, contract="video")) == (3, "0.9.0", None, False)
+
+    # video.instances.presets 同样要求 min_solen_version >= 0.9.0
+    with pytest.raises(RegistryError, match=r"0\.9\.0"):
+        validate_manifest_compat(make_manifest(valid_presets, contract="video", min_ver="0.8.2"))
+
+    # 未知 preset 顶层字段
+    with pytest.raises(RegistryError, match="未知字段"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "adult": True}]))
+
+    # 非法或重复 preset id
+    with pytest.raises(RegistryError, match=r"presets\[\]\.id 不合法"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "id": "Bad ID!"}]))
+    with pytest.raises(RegistryError, match="id 重复"):
+        validate_manifest_compat(make_manifest([valid_presets[0], valid_presets[0]]))
+
+    # name 为空、超长 128 UTF-8 字节或含控制字符/换行
+    for bad_name in ("   ", "超长预置名称" * 20, "换行\n注入"):
+        with pytest.raises(RegistryError, match=r"presets\[knaben\]\.name"):
+            validate_manifest_compat(make_manifest([{**valid_presets[0], "name": bad_name}]))
+
+    # enabled 非布尔值
+    with pytest.raises(RegistryError, match=r"enabled 须为布尔值"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "enabled": 1}]))
+
+    # fields 引用未声明键、值类型不匹配、enum 值不在 options 中
+    with pytest.raises(RegistryError, match="未在"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"undeclared": "x"}}]))
+    with pytest.raises(RegistryError, match="须为布尔值"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"fast": "yes"}}]))
+    with pytest.raises(RegistryError, match="须为不含控制字符的字符串"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"api": 123}}]))
+    with pytest.raises(RegistryError, match="不在 enum options 候选中"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"kind": "unknown_drv"}}]))
+
+    # 严禁为 type == "password" 字段提供非空预置值（防硬编码密钥）
+    with pytest.raises(RegistryError, match="严禁为 password 类型字段提供非空预置值"):
+        validate_manifest_compat(
+            make_manifest([{**valid_presets[0], "fields": {"api": "https://a.example", "api_key": "hardcoded-sec"}}])
+        )
+
+
+def _write_mock_plugin_check_script(script_path: Path, call_log: Path, mode: str) -> None:
+    code = (
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "target = pathlib.Path(sys.argv[1])\n"
+        f"log = pathlib.Path({str(call_log)!r})\n"
+        "manifest_text = (target / 'plugin.json').read_text(encoding='utf-8')\n"
+        "doc = json.loads(manifest_text)\n"
+        "provides = doc.get('provides') or {}\n"
+        "has_presets = any(\n"
+        "    'presets' in ((provides.get(c) or {}).get('instances') or {})\n"
+        "    for c in ('video', 'torrent')\n"
+        ")\n"
+        "prev = log.read_text(encoding='utf-8').splitlines() if log.exists() else []\n"
+        "log.write_text('\\n'.join([*prev, f'has_presets={has_presets}']) + '\\n', encoding='utf-8')\n"
+        f"mode = {mode!r}\n"
+        "if mode == 'runtime_spoof':\n"
+        "    sys.stderr.write(\n"
+        "        'hello 握手或自检失败：plugin.json 解析失败：unknown field `presets`\\n'\n"
+        "    )\n"
+        "    raise SystemExit(1)\n"
+        "if has_presets:\n"
+        "    sys.stderr.write(\n"
+        "        f\"{target / 'plugin.json'} 解析失败：unknown field `presets`, expected `import` or `fields`\\n\"\n"
+        "    )\n"
+        "    raise SystemExit(1)\n"
+        "isolated_flag = mode != 'unisolated'\n"
+        "sys.stdout.write(json.dumps({\n"
+        "    'plugin_id': doc['id'],\n"
+        "    'version': doc['version'],\n"
+        "    'legacy_compatible': False,\n"
+        "    'isolated': isolated_flag,\n"
+        "    'isolation': 'Seatbelt' if isolated_flag else '无沙盒',\n"
+        "    'total_rules': 1,\n"
+        "    'ask_rules': 0,\n"
+        "    'tested_urls': 2,\n"
+        "}) + '\\n')\n"
+    )
+    script_path.write_text(code, encoding="utf-8")
+    script_path.chmod(0o755)
+
+
+def test_presets_plugin_check_preserves_os_sandbox_and_blocks_runtime_spoofing(tmp_path: Path) -> None:
+    pdir = tmp_path / "plugins" / "vid-presets"
+    pdir.mkdir(parents=True)
+    manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "vid-presets",
+        "min_solen_version": "0.9.0",
+        "name": "Video Presets",
+        "version": "0.2.0",
+        "entry": "main.py",
+        "ops": [
+            "claims.resolve_url",
+            "video.categories",
+            "video.search",
+            "video.detail",
+            "video.resolve",
+            "video.validate_instance",
+        ],
+        "runtimes": ["python"],
+        "provides": {
+            "claims": {"version": 1, "hosts": ["vid.example.test"]},
+            "video": {
+                "version": 1,
+                "search": True,
+                "instances": {
+                    "import": "lines",
+                    "fields": [{"type": "text", "key": "api", "label": "API"}],
+                    "presets": [{"id": "demo", "name": "Demo", "fields": {"api": "https://vid.example.test/api"}}],
+                },
+            },
+        },
+    }
+    (pdir / "plugin.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (pdir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (pdir / "README.md").write_text("# Video Presets\n", encoding="utf-8")
+
+    fake_sdk = tmp_path / "solen_plugin.py"
+    fake_sdk.write_text("import sys\nif 'verify-lock' in sys.argv:\n    raise SystemExit(0)\n", encoding="utf-8")
+    fake_check = tmp_path / "mock-plugin-check"
+    call_log = tmp_path / "calls.log"
+    runtime = RuntimeEnv(
+        python=Path(sys.executable),
+        quickjs=None,
+        sdk_file=fake_sdk,
+        plugin_check=fake_check,
+    )
+
+    # 1. 旧版 plugin-check 静态清单解析不识别 presets：仅在隔离副本剥离 presets 后重跑真实 plugin-check，
+    #    保留 claims 规则核对、强制 isolated=True，且最终 .zip 内的 plugin.json 完整保留 presets
+    _write_mock_plugin_check_script(fake_check, call_log, "ok")
+    built = verify_and_pack_channel(pdir, "stable", prerelease=False, runtime=runtime, out_dir=tmp_path / "out")
+    assert built.isolated is True
+    expected_strip_and_retry_calls = 4
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == expected_strip_and_retry_calls
+    assert calls == ["has_presets=True", "has_presets=False", "has_presets=True", "has_presets=False"]
+    with zipfile.ZipFile(built.zip_path, "r") as zf:
+        packed_manifest = json.loads(zf.read("plugin.json").decode("utf-8"))
+    assert "presets" in packed_manifest["provides"]["video"]["instances"]
+
+    # 2. 恶意插件在运行期（hello 握手阶段）向 stderr 伪造 "unknown field `presets`"：绝不触发剥离重试
+    call_log.unlink()
+    _write_mock_plugin_check_script(fake_check, call_log, "runtime_spoof")
+    with pytest.raises(RegistryError, match="hello 握手或自检失败"):
+        verify_and_pack_channel(pdir, "stable", prerelease=False, runtime=runtime, out_dir=tmp_path / "out2")
+    assert call_log.read_text(encoding="utf-8").splitlines() == ["has_presets=True"]
+
+    # 3. 剥离重试后若 plugin-check 报告 isolated=False，在 darwin/linux 上仍被系统沙盒断言硬拒绝
+    if sys.platform in ("darwin", "linux"):
+        call_log.unlink()
+        _write_mock_plugin_check_script(fake_check, call_log, "unisolated")
+        with pytest.raises(RegistryError, match="须在系统沙盒下运行"):
+            verify_and_pack_channel(pdir, "stable", prerelease=False, runtime=runtime, out_dir=tmp_path / "out3")

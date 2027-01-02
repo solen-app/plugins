@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 tz_mod: Any = load_plugin_module("torznab", "main")
 tz_xml: Any = load_plugin_module("torznab", "torznab_xml")
 tz_http: Any = load_plugin_module("torznab", "torznab_http")
+tz_src: Any = load_plugin_module("torznab", "torznab_sources")
 
 EXPECTED_PROTOCOL_V3 = 3
 EXPECTED_SEARCH_COUNT = 2
@@ -121,11 +122,13 @@ def test_manifest_infohash_normalization_and_xxe_guards() -> None:
     assert torrent_spec["files"] is False
     assert _obj(torrent_spec["instances"])["import"] == "lines"
 
-    # 40 位十六进制与 32 位 Base32 BTIH 自动转 40 位小写十六进制
+    # 40 位十六进制与 32 位 Base32 BTIH 自动转 40 位小写十六进制，且拒绝全 0 无效占位哈希
     assert tz_xml.normalize_infohash(SAMPLE_HEX_A.upper()) == SAMPLE_HEX_A
     assert tz_xml.normalize_infohash(f"urn:btih:{SAMPLE_BASE32_B}") == SAMPLE_HEX_B
     assert tz_xml.normalize_infohash(SAMPLE_BASE32_B.lower()) == SAMPLE_HEX_B
     assert tz_xml.extract_infohash_from_magnet(f"magnet:?xt=urn:btih:{SAMPLE_BASE32_B}&dn=Ubuntu") == SAMPLE_HEX_B
+    assert tz_xml.normalize_infohash("0" * 40) is None
+    assert tz_xml.normalize_infohash("A" * 32) is None
     assert tz_xml.normalize_infohash("not-a-valid-hash") is None
 
     # RFC 2822 与 ISO 8601 发布时间统一转为 UTC ISO 8601
@@ -363,7 +366,7 @@ def test_index_v2_torznab_stratification_keeps_older_hosts_safe(tmp_path: Path) 
     dst_tz = repo / "plugins" / "torznab"
     dst_tz.mkdir(parents=True)
     src_dir = Path(tz_mod.MANIFEST_PATH).parent
-    for fname in ("plugin.json", "main.py", "torznab_xml.py", "torznab_http.py", "README.md"):
+    for fname in ("plugin.json", "main.py", "torznab_sources.py", "torznab_xml.py", "torznab_http.py", "README.md"):
         (dst_tz / fname).write_bytes((src_dir / fname).read_bytes())
 
     manifest = _obj(json.loads((dst_tz / "plugin.json").read_text(encoding="utf-8")))
@@ -740,6 +743,730 @@ def test_torznab_multiplex_proxy_override_and_secret_redaction(tmp_path: Path) -
             {"id": 3, "op": "torrent.validate_instance", "fields": {"api": "https://idx.example/api"}}
         )
         assert _obj(cancel_res["error"])["kind"] == "cancelled"
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def _mock_json_driver_response(req: object) -> object:
+    url = str(getattr(req, "url", ""))
+    method = str(getattr(req, "method", "GET"))
+    raw_body = getattr(req, "body", None)
+    body_bytes = raw_body if isinstance(raw_body, bytes) else b"{}"
+
+    if "api.knaben.org" in url:
+        assert method == "POST"
+        assert _obj(json.loads(body_bytes.decode("utf-8")))["hide_unsafe"] is False
+        payload: object = {
+            "hits": [
+                {
+                    "title": "Ubuntu 24.04 Desktop amd64",
+                    "hash": SAMPLE_HEX_A.upper(),
+                    "bytes": 5120000000,
+                    "seeders": 420,
+                    "peers": 37,
+                    "date": "2026-10-05T14:20:00+00:00",
+                }
+            ],
+            "total": {"relation": "eq", "value": 120},
+        }
+    elif "torrents-csv.com" in url:
+        payload = {
+            "torrents": [
+                {
+                    "name": "Arch Linux 2026.12",
+                    "infohash": SAMPLE_HEX_B,
+                    "size_bytes": 987654321,
+                    "seeders": 88,
+                    "leechers": 9,
+                    "created_unix": 1735689600,
+                }
+            ],
+            "next": "cursor_tok_2",
+        }
+    elif "apibay.org" in url:
+        payload = (
+            [
+                {
+                    "id": "0",
+                    "name": "No results returned",
+                    "info_hash": "0000000000000000000000000000000000000000",
+                    "leechers": "0",
+                    "seeders": "0",
+                    "num_files": "0",
+                    "size": "0",
+                    "added": "0",
+                }
+            ]
+            if "emptyquery" in url
+            else [
+                {
+                    "id": "101",
+                    "name": "Big Buck Bunny 4K Remaster",
+                    "info_hash": SAMPLE_HEX_A,
+                    "leechers": "14",
+                    "seeders": "210",
+                    "num_files": "5",
+                    "size": "4294967296",
+                    "added": "1735689600",
+                }
+            ]
+        )
+    elif "bangumi.moe" in url:
+        assert method == "POST"
+        payload = {
+            "torrents": [
+                {
+                    "title": "[Bangumi] Movie BDRip",
+                    "infoHash": "3f5d0fdb0c02a4ac40aeb706d6db4c4364829161",
+                    "size": "10.4 GB",
+                    "seeders": 55,
+                    "leechers": 6,
+                    "publish_time": "2026-12-25T13:15:10.354Z",
+                }
+            ],
+            "page_count": 2,
+        }
+    elif "yts.mx" in url:
+        assert "query_term=" in url
+        payload = {
+            "status": "ok",
+            "data": {
+                "movie_count": 1,
+                "movies": [
+                    {
+                        "title_long": "The Matrix (1999)",
+                        "torrents": [
+                            {
+                                "hash": SAMPLE_HEX_A.upper(),
+                                "quality": "1080p",
+                                "type": "bluray",
+                                "size_bytes": 2147483648,
+                                "seeds": 500,
+                                "peers": 40,
+                                "date_uploaded_unix": 1700000000,
+                            },
+                            {
+                                "hash": SAMPLE_HEX_B.upper(),
+                                "quality": "2160p",
+                                "type": "web",
+                                "size_bytes": 6442450944,
+                                "seeds": 300,
+                                "peers": 22,
+                                "date_uploaded_unix": 1700003600,
+                            },
+                        ],
+                    }
+                ],
+            },
+        }
+    else:
+        assert "imdb_id=0944947" in url
+        payload = {
+            "torrents_count": 1,
+            "torrents": [
+                {
+                    "filename": "Show.S01E01.1080p.mkv",
+                    "hash": SAMPLE_HEX_A,
+                    "size_bytes": 1073741824,
+                    "seeds": 95,
+                    "peers": 12,
+                    "date_released_unix": 1700000000,
+                }
+            ],
+        }
+    return tz_http.HttpResponse(status=200, headers={}, body=json.dumps(payload).encode("utf-8"))
+
+
+def test_builtin_json_drivers_offline_end_to_end(tmp_path: Path) -> None:
+    """覆盖 Knaben、Torrents-CSV、ApiBay（正常与全 0 空结果）、Bangumi.moe、YTS 与 EZTV。"""
+    recorded_urls: list[str] = []
+    expected_knaben_leechers = 37
+    expected_apibay_files = 5
+    expected_10_4_gb = int(10.4 * (1024**3))
+    expected_yts_count = 2
+
+    class _JsonMockTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            recorded_urls.append(str(getattr(req, "url", "")))
+            return _mock_json_driver_response(req)
+
+    app, _ = tz_mod.create_plugin(transport_factory=_JsonMockTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "contracts": {"torrent": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {},
+                "proxy": "",
+            }
+        )
+
+        r_kn = _obj(
+            pipe.call(
+                {
+                    "id": 10,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "knaben", "api": "https://api.knaben.org/v1"}},
+                    "q": "ubuntu",
+                }
+            )["ok"]
+        )
+        assert _items(r_kn["torrents"])[0]["infohash"] == SAMPLE_HEX_A
+        assert _items(r_kn["torrents"])[0]["leechers"] == expected_knaben_leechers
+        assert r_kn["next"] == "1"
+
+        r_tcsv = _obj(
+            pipe.call(
+                {
+                    "id": 11,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "torrents_csv", "api": "https://torrents-csv.com/service/search"}},
+                    "q": "arch",
+                    "cursor": "prev_tok_1",
+                }
+            )["ok"]
+        )
+        assert "after=prev_tok_1" in recorded_urls[-1]
+        assert _items(r_tcsv["torrents"])[0]["infohash"] == SAMPLE_HEX_B
+        assert r_tcsv["next"] == "cursor_tok_2"
+
+        r_ab_empty = _obj(
+            pipe.call(
+                {
+                    "id": 12,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "apibay", "api": "https://apibay.org/q.php"}},
+                    "q": "emptyquery",
+                }
+            )["ok"]
+        )
+        assert _items(r_ab_empty["torrents"]) == []
+
+        r_ab_ok = _obj(
+            pipe.call(
+                {
+                    "id": 13,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "apibay", "api": "https://apibay.org/q.php"}},
+                    "q": "bunny",
+                }
+            )["ok"]
+        )
+        assert _items(r_ab_ok["torrents"])[0]["files_count"] == expected_apibay_files
+        assert _items(r_ab_ok["torrents"])[0]["published_at"] == "2025-01-01T00:00:00Z"
+
+        r_bg = _obj(
+            pipe.call(
+                {
+                    "id": 14,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "bangumi_moe", "api": "https://bangumi.moe/api/v2/torrent/search"}},
+                    "q": "conan",
+                }
+            )["ok"]
+        )
+        assert _items(r_bg["torrents"])[0]["size"] == expected_10_4_gb
+        assert r_bg["next"] == "50"
+
+        r_yts = _obj(
+            pipe.call(
+                {
+                    "id": 15,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "yts", "api": "https://yts.mx/api/v2/list_movies.json"}},
+                    "q": "matrix",
+                }
+            )["ok"]
+        )
+        yts_items = _items(r_yts["torrents"])
+        assert len(yts_items) == expected_yts_count
+        assert yts_items[0]["name"] == "The Matrix (1999) [1080p bluray YTS]"
+        assert yts_items[1]["name"] == "The Matrix (1999) [2160p web YTS]"
+
+        req_count_before = len(recorded_urls)
+        r_eztv_skip = _obj(
+            pipe.call(
+                {
+                    "id": 16,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "eztv", "api": "https://eztv.example/api/get-torrents"}},
+                    "q": "ordinary keyword",
+                }
+            )["ok"]
+        )
+        assert _items(r_eztv_skip["torrents"]) == []
+        assert len(recorded_urls) == req_count_before
+
+        r_eztv_hit = _obj(
+            pipe.call(
+                {
+                    "id": 17,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "eztv", "api": "https://eztv.example/api/get-torrents"}},
+                    "q": "tt0944947",
+                }
+            )["ok"]
+        )
+        assert len(_items(r_eztv_hit["torrents"])) == 1
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def test_builtin_rss_drivers_nyaa_dmhy_and_mikan_offline(tmp_path: Path) -> None:
+    """覆盖 Nyaa/Sukebei `<nyaa:infoHash>` + `'1.5 GiB'`、DMHY Base32 磁力链及 Mikan `.torrent` 哈希提取。"""
+    sample_hex_c = "867eaf3b9aeb5f721b163d5eaca52712f55d9943"
+    sample_hex_d = "3f5d0fdb0c02a4ac40aeb706d6db4c4364829161"
+    expected_1_5_gib = int(1.5 * (1024**3))
+    expected_nyaa_seeders = 640
+    expected_nyaa_leechers = 31
+    expected_mikan_size = 10415295488
+
+    class _RssMockTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            url = str(getattr(req, "url", ""))
+            if "nyaa.si" in url:
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel>'
+                    "<title>Nyaa Search</title><item>"
+                    "<title>[SubsPlease] Frieren - 28 (1080p)</title>"
+                    "<pubDate>Fri, 01 Jan 2027 12:33:18 -0000</pubDate>"
+                    f"<nyaa:infoHash>{sample_hex_c.upper()}</nyaa:infoHash>"
+                    f"<nyaa:seeders>{expected_nyaa_seeders}</nyaa:seeders>"
+                    f"<nyaa:leechers>{expected_nyaa_leechers}</nyaa:leechers>"
+                    "<nyaa:size>1.5 GiB</nyaa:size>"
+                    "</item></channel></rss>"
+                )
+            elif "share.dmhy.org" in url:
+                assert "keyword=" in url
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+                    "<title>DMHY</title><item><title>[VCB-Studio] Detective Conan [1080p]</title>"
+                    "<pubDate>Fri, 25 Dec 2026 21:15:12 +0800</pubDate>"
+                    "<description><![CDATA[Movie | 9.5 GiB | BDRip]]></description>"
+                    f'<enclosure url="magnet:?xt=urn:btih:{SAMPLE_BASE32_B}&amp;dn=Conan" length="1"/>'
+                    "</item></channel></rss>"
+                )
+            else:
+                assert "searchstr=" in url
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+                    "<title>Mikan Search</title><item><title>[Mikan] Anime Episode 01</title>"
+                    f"<link>https://mikanani.me/Home/Episode/{sample_hex_d}</link>"
+                    '<torrent xmlns="https://mikanani.me/0.1/">'
+                    f"<contentLength>{expected_mikan_size}</contentLength>"
+                    "<pubDate>2026-12-25T21:15:00</pubDate></torrent>"
+                    f'<enclosure url="https://mikanani.me/Download/20261225/{sample_hex_d}.torrent"'
+                    f' length="{expected_mikan_size}"/>'
+                    "</item></channel></rss>"
+                )
+            return tz_http.HttpResponse(status=200, headers={}, body=xml.encode("utf-8"))
+
+    app, _ = tz_mod.create_plugin(transport_factory=_RssMockTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "contracts": {"torrent": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {},
+                "proxy": "",
+            }
+        )
+
+        r_nyaa = _obj(
+            pipe.call(
+                {
+                    "id": 1,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "rss", "api": "https://sukebei.nyaa.si/?page=rss"}},
+                    "q": "frieren",
+                }
+            )["ok"]
+        )
+        nyaa_item = _items(r_nyaa["torrents"])[0]
+        assert nyaa_item["infohash"] == sample_hex_c
+        assert nyaa_item["size"] == expected_1_5_gib
+        assert nyaa_item["seeders"] == expected_nyaa_seeders
+        assert nyaa_item["leechers"] == expected_nyaa_leechers
+
+        r_dmhy = _obj(
+            pipe.call(
+                {
+                    "id": 2,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "rss", "api": "https://share.dmhy.org/topics/rss/rss.xml"}},
+                    "q": "conan",
+                }
+            )["ok"]
+        )
+        dmhy_item = _items(r_dmhy["torrents"])[0]
+        assert dmhy_item["infohash"] == SAMPLE_HEX_B
+        assert dmhy_item["size"] == int(9.5 * (1024**3))
+
+        r_mikan = _obj(
+            pipe.call(
+                {
+                    "id": 3,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "rss", "api": "https://mikanani.me/RSS/Search"}},
+                    "q": "anime",
+                }
+            )["ok"]
+        )
+        mikan_item = _items(r_mikan["torrents"])[0]
+        assert mikan_item["infohash"] == sample_hex_d
+        assert mikan_item["size"] == expected_mikan_size
+        assert mikan_item["published_at"] == "2026-12-25T21:15:00Z"
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def test_jackett_normalization_rss_json_probe_and_auth_error_diagnosis(tmp_path: Path) -> None:
+    """验证 Jackett 裸 :9117 与 /results/torznab 规范化、带 ?apikey= 脱敏及 <error code='100'/> 诊断。"""
+    seen_urls: list[str] = []
+    inline_key = "JACKETT_INLINE_SECRET_777"
+
+    class _ProbeTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            url = str(getattr(req, "url", ""))
+            seen_urls.append(url)
+            if "badkey" in url:
+                return tz_http.HttpResponse(
+                    status=200,
+                    headers={},
+                    body=b'<error code="100" description="Invalid API Key"/>',
+                )
+            if "rss.example" in url:
+                return tz_http.HttpResponse(
+                    status=200,
+                    headers={},
+                    body=b'<rss version="2.0"><channel><title>Custom Anime RSS</title></channel></rss>',
+                )
+            if "knaben" in url:
+                return tz_http.HttpResponse(status=200, headers={}, body=b'{"hits":[]}')
+            return tz_http.HttpResponse(
+                status=200,
+                headers={},
+                body=b'<caps><server title="Jackett All"/></caps>',
+            )
+
+    app, _ = tz_mod.create_plugin(transport_factory=_ProbeTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "contracts": {"torrent": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {},
+                "proxy": "",
+            }
+        )
+
+        # 1. Jackett 裸 :9117 主机自动补齐 /api/v2.0/indexers/all/results/torznab/api
+        v1 = _obj(
+            pipe.call(
+                {
+                    "id": 1,
+                    "op": "torrent.validate_instance",
+                    "fields": {"api": f"http://127.0.0.1:9117?apikey={inline_key}"},
+                }
+            )["ok"]
+        )
+        assert v1 == {"ok": True, "name": "Jackett All"}
+        assert "/api/v2.0/indexers/all/results/torznab/api?" in seen_urls[-1]
+
+        # 2. Jackett /results/torznab（末尾无 /api）自动补齐 /api
+        v2 = _obj(
+            pipe.call(
+                {
+                    "id": 2,
+                    "op": "torrent.validate_instance",
+                    "fields": {
+                        "api": f"http://127.0.0.1:9117/api/v2.0/indexers/nyaasi/results/torznab?apikey={inline_key}"
+                    },
+                }
+            )["ok"]
+        )
+        assert v2["ok"] is True
+        assert "/api/v2.0/indexers/nyaasi/results/torznab/api?" in seen_urls[-1]
+
+        # 3. Torznab XML <error code="100" description="Invalid API Key"/> 精准返回 API Key 错误原因且不泄露密钥
+        v_bad = _obj(
+            pipe.call(
+                {
+                    "id": 3,
+                    "op": "torrent.validate_instance",
+                    "fields": {"api": f"http://127.0.0.1:9117/badkey/results/torznab?apikey={inline_key}"},
+                }
+            )["ok"]
+        )
+        assert v_bad["ok"] is False
+        assert "API Key" in str(v_bad["reason"])
+        assert "code=100" in str(v_bad["reason"])
+        assert inline_key not in json.dumps(v_bad)
+
+        # 4. RSS 与 JSON 源 validate_instance 轻量探活
+        v_rss = _obj(
+            pipe.call(
+                {
+                    "id": 4,
+                    "op": "torrent.validate_instance",
+                    "fields": {"kind": "auto", "api": "https://rss.example/feed.xml"},
+                }
+            )["ok"]
+        )
+        assert v_rss == {"ok": True, "name": "Custom Anime RSS"}
+
+        v_json = _obj(
+            pipe.call(
+                {
+                    "id": 5,
+                    "op": "torrent.validate_instance",
+                    "fields": {"kind": "auto", "api": "https://api.knaben.org/v1"},
+                }
+            )["ok"]
+        )
+        assert v_json == {"ok": True, "name": "Knaben"}
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()
+
+
+def test_tun_fake_ip_dual_stack_proxy_compat_and_empty_proxy_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 IPv4/IPv6 Fake-IP（含 2001::/32、fc00::/18、2001:2::/48）、多记录择优、显式代理免误杀与空壳代理串直连。"""
+    # 1. 空壳系统代理串安全视作无代理直连（返回 None）
+    for empty_shell in (
+        "",
+        "   ",
+        "direct",
+        "DIRECT://",
+        "none",
+        "off",
+        "http://",
+        "https://",
+        "socks5://",
+        "socks5h://",
+        "http://:",
+        "https://:0",
+        "socks5://:0",
+    ):
+        assert tz_http.parse_proxy_url(empty_shell) is None
+
+    # 真正错误的代理串仍须报错
+    for invalid_proxy in ("ftp://127.0.0.1:7890", "http://127.0.0.1", "http://127.0.0.1:99999"):
+        with pytest.raises(tz_http.solen_plugin.PluginError) as p_err:
+            tz_http.parse_proxy_url(invalid_proxy)
+        assert p_err.value.kind == "proxy"
+
+    # 2. Fake-IP 识别与字面量 Fake-IP 阻断（含 NAT64、6to4、IPv4-mapped 与 Teredo 封装的 198.18.0.0/15）
+    for fake_ip in (
+        "198.18.0.1",
+        "198.19.255.254",
+        "fc00::1",
+        "2001::1",
+        "2001::dead:beef",
+        "2001:2::88",
+        "64:ff9b::c612:1",
+        "2002:c612:1::1",
+        "::ffff:198.18.0.1",
+        "2001:0:c612:1::1",
+    ):
+        assert tz_http.is_tun_fake_ip(fake_ip) is True
+        assert tz_http.is_explicit_local_host(fake_ip) is False
+    for non_fake in ("fd00:ec2::254", "2002:a9fe:a9fe::1", "127.0.0.1", "104.21.2.3"):
+        assert tz_http.is_tun_fake_ip(non_fake) is False
+
+    transport = tz_http.StdTorznabTransport()
+    for literal_fake_url in (
+        "http://198.18.0.1/api",
+        "http://[2001::1]/api",
+        "http://[fc00::1]/api",
+        "http://[64:ff9b::c612:1]/api",
+        "http://[2002:c612:1::1]/api",
+        "http://[::ffff:198.18.0.1]/api",
+    ):
+        with pytest.raises(tz_http.solen_plugin.PluginError) as lit_exc:
+            transport.get(tz_http.HttpRequest(url=literal_fake_url))
+        assert lit_exc.value.kind == "blocked"
+
+    # 3. 多 DNS 记录择优：伴随 2001:: 与 :: 未指定记录时不误杀，且真实公网 > IPv4 Fake-IP > IPv6 Fake-IP
+    mixed_infos = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::", 443, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::dead:beef", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.25", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+    ]
+    selected = tz_http.select_dialable_addrinfos(mixed_infos, allow_local=False, allow_fake_ip=True)
+    assert [item[4][0] for item in selected] == ["93.184.216.34", "198.18.0.25", "2001::dead:beef"]
+
+    # 单条 IPv6 2001::/32、fc00::/18、2001:2::/48 Fake-IP 记录也允许拨号（不被 Teredo 解包误杀）
+    for v6_fake in ("2001::1", "fc00::1234", "2001:2::99"):
+        v6_only = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (v6_fake, 443, 0, 0))]
+        picked_v6 = tz_http.select_dialable_addrinfos(v6_only, allow_local=False, allow_fake_ip=True)
+        assert len(picked_v6) == 1
+        assert picked_v6[0][4][0] == v6_fake
+
+    # 4. 显式 SOCKS5 / HTTP 代理在本机 DNS 返回 Fake-IP (2001::1 / 198.18.0.9) 时不被误杀，且 SOCKS5 发送原始域名
+    def _fake_tun_dns(host: object, port: object, *_extra: object, **_kw: object) -> list[tuple[object, ...]]:
+        p = int(port) if isinstance(port, int) else 0
+        if str(host) == "127.0.0.1":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::1", p, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.9", p)),
+        ]
+
+    monkeypatch.setattr(tz_http.socket, "getaddrinfo", _fake_tun_dns)
+    tz_http.preflight_proxy_target_host("nyaa.si", None)
+    socks_addr = tz_http.build_socks5_target_addr("nyaa.si", remote_dns=False, allow_local=False)
+    assert socks_addr[0] == tz_http.SOCKS5_ATYP_DOMAIN
+    assert b"nyaa.si" in socks_addr
+
+
+def test_huge_number_overflow_guards_do_not_crash_or_bypass_redaction(tmp_path: Path) -> None:
+    """回归超大体积字符串（1e300 * GiB -> inf）与超大整数时间戳（10**400）绝不抛出 OverflowError。"""
+    huge_gib = "1" + ("0" * 300) + " GiB"
+    huge_digits = "9" * 6000
+    huge_int = 10**400
+
+    assert tz_xml.parse_human_size(huge_gib) == 0
+    assert tz_xml.parse_human_size(huge_digits) == 0
+    assert tz_xml.parse_human_size(huge_int) == 0
+    assert tz_xml.parse_unix_timestamp_iso(huge_int) is None
+    assert tz_xml.parse_unix_timestamp_iso(str(huge_int)) is None
+
+    fixture_val = "OVERFLOW_GUARD_VAL_888"
+
+    class _OverflowPayloadTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            url = str(getattr(req, "url", ""))
+            if "over5000digits" in url:
+                mal_digits = b'{"torrents":[{"created_unix":' + (b"9" * 5000) + b"}]}"
+                return tz_http.HttpResponse(status=200, headers={}, body=mal_digits)
+            if "deepnest" in url:
+                mal_nest = (b"[" * 1500) + (b"]" * 1500)
+                return tz_http.HttpResponse(status=200, headers={}, body=mal_nest)
+            if "torrents-csv" in url:
+                raw_json = (
+                    '{"torrents":[{"name":"Huge TS","infohash":"'
+                    + SAMPLE_HEX_A
+                    + '","size_bytes":'
+                    + ("9" * 500)
+                    + ',"seeders":10,"leechers":1,"created_unix":'
+                    + ("1" + "0" * 400)
+                    + '}],"next":null}'
+                )
+                return tz_http.HttpResponse(status=200, headers={}, body=raw_json.encode("utf-8"))
+            rss = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel>'
+                "<item><title>Huge Size Item</title>"
+                f"<nyaa:infoHash>{SAMPLE_HEX_B}</nyaa:infoHash>"
+                f"<nyaa:size>{huge_gib}</nyaa:size>"
+                f"<nyaa:seeders>{huge_digits}</nyaa:seeders>"
+                "</item></channel></rss>"
+            )
+            return tz_http.HttpResponse(status=200, headers={}, body=rss.encode("utf-8"))
+
+    app, _ = tz_mod.create_plugin(transport_factory=_OverflowPayloadTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "contracts": {"torrent": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {},
+                "proxy": "",
+            }
+        )
+        res_json = pipe.call(
+            {
+                "id": 1,
+                "op": "torrent.search",
+                "instance": {
+                    "fields": {
+                        "kind": "torrents_csv",
+                        "api": f"https://torrents-csv.com/service/search?apikey={fixture_val}",
+                    }
+                },
+                "q": "ubuntu",
+            }
+        )
+        assert fixture_val not in json.dumps(res_json)
+        item_json = _items(_obj(res_json["ok"])["torrents"])[0]
+        assert item_json["size"] == 0
+        assert "published_at" not in item_json
+
+        res_xml = pipe.call(
+            {
+                "id": 2,
+                "op": "torrent.search",
+                "instance": {"fields": {"kind": "rss", "api": f"https://nyaa.si/?page=rss&apikey={fixture_val}"}},
+                "q": "frieren",
+            }
+        )
+        assert fixture_val not in json.dumps(res_xml)
+        item_xml = _items(_obj(res_xml["ok"])["torrents"])[0]
+        assert item_xml["size"] == 0
+        assert item_xml["seeders"] == 0
+
+        # 超过 4300 位整数字面量（裸 ValueError）与 1500 层超深嵌套（RecursionError）均优雅转为业务错误且不泄露密钥
+        for req_id, path_tag in ((3, "over5000digits"), (4, "deepnest")):
+            mal_url = f"https://torrents-csv.com/{path_tag}/service/search?apikey={fixture_val}"
+            mal_search = pipe.call(
+                {
+                    "id": req_id,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "torrents_csv", "api": mal_url}},
+                    "q": "ubuntu",
+                }
+            )
+            assert _obj(mal_search["error"])["kind"] == "other"
+            assert fixture_val not in json.dumps(mal_search)
+
+            mal_probe = _obj(
+                pipe.call(
+                    {
+                        "id": req_id + 10,
+                        "op": "torrent.validate_instance",
+                        "fields": {"kind": "torrents_csv", "api": mal_url},
+                    }
+                )["ok"]
+            )
+            assert mal_probe["ok"] is False
+            assert fixture_val not in json.dumps(mal_probe)
+
         pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
         pipe.close()

@@ -252,6 +252,31 @@ def _audit_postprocess_i18n(col: _AuditCollector, postprocess: Mapping[str, obje
                 )
 
 
+def _audit_instance_contract_i18n(col: _AuditCollector, cname: str, inst: Mapping[str, object] | None) -> None:
+    if inst is None:
+        return
+    for raw_field in as_list(inst.get("fields")):
+        f_obj = as_dict(raw_field)
+        if f_obj is None:
+            continue
+        fkey = str(f_obj.get("key") or "?")
+        _check_i18n_entry(col, f_obj.get("label_i18n"), f"provides.{cname}.instances.fields[{fkey}].label_i18n")
+        for raw_opt in as_list(f_obj.get("options")):
+            opt = as_dict(raw_opt)
+            if opt is not None:
+                oval = str(opt.get("value") or "?")
+                _check_i18n_entry(
+                    col,
+                    opt.get("label_i18n"),
+                    f"provides.{cname}.instances.fields[{fkey}].options[{oval}].label_i18n",
+                )
+    for raw_preset in as_list(inst.get("presets")):
+        preset = as_dict(raw_preset)
+        if preset is not None:
+            pid = str(preset.get("id") or "?")
+            _check_i18n_entry(col, preset.get("name_i18n"), f"provides.{cname}.instances.presets[{pid}].name_i18n")
+
+
 def _audit_provides_i18n(col: _AuditCollector, provides: Mapping[str, object]) -> None:
     generic = as_dict(provides.get("generic"))
     for raw_item in as_list(generic.get("lists") if generic is not None else None):
@@ -261,12 +286,7 @@ def _audit_provides_i18n(col: _AuditCollector, provides: Mapping[str, object]) -
             _check_i18n_entry(col, item.get("title_i18n"), f"provides.generic.lists[{lid}].title_i18n")
     for cname in ("video", "torrent"):
         c_obj = as_dict(provides.get(cname))
-        inst = as_dict(c_obj.get("instances")) if c_obj is not None else None
-        for raw_field in as_list(inst.get("fields") if inst is not None else None):
-            f_obj = as_dict(raw_field)
-            if f_obj is not None:
-                fkey = str(f_obj.get("key") or "?")
-                _check_i18n_entry(col, f_obj.get("label_i18n"), f"provides.{cname}.instances.fields[{fkey}].label_i18n")
+        _audit_instance_contract_i18n(col, cname, as_dict(c_obj.get("instances")) if c_obj is not None else None)
     _audit_postprocess_i18n(col, as_dict(provides.get("postprocess")))
 
 
@@ -478,17 +498,54 @@ def _audit_permission_delta(
         )
 
 
-def _is_allowed_zero_site_host(host: str) -> bool:
+def _normalize_url_hostname(raw_url: str) -> str:
+    try:
+        host = urllib.parse.urlsplit(raw_url).hostname or ""
+    except ValueError:
+        return ""
+    return host.strip().lower().strip("[]").rstrip(".")
+
+
+def _collect_preset_allowed_hosts(provides: Mapping[str, object]) -> frozenset[str]:
+    """收集显式声明的非空 `instances.presets[].fields` 中所有 URL 的 `hostname` 白名单。"""
+    hosts: set[str] = set()
+    for cname in ("video", "torrent"):
+        c_obj = as_dict(provides.get(cname))
+        inst = as_dict(c_obj.get("instances")) if c_obj is not None else None
+        presets = as_list(inst.get("presets")) if inst is not None else []
+        if not presets:
+            continue
+        for raw_preset in presets:
+            p_obj = as_dict(raw_preset)
+            p_fields = as_dict(p_obj.get("fields")) if p_obj is not None else None
+            if p_fields is None:
+                continue
+            for raw_val in p_fields.values():
+                if not isinstance(raw_val, str):
+                    continue
+                for match in URL_RE.finditer(raw_val):
+                    if host := _normalize_url_hostname(match.group(0)):
+                        hosts.add(host)
+    return frozenset(hosts)
+
+
+def _is_allowed_zero_site_host(host: str, preset_hosts: frozenset[str] = frozenset()) -> bool:
     lower = host.strip().lower().strip("[]").rstrip(".")
-    if not lower or lower in ZERO_SITE_ALLOWED_EXACT_HOSTS:
+    if not lower or lower in ZERO_SITE_ALLOWED_EXACT_HOSTS or lower in preset_hosts:
         return True
     return any(lower.endswith(suffix) for suffix in ZERO_SITE_ALLOWED_HOST_SUFFIXES)
 
 
-def _audit_zero_site_urls(col: _AuditCollector, line: str, rel: str, lineno: int) -> None:
+def _audit_zero_site_urls(
+    col: _AuditCollector,
+    line: str,
+    rel: str,
+    lineno: int,
+    preset_hosts: frozenset[str],
+) -> None:
     for match in URL_RE.finditer(line):
-        host = (urllib.parse.urlsplit(match.group(0)).hostname or "").lower()
-        if host and not _is_allowed_zero_site_host(host):
+        host = _normalize_url_hostname(match.group(0))
+        if host and not _is_allowed_zero_site_host(host, preset_hosts):
             col.add(
                 "error",
                 "zero-site-hardcoded-domain",
@@ -504,7 +561,7 @@ def _audit_line_compliance(
     loc: tuple[str, int, bool],
     opts: ReviewOptions,
     *,
-    is_zero_site: bool,
+    zero_site_hosts: frozenset[str] | None,
 ) -> None:
     rel, lineno, is_py = loc
     if is_py and SUPPRESSION_COMMENT_RE.search(line):
@@ -519,8 +576,8 @@ def _audit_line_compliance(
     for raw_domain in opts.extra_denied_domains:
         if (dom := raw_domain.strip().lower()) and dom in lower_line:
             col.add("error", "denied-domain", f"命中禁用站点域名规则：{dom}", path=rel, line=lineno)
-    if is_zero_site:
-        _audit_zero_site_urls(col, line, rel, lineno)
+    if zero_site_hosts is not None:
+        _audit_zero_site_urls(col, line, rel, lineno, zero_site_hosts)
 
 
 def _audit_text_compliance(
@@ -531,6 +588,7 @@ def _audit_text_compliance(
 ) -> None:
     provides = as_dict(manifest.get("provides")) or {}
     is_zero_site = "torrent" in provides or "video" in provides
+    zero_site_hosts = _collect_preset_allowed_hosts(provides) if is_zero_site else None
 
     for file_path in sorted(plugin_dir.rglob("*")):
         if not file_path.is_file() or file_path.suffix.lower() not in TEXT_SCAN_SUFFIXES:
@@ -544,7 +602,7 @@ def _audit_text_compliance(
             continue
         is_py = file_path.suffix.lower() == ".py"
         for lineno, line in enumerate(text.splitlines(), start=1):
-            _audit_line_compliance(col, line, (rel, lineno, is_py), opts, is_zero_site=is_zero_site)
+            _audit_line_compliance(col, line, (rel, lineno, is_py), opts, zero_site_hosts=zero_site_hosts)
 
 
 def _call_name(node: ast.Call) -> tuple[str, str]:
