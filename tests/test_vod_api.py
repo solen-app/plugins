@@ -125,7 +125,7 @@ def test_manifest_compliance_xxe_and_parser_guards() -> None:
     manifest = _obj(json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8")))
     assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.9.0", None, False)
     assert manifest["id"] == "vod-api"
-    assert manifest["version"] == "0.2.0"
+    assert manifest["version"] == "0.2.1"
     assert manifest["badge"] == "VOD"
     assert manifest["icon"] == "icon.png"
     assert manifest["min_solen_version"] == "0.9.0"
@@ -702,17 +702,17 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
     zip_bytes = build_deterministic_zip_bytes(dst, "stable")
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    zip_path = artifacts / "vod-api-stable-0.2.0.zip"
+    zip_path = artifacts / "vod-api-stable-0.2.1.zip"
     zip_path.write_bytes(zip_bytes)
     built = BuiltChannel(
         plugin_id="vod-api",
         channel="stable",
         prerelease=False,
-        manifest_version="0.2.0",
-        published_version="0.2.0",
+        manifest_version="0.2.1",
+        published_version="0.2.1",
         package_version=None,
-        tag="vod-api-stable-0.2.0",
-        asset_name="vod-api-stable-0.2.0.zip",
+        tag="vod-api-stable-0.2.1",
+        asset_name="vod-api-stable-0.2.1.zip",
         zip_path=zip_path,
         size=len(zip_bytes),
         sha256=hashlib.sha256(zip_bytes).hexdigest(),
@@ -769,7 +769,7 @@ def test_index_v2_vod_api_stratification_keeps_older_hosts_safe(tmp_path: Path) 
         v2_doc, "vod-api", "stable", HostCompatProfile(solen_version="0.9.0", max_protocol=3)
     )
     assert picked is not None
-    assert picked["version"] == "0.2.0"
+    assert picked["version"] == "0.2.1"
     assert picked["min_solen_version"] == "0.9.0"
 
     # registry_pack 校验 required 非布尔时拒绝
@@ -1635,3 +1635,130 @@ def test_vod_api_review_hardening_proxy_ssrf_whatwg_host_cancel_and_redaction(
         pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
         pipe.close()
+
+
+def test_vod_api_ipv6_fake_ip_multi_record_selection_and_empty_proxy_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 Mac/Linux 代理 TUN IPv4/IPv6 Fake-IP、多 DNS 记录择优不连坐及空壳代理串直连回退。"""
+    # 1. 空壳代理串安全回退为 None，显式填错的非空畸形代理仍清晰报 proxy 错误
+    for empty_shell in (
+        "",
+        "   ",
+        "http://",
+        "https://",
+        "socks5://",
+        "socks5h://",
+        "http:///",
+        "http://:",
+        "http://:0",
+        "http://:0/",
+        "https://:0",
+        "socks5://:0",
+        "socks5h://:0",
+    ):
+        assert vod_http.parse_proxy_url(empty_shell) is None
+
+    for malformed_proxy in (
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:99999",
+        "http://user:pass@:0",
+        "ftp://127.0.0.1:8080",
+        "not-a-valid-proxy",
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as proxy_exc:
+            vod_http.parse_proxy_url(malformed_proxy)
+        assert proxy_exc.value.kind == "proxy"
+
+    def _static_dns(records: list[str]) -> Callable[[str], list[str]]:
+        def _resolver(_host: str) -> list[str]:
+            return records
+
+        return _resolver
+
+    # 2. 公网域名 DNS 返回 IPv6 Fake-IP（2001::/32、fc00::/18、2001:2::/48）或多记录（公网 IPv4 + 保留 IPv6）放行
+    for dns_records in (
+        ["2001::1"],
+        ["fc00::1234"],
+        ["2001:2::88"],
+        ["fdfe:dcba:9876::2"],
+        ["2001::1", "93.184.216.34"],
+        ["93.184.216.34", "fd12:3456:789a::1"],
+    ):
+        assert (
+            vod_http.validate_stream_url(
+                "https://cdn.public-vod.example/play/index.m3u8",
+                allowed_local_host="catalog.example",
+                dns_resolver=_static_dns(dns_records),
+            )
+            == "https://cdn.public-vod.example/play/index.m3u8"
+        )
+
+    # 裸 IPv6 Fake-IP 字面量与 AWS IPv6 元数据 fd00:ec2::254 及多记录夹带 127.0.0.1/RFC1918 重绑定仍严格阻断
+    for bad_literal in (
+        "http://[2001::1]/play/index.m3u8",
+        "http://[fc00::1234]/play/index.m3u8",
+        "http://[2001:2::1]/play/index.m3u8",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fec0::1]/play/index.m3u8",
+        "http://0.0.0.1/play/index.m3u8",
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as lit_exc:
+            vod_http.validate_stream_url(bad_literal, allowed_local_host="catalog.example", resolve_dns=False)
+        assert lit_exc.value.kind == "blocked"
+
+    for rebind_records in (
+        ["2001::1", "127.0.0.1"],
+        ["93.184.216.34", "192.168.1.1"],
+        ["93.184.216.34", "0.0.0.1"],
+        ["93.184.216.34", "fec0::1"],
+        ["93.184.216.34", "169.254.169.254"],
+        ["2001::1", "fd00:ec2::254"],
+        ["fd12:3456:789a::1"],
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as rb_exc:
+            vod_http.validate_stream_url(
+                "https://rebind.public-vod.example/play/index.m3u8",
+                allowed_local_host="catalog.example",
+                dns_resolver=_static_dns(rebind_records),
+            )
+        assert rb_exc.value.kind == "blocked"
+
+    # 3. 实际建连多记录择优（优先真实公网 IPv4，跳过非全局保留 IPv6，且代理预检不被本机 2001:: Fake-IP 误杀）
+    raw_infos = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd12:3456::9", 443, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::1", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.9", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+    ]
+    selected = vod_http.select_dial_addrinfos(raw_infos, allow_local=False, allow_fake_ip=True)
+    assert [str(item[4][0]) for item in selected] == ["93.184.216.34", "198.18.0.9", "2001::1"]
+
+    def _mac_fake_ipv6_dns(
+        _host: object,
+        port: object,
+        *_extra: object,
+        **_kwargs: object,
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]:
+        p = int(port) if isinstance(port, int) else 443
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::abcd", p, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p)),
+        ]
+
+    monkeypatch.setattr(vod_http.socket, "getaddrinfo", _mac_fake_ipv6_dns)
+    vod_http.preflight_proxy_target_host("api.public-vod.example", None)
+    socks_wire = vod_http.encode_socks5_addr("api.public-vod.example", remote_dns=False, allow_local=False)
+    assert socks_wire == bytes([vod_http.SOCKS5_ATYP_IPV4]) + socket.inet_pton(socket.AF_INET, "93.184.216.34")
+
+    def _ula_only_vod_dns(
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]:
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd12:3456:789a::1", 443, 0, 0))]
+
+    monkeypatch.setattr(vod_http.socket, "getaddrinfo", _ula_only_vod_dns)
+    with pytest.raises(vod_http.solen_plugin.PluginError) as ula_proxy_exc:
+        vod_http.preflight_proxy_target_host("rebind-ula.public-vod.example", None)
+    assert ula_proxy_exc.value.kind == "blocked"

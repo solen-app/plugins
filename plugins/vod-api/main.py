@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "vod-api"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-VodApi-Plugin/0.2.0"
+USER_AGENT = "Solen-VodApi-Plugin/0.2.1"
 ACCEPT_HEADER = "application/json, application/xml, text/xml, */*;q=0.8"
 MAX_PAGE = 500
 MAX_EPISODE_ID_BYTES = 240

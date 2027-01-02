@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
 PLUGIN_ID = "gallery"
 MANIFEST_PATH = Path(__file__).resolve().parent / "plugin.json"
-USER_AGENT = "Solen-Gallery-Plugin/0.2.1 (+https://solenapp.org)"
+USER_AGENT = "Solen-Gallery-Plugin/0.2.2 (+https://solenapp.org)"
 BROWSE_HOST = "gallery.solen.invalid"
 BROWSE_PREFIX = f"https://{BROWSE_HOST}/"
 COMMONS_API_DEFAULT = "https://commons.wikimedia.org/w/api.php"

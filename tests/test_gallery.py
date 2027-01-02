@@ -204,7 +204,7 @@ def test_manifest_xxe_and_ssrf_protection() -> None:
     assert validate_manifest_compat(manifest) == (EXPECTED_PROTOCOL_V3, "0.7.12", None, False)
     assert manifest["protocol"] == EXPECTED_PROTOCOL_V3
     assert manifest["id"] == "gallery"
-    assert manifest["version"] == "0.2.1"
+    assert manifest["version"] == "0.2.2"
     assert manifest["min_solen_version"] == "0.7.12"
     desc_i18n = _obj(manifest["description_i18n"])
     assert "Wikimedia Commons categories and files" in str(desc_i18n["en"])
@@ -336,21 +336,21 @@ def test_claims_resolve_url_expands_collections_and_single_file(
 
 
 def test_dns_non_global_ip_returns_other_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    def _fake_getaddrinfo(
+    def _fake_rebind_getaddrinfo(
         _host: str,
         port: int,
         *_args: object,
         **_kwargs: object,
     ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
-        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("198.18.0.1", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.8", port))]
 
-    monkeypatch.setattr(gal_http.socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(gal_http.socket, "getaddrinfo", _fake_rebind_getaddrinfo)
 
     prod = gal_http.StdGalleryTransport(allow_loopback_http=False)
     with pytest.raises(gal_http.solen_plugin.PluginError) as exc:
         prod.get(gal_http.HttpRequest(url="https://commons.wikimedia.org/w/api.php"))
     assert exc.value.kind == "other"
-    assert "198.18.0.1" in exc.value.detail
+    assert "10.0.0.8" in exc.value.detail
 
     # 端到端协议 3 claims.resolve_url 必须上抛 other，避免被宿主当作 unsupported 静默退回普通链接
     data_dir = tmp_path / "data"
@@ -386,7 +386,78 @@ def test_dns_non_global_ip_returns_other_error(monkeypatch: pytest.MonkeyPatch, 
     replies = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
     err = _obj(replies[1]["error"])
     assert err["kind"] == "other"
-    assert "198.18.0.1" in str(err["message"])
+    assert "10.0.0.8" in str(err["message"])
+
+
+def test_gallery_tun_fake_ip_ipv4_ipv6_multi_record_and_empty_proxy_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 Linux 198.18.0.0/15 与 Mac 2001::/32 / fc00::/18 Fake-IP 放行、多记录择优及空壳代理兼容。"""
+    for empty_shell in ("", "   ", "http://", "https://", "http://:", "http://:0", "socks5://:0", "socks5h://:0"):
+        assert gal_http.parse_proxy_url(empty_shell) is None
+    for bad_proxy in ("http://127.0.0.1", "http://127.0.0.1:0", "ftp://127.0.0.1:8080", "bad"):
+        with pytest.raises(gal_http.solen_plugin.PluginError) as p_exc:
+            gal_http.parse_proxy_url(bad_proxy)
+        assert p_exc.value.kind == "proxy"
+
+    # 裸 Fake-IP 字面量与云元数据主机仍必须拦截并返回 other
+    for bare_fake in (
+        "https://198.18.128.13/w/api.php",
+        "https://[2001::1]/w/api.php",
+        "https://[fc00::1]/w/api.php",
+        "https://[fd00:ec2::254]/latest/",
+        "https://[fec0::1]/w/api.php",
+        "https://0.0.0.1/w/api.php",
+        "https://metadata.google.internal/computeMetadata/v1/",
+    ):
+        with pytest.raises(gal_http.solen_plugin.PluginError) as bare_exc:
+            gal_http.StdGalleryTransport(allow_loopback_http=False).get(gal_http.HttpRequest(url=bare_fake))
+        assert bare_exc.value.kind == "other"
+
+    # 域名解析命中 198.18.128.13 / 2001::1 及伴随保留 IPv6 时择优通过（公网 IP > IPv4 Fake-IP > IPv6 Fake-IP）
+    mixed_infos = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd12:3456::1", 443, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::2", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.128.13", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("208.80.154.224", 443)),
+    ]
+
+    def _mixed_dns(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return list(mixed_infos)
+
+    monkeypatch.setattr(gal_http.socket, "getaddrinfo", _mixed_dns)
+    chosen = gal_http.resolve_verified_addrinfos("commons.wikimedia.org", 443, allow_loopback=False)
+    assert [str(item[4][0]) for item in chosen] == ["208.80.154.224", "198.18.128.13", "2001::2"]
+
+    # 仅返回 Linux TUN Fake-IP 198.18.128.13 时同样放行
+    def _single_fake_dns(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.128.13", 443))]
+
+    monkeypatch.setattr(gal_http.socket, "getaddrinfo", _single_fake_dns)
+    only_fake = gal_http.resolve_verified_addrinfos("commons.wikimedia.org", 443, allow_loopback=False)
+    assert len(only_fake) == 1
+    assert str(only_fake[0][4][0]) == "198.18.128.13"
+    gal_http.preflight_proxy_target("commons.wikimedia.org", allow_loopback=False)
+
+    # 多记录夹带 127.0.0.1 或 169.254.169.254 重绑定时一票拦截
+    def _rebind_mixed_dns(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::2", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443)),
+        ]
+
+    monkeypatch.setattr(gal_http.socket, "getaddrinfo", _rebind_mixed_dns)
+    with pytest.raises(gal_http.solen_plugin.PluginError) as rb_exc:
+        gal_http.resolve_verified_addrinfos("commons.wikimedia.org", 443, allow_loopback=False)
+    assert rb_exc.value.kind == "other"
+
+    def _ula_only_gal_dns(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd12:3456:789a::1", 443, 0, 0))]
+
+    monkeypatch.setattr(gal_http.socket, "getaddrinfo", _ula_only_gal_dns)
+    with pytest.raises(gal_http.solen_plugin.PluginError) as ula_gal_exc:
+        gal_http.preflight_proxy_target("commons.wikimedia.org", allow_loopback=False)
+    assert ula_gal_exc.value.kind == "other"
 
 
 def test_commons_single_file_rate_limited_429(gallery_server: str, tmp_path: Path) -> None:
