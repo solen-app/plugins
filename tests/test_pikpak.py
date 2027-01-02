@@ -27,6 +27,7 @@ from plugin_loader import load_plugin_module
 from plugin_review import SENSITIVE_ACCOUNT_KEYS, review_plugin_dir
 from plugin_ui_preview import validate_ui_view
 from registry_pack import (
+    RegistryError,
     as_dict,
     as_list,
     build_deterministic_zip_bytes,
@@ -275,9 +276,15 @@ def test_manifest_icon_audit_and_deterministic_zip() -> None:
     ]
     assert _obj(manifest["provides"])["cloud"] == {
         "version": 1,
-        "offload_schemes": ["magnet", "ed2k", "torrent"],
+        "schemes": ["magnet", "ed2k", "torrent"],
         "accounts": True,
     }
+    dual_keys = {
+        **manifest,
+        "provides": {"cloud": {"version": 1, "schemes": ["magnet"], "offload_schemes": ["magnet"]}},
+    }
+    with pytest.raises(RegistryError, match="不可同时声明"):
+        validate_manifest_compat(dual_keys)
 
     icon_bytes = (plugin_dir / "icon.png").read_bytes()
     assert icon_bytes.startswith(b"\x89PNG\r\n\x1a\n")

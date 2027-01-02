@@ -43,7 +43,7 @@
   "provides": {
     "cloud": {
       "version": 1,
-      "offload_schemes": ["magnet", "ed2k", "torrent"],
+      "schemes": ["magnet", "ed2k", "torrent"],
       "accounts": true
     }
   },
