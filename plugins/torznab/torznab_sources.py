@@ -304,7 +304,7 @@ def _parse_json_payload(raw_body: bytes, source_label: str) -> object:
         solen_plugin.fail("other", f"{source_label} JSON 响应超出体积上限（{MAX_JSON_BYTES} 字节）")
     try:
         return json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+    except (UnicodeDecodeError, ValueError, RecursionError) as err:
         return solen_plugin.fail("other", f"{source_label} 返回了无法解析的 JSON 响应", cause=err)
 
 

@@ -1366,6 +1366,12 @@ def test_huge_number_overflow_guards_do_not_crash_or_bypass_redaction(tmp_path: 
         def get(self, req: object, *, ctx: object = None) -> object:
             _ = ctx
             url = str(getattr(req, "url", ""))
+            if "over5000digits" in url:
+                mal_digits = b'{"torrents":[{"created_unix":' + (b"9" * 5000) + b"}]}"
+                return tz_http.HttpResponse(status=200, headers={}, body=mal_digits)
+            if "deepnest" in url:
+                mal_nest = (b"[" * 1500) + (b"]" * 1500)
+                return tz_http.HttpResponse(status=200, headers={}, body=mal_nest)
             if "torrents-csv" in url:
                 raw_json = (
                     '{"torrents":[{"name":"Huge TS","infohash":"'
@@ -1434,6 +1440,32 @@ def test_huge_number_overflow_guards_do_not_crash_or_bypass_redaction(tmp_path: 
         item_xml = _items(_obj(res_xml["ok"])["torrents"])[0]
         assert item_xml["size"] == 0
         assert item_xml["seeders"] == 0
+
+        # 超过 4300 位整数字面量（裸 ValueError）与 1500 层超深嵌套（RecursionError）均优雅转为业务错误且不泄露密钥
+        for req_id, path_tag in ((3, "over5000digits"), (4, "deepnest")):
+            mal_url = f"https://torrents-csv.com/{path_tag}/service/search?apikey={fixture_val}"
+            mal_search = pipe.call(
+                {
+                    "id": req_id,
+                    "op": "torrent.search",
+                    "instance": {"fields": {"kind": "torrents_csv", "api": mal_url}},
+                    "q": "ubuntu",
+                }
+            )
+            assert _obj(mal_search["error"])["kind"] == "other"
+            assert fixture_val not in json.dumps(mal_search)
+
+            mal_probe = _obj(
+                pipe.call(
+                    {
+                        "id": req_id + 10,
+                        "op": "torrent.validate_instance",
+                        "fields": {"kind": "torrents_csv", "api": mal_url},
+                    }
+                )["ok"]
+            )
+            assert mal_probe["ok"] is False
+            assert fixture_val not in json.dumps(mal_probe)
 
         pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
     finally:
