@@ -69,6 +69,10 @@ _AUTH_RE = re.compile(r"(?i)\b(Basic|Bearer|Token)\s+[^\s\"',;]+")
 _URL_CREDS_RE = re.compile(r"://[^/\s?#]*@")
 
 _NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
+_NAT64_LOCAL_96_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/96")
+_SIIT_NETWORK = ipaddress.IPv6Network("::ffff:0:0:0/96")
+_IPV4_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 _TUN_FAKE_IPV4_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
 _TUN_FAKE_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("fc00::/18"),
@@ -149,20 +153,10 @@ def _canonical_host(raw_host: str) -> str:
     return raw_host.strip().lower().strip("[]").rstrip(".")
 
 
-def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    candidate = host.split("%", 1)[0]
-    try:
-        addr = ipaddress.ip_address(candidate)
-    except ValueError:
-        return None
-    if isinstance(addr, ipaddress.IPv6Address):
-        if addr.ipv4_mapped is not None:
-            return addr.ipv4_mapped
-        if addr.sixtofour is not None:
-            return addr.sixtofour
-        if addr in _NAT64_NETWORK:
-            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
-    return addr
+@dataclass(frozen=True)
+class _DecodedIp:
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address
+    encapsulated: bool = False
 
 
 def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -178,62 +172,114 @@ def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     )
 
 
-def _is_tun_fake_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if addr in _ALWAYS_BLOCKED_METADATA_IPS:
-        return False
-    if isinstance(addr, ipaddress.IPv4Address):
-        return addr in _TUN_FAKE_IPV4_NETWORK
-    return any(addr in net for net in _TUN_FAKE_IPV6_NETWORKS)
+def _extract_rfc8215_ipv4(raw: ipaddress.IPv6Address) -> ipaddress.IPv4Address:
+    val = int(raw)
+    if raw in _NAT64_LOCAL_96_NETWORK:
+        return ipaddress.IPv4Address(val & 0xFFFFFFFF)
+    candidates = (
+        ipaddress.IPv4Address((val >> 48) & 0xFFFFFFFF),
+        ipaddress.IPv4Address((((val >> 56) & 0xFF) << 24) | ((val >> 32) & 0xFFFFFF)),
+        ipaddress.IPv4Address((val >> 24) & 0xFFFFFFFF),
+        ipaddress.IPv4Address(val & 0xFFFFFFFF),
+    )
+    for item in candidates:
+        if item in _ALWAYS_BLOCKED_METADATA_IPS or _is_non_public_ip(item):
+            return item
+    return candidates[0]
 
 
-def _is_hard_blocked_ssrf_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if (
-        addr in _ALWAYS_BLOCKED_METADATA_IPS
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_unspecified
-    ):
-        return True
-    if isinstance(addr, ipaddress.IPv4Address):
-        return (
-            addr == _IPV4_BROADCAST
-            or addr in _THIS_NETWORK
-            or addr in _CGNAT_NETWORK
-            or any(addr in net for net in _RFC1918_NETWORKS)
-        )
-    return addr in _IPV6_SITE_LOCAL_NETWORK
+def _unwrap_ipv6_transition(raw: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    if raw.ipv4_mapped is not None:
+        return raw.ipv4_mapped
+    if raw.sixtofour is not None:
+        return raw.sixtofour
+    if raw in _NAT64_NETWORK or raw in _SIIT_NETWORK:
+        return ipaddress.IPv4Address(int(raw) & 0xFFFFFFFF)
+    if raw in _NAT64_LOCAL_NETWORK:
+        return _extract_rfc8215_ipv4(raw)
+    if raw in _IPV4_COMPAT_NETWORK and not raw.is_unspecified and not raw.is_loopback:
+        return ipaddress.IPv4Address(int(raw) & 0xFFFFFFFF)
+    return None
 
 
-def _is_dialable_ip(
-    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    *,
-    allow_loopback: bool,
-    allow_fake_ip: bool,
-) -> bool:
-    if (
+def _decode_ip(host: str) -> _DecodedIp | None:
+    candidate = host.strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address):
+        unwrapped = _unwrap_ipv6_transition(addr)
+        if unwrapped is not None:
+            return _DecodedIp(unwrapped, encapsulated=True)
+    return _DecodedIp(addr, encapsulated=False)
+
+
+def _is_native_loopback(decoded: _DecodedIp) -> bool:
+    return not decoded.encapsulated and decoded.addr.is_loopback
+
+
+def _is_always_forbidden_ip(decoded: _DecodedIp) -> bool:
+    addr = decoded.addr
+    return (
         addr in _ALWAYS_BLOCKED_METADATA_IPS
         or addr.is_link_local
         or addr.is_multicast
         or addr.is_unspecified
         or addr == _IPV4_BROADCAST
-    ):
-        return False
-    if addr.is_loopback and allow_loopback:
-        return True
-    if _is_hard_blocked_ssrf_ip(addr):
-        return False
-    if allow_fake_ip and _is_tun_fake_ip(addr):
-        return True
-    return not _is_non_public_ip(addr)
+        or (isinstance(addr, ipaddress.IPv4Address) and addr in _THIS_NETWORK)
+        or (isinstance(addr, ipaddress.IPv6Address) and addr in _IPV6_SITE_LOCAL_NETWORK)
+    )
 
 
-def _dial_priority(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> int:
-    if not _is_non_public_ip(addr):
-        return 0
+def _is_native_tun_fake_ip(decoded: _DecodedIp) -> bool:
+    if decoded.encapsulated or decoded.addr in _ALWAYS_BLOCKED_METADATA_IPS:
+        return False
+    if isinstance(decoded.addr, ipaddress.IPv4Address):
+        return decoded.addr in _TUN_FAKE_IPV4_NETWORK
+    return any(decoded.addr in net for net in _TUN_FAKE_IPV6_NETWORKS)
+
+
+def _is_hard_blocked_ssrf(decoded: _DecodedIp) -> bool:
+    if _is_always_forbidden_ip(decoded):
+        return True
+    addr = decoded.addr
+    if decoded.encapsulated:
+        return _is_non_public_ip(addr)
+    if addr.is_loopback:
+        return True
     if isinstance(addr, ipaddress.IPv4Address):
+        return addr in _CGNAT_NETWORK or any(addr in net for net in _RFC1918_NETWORKS)
+    return False
+
+
+def _is_dialable_decoded_ip(
+    decoded: _DecodedIp,
+    *,
+    allow_loopback: bool,
+    allow_fake_ip: bool,
+) -> bool:
+    if _is_always_forbidden_ip(decoded):
+        return False
+    if decoded.encapsulated:
+        return allow_fake_ip and not _is_non_public_ip(decoded.addr)
+    if allow_loopback and _is_native_loopback(decoded):
+        return True
+    if _is_hard_blocked_ssrf(decoded):
+        return False
+    if allow_fake_ip and _is_native_tun_fake_ip(decoded):
+        return True
+    return not _is_non_public_ip(decoded.addr)
+
+
+def _dial_priority(decoded: _DecodedIp) -> int:
+    if not _is_non_public_ip(decoded.addr) and not decoded.encapsulated:
+        return 0
+    if not _is_non_public_ip(decoded.addr):
         return 1
-    return 2
+    if isinstance(decoded.addr, ipaddress.IPv4Address):
+        return 2
+    return 3
 
 
 def _is_non_canonical_ipv4_host(host: str) -> bool:
@@ -389,14 +435,12 @@ def _proxy_basic_auth(proxy: ParsedProxy) -> dict[str, str]:
 
 
 def _ensure_allowed_literal_ip(canon: str, *, allow_loopback: bool) -> None:
-    addr = _parse_ip(canon)
-    if addr is None:
+    decoded = _decode_ip(canon)
+    if decoded is None:
         return
-    if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
+    if _is_always_forbidden_ip(decoded):
         solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
-    if addr.is_loopback and allow_loopback:
-        return
-    if _is_non_public_ip(addr):
+    if not _is_dialable_decoded_ip(decoded, allow_loopback=allow_loopback, allow_fake_ip=False):
         solen_plugin.fail("blocked", f"拒绝访问非公网 IP 地址：{canon}")
 
 
@@ -409,16 +453,15 @@ def select_dial_addrinfos(
     """多记录择优：拦截重绑定至内网/回环/元数据，筛选公网与 TUN Fake-IP 并优先拨号真实公网或 IPv4 记录。"""
     candidates: list[tuple[int, tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]] = []
     for entry in infos:
-        raw_ip_str = str(entry[4][0])
-        addr = _parse_ip(raw_ip_str)
-        if addr is None:
+        decoded = _decode_ip(str(entry[4][0]))
+        if decoded is None:
             continue
-        if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
+        if _is_always_forbidden_ip(decoded):
             solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
-        if not (addr.is_loopback and allow_loopback) and _is_hard_blocked_ssrf_ip(addr):
+        if not (allow_loopback and _is_native_loopback(decoded)) and _is_hard_blocked_ssrf(decoded):
             solen_plugin.fail("blocked", "拒绝域名解析至内网或本机回环地址")
-        if _is_dialable_ip(addr, allow_loopback=allow_loopback, allow_fake_ip=allow_fake_ip):
-            prio = 0 if (addr.is_loopback and allow_loopback) else _dial_priority(addr)
+        if _is_dialable_decoded_ip(decoded, allow_loopback=allow_loopback, allow_fake_ip=allow_fake_ip):
+            prio = 0 if (allow_loopback and _is_native_loopback(decoded)) else _dial_priority(decoded)
             candidates.append((prio, entry))
     if not candidates:
         solen_plugin.fail("blocked", "拒绝域名解析至非公网保留地址")
@@ -431,18 +474,18 @@ def _verify_proxy_dns_infos(
     *,
     allow_loopback: bool,
 ) -> None:
-    resolved_addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    resolved_addrs: list[_DecodedIp] = []
     for _af, _socktype, _proto, _cn, sockaddr in infos:
-        resolved = _parse_ip(str(sockaddr[0]))
-        if resolved is None:
+        decoded = _decode_ip(str(sockaddr[0]))
+        if decoded is None:
             continue
-        if resolved in _ALWAYS_BLOCKED_METADATA_IPS or resolved.is_link_local:
+        if _is_always_forbidden_ip(decoded):
             solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
-        if not (resolved.is_loopback and allow_loopback) and _is_hard_blocked_ssrf_ip(resolved):
+        if not (allow_loopback and _is_native_loopback(decoded)) and _is_hard_blocked_ssrf(decoded):
             solen_plugin.fail("blocked", "拒绝域名重绑定至内网或本机回环地址")
-        resolved_addrs.append(resolved)
+        resolved_addrs.append(decoded)
     if resolved_addrs and not any(
-        _is_dialable_ip(a, allow_loopback=allow_loopback, allow_fake_ip=True) for a in resolved_addrs
+        _is_dialable_decoded_ip(a, allow_loopback=allow_loopback, allow_fake_ip=True) for a in resolved_addrs
     ):
         solen_plugin.fail("blocked", "拒绝域名重绑定至非公网保留地址")
 
@@ -459,7 +502,7 @@ def preflight_proxy_target(
     canon = _canonical_host(host)
     if canon in _ALWAYS_BLOCKED_METADATA_HOSTS or _is_non_canonical_ipv4_host(canon):
         solen_plugin.fail("blocked", "拒绝访问云元数据或非规范内网地址")
-    if _parse_ip(canon) is not None:
+    if _decode_ip(canon) is not None:
         _ensure_allowed_literal_ip(canon, allow_loopback=allow_loopback)
         return
     if not allow_loopback and (canon in _LOCAL_HOSTNAMES or canon.endswith(_LOCAL_SUFFIXES) or "." not in canon):
@@ -502,19 +545,22 @@ def _resolve_target_addrinfos(
     is_proxy_endpoint: bool,
 ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]:
     canon = _canonical_host(host)
-    allow_local = is_proxy_endpoint or dial.allow_loopback
-    lit_ip = _parse_ip(canon)
+    lit_ip = _decode_ip(canon)
     if lit_ip is not None and not is_proxy_endpoint:
-        _ensure_allowed_literal_ip(canon, allow_loopback=allow_local)
-    elif lit_ip is not None and is_proxy_endpoint and (lit_ip in _ALWAYS_BLOCKED_METADATA_IPS or lit_ip.is_link_local):
+        _ensure_allowed_literal_ip(canon, allow_loopback=dial.allow_loopback)
+    elif lit_ip is not None and is_proxy_endpoint and _is_always_forbidden_ip(lit_ip):
         solen_plugin.fail("blocked", "拒绝将代理指向云元数据或链路本地地址")
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     if not infos:
         msg = f"无法解析主机地址：{host}"
         raise OSError(msg)
     if is_proxy_endpoint:
+        for entry in infos:
+            dec = _decode_ip(str(entry[4][0]))
+            if dec is not None and _is_always_forbidden_ip(dec):
+                solen_plugin.fail("blocked", "拒绝将代理指向云元数据或链路本地地址")
         return list(infos)
-    return select_dial_addrinfos(infos, allow_loopback=allow_local, allow_fake_ip=lit_ip is None)
+    return select_dial_addrinfos(infos, allow_loopback=dial.allow_loopback, allow_fake_ip=lit_ip is None)
 
 
 def _connect_socket_cancellable(
@@ -584,14 +630,16 @@ def _resolve_socks5_local_ip(canon: str, *, allow_loopback: bool) -> bytes | Non
     chosen: tuple[socket.AddressFamily, str] | None = None
     for fam, _, _, _, sa in infos:
         ip_s = str(sa[0])
-        addr = _parse_ip(ip_s)
-        if addr is None:
+        decoded = _decode_ip(ip_s)
+        if decoded is None:
             continue
-        if addr in _ALWAYS_BLOCKED_METADATA_IPS or addr.is_link_local:
+        if _is_always_forbidden_ip(decoded):
             solen_plugin.fail("blocked", "拒绝访问云元数据或链路本地保留地址")
-        if not (addr.is_loopback and allow_loopback) and _is_hard_blocked_ssrf_ip(addr):
+        if not (allow_loopback and _is_native_loopback(decoded)) and _is_hard_blocked_ssrf(decoded):
             solen_plugin.fail("blocked", "拒绝域名解析至内网或本机回环地址")
-        if chosen is None and ((addr.is_loopback and allow_loopback) or not _is_non_public_ip(addr)):
+        if chosen is None and (
+            (allow_loopback and _is_native_loopback(decoded)) or not _is_non_public_ip(decoded.addr)
+        ):
             chosen = (fam, ip_s)
     if chosen is None:
         return None
@@ -605,7 +653,7 @@ def _resolve_socks5_local_ip(canon: str, *, allow_loopback: bool) -> bytes | Non
 
 def _socks5_addr(host: str, *, remote_dns: bool, allow_loopback: bool) -> bytes:
     canon = _canonical_host(host)
-    if _parse_ip(canon) is not None:
+    if _decode_ip(canon) is not None:
         _ensure_allowed_literal_ip(canon, allow_loopback=allow_loopback)
     with contextlib.suppress(OSError):
         return bytes([SOCKS5_ATYP_IPV4]) + socket.inet_pton(socket.AF_INET, canon)
@@ -781,7 +829,7 @@ def _check_host_policy(canon_host: str, scheme: str, *, allow_loopback_http: boo
         canon_host in _LOCAL_HOSTNAMES or canon_host.endswith(_LOCAL_SUFFIXES) or "." not in canon_host
     ):
         solen_plugin.fail("blocked", "拒绝访问本机或内网保留主机名")
-    if _parse_ip(canon_host) is not None:
+    if _decode_ip(canon_host) is not None:
         _ensure_allowed_literal_ip(canon_host, allow_loopback=allow_loopback_http)
 
 

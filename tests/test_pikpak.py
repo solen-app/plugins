@@ -963,6 +963,10 @@ def test_pikpak_redaction_and_fake_ip_ssrf_guards(
         ("https://[fc00::1]/drive/v1/tasks", "blocked"),
         ("https://169.254.169.254/latest/meta-data/", "blocked"),
         ("https://[fd00:ec2::254]/latest/meta-data/", "blocked"),
+        ("https://[64:ff9b:1::a9fe:a9fe]/latest/meta-data/", "blocked"),
+        ("https://[64:ff9b:1:a9fe:a9fe::]/latest/meta-data/", "blocked"),
+        ("https://[::ffff:0:169.254.169.254]/latest/meta-data/", "blocked"),
+        ("https://[::169.254.169.254]/latest/meta-data/", "blocked"),
         ("https://[fec0::1]/drive/v1/tasks", "blocked"),
         ("https://0.0.0.1/drive/v1/tasks", "blocked"),
         ("https://127.0.0.1/drive/v1/tasks", "blocked"),
@@ -970,6 +974,22 @@ def test_pikpak_redaction_and_fake_ip_ssrf_guards(
         with pytest.raises(pp_http.solen_plugin.PluginError) as exc:
             prod_transport.request(pp_http.HttpRequest(url=blocked_url))
         assert exc.value.kind == expected_kind
+
+    for enc_v6 in (
+        "64:ff9b:1::a9fe:a9fe",
+        "::ffff:0:169.254.169.254",
+        "::169.254.169.254",
+        "64:ff9b::c612:1",
+        "::ffff:198.18.0.1",
+        "2002:c612:1::",
+    ):
+        mixed_enc = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.10.20", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (enc_v6, 443, 0, 0)),
+        ]
+        with pytest.raises(pp_http.solen_plugin.PluginError) as enc_pp_exc:
+            pp_http.select_dial_addrinfos(mixed_enc, allow_loopback=False, allow_fake_ip=True)
+        assert enc_pp_exc.value.kind == "blocked"
 
     def _ula_only_dns(
         *_args: object,

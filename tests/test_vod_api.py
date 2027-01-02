@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import http.server
+import ipaddress
 import json
 import os
 import queue
@@ -1762,3 +1763,125 @@ def test_vod_api_ipv6_fake_ip_multi_record_selection_and_empty_proxy_shell(
     with pytest.raises(vod_http.solen_plugin.PluginError) as ula_proxy_exc:
         vod_http.preflight_proxy_target_host("rebind-ula.public-vod.example", None)
     assert ula_proxy_exc.value.kind == "blocked"
+
+
+def test_vod_api_ipv6_transition_prefixes_and_strict_local_origin_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 RFC 8215 NAT64 / SIIT / IPv4-compatible 过渡封装、封装态 Fake-IP 拒绝与自建局域网正向白名单。"""
+    for valid_local in (
+        "127.0.0.1",
+        "[::1]",
+        "10.0.0.8",
+        "172.16.5.4",
+        "192.168.1.20",
+        "100.64.10.2",
+        "[fd12:3456:789a::1]",
+        "emby.local",
+    ):
+        assert vod_http.is_explicit_local_host(valid_local) is True
+
+    ipv4_unspec = str(ipaddress.IPv4Address(0))
+    for forbidden_local in (
+        ipv4_unspec,
+        "0.0.0.1",
+        "255.255.255.255",
+        "224.0.0.1",
+        "100.100.100.200",
+        "169.254.169.254",
+        "198.18.0.1",
+        "[::]",
+        "[fec0::1]",
+        "[fd00:ec2::254]",
+        "[fc00::1]",
+        "[fdfe:dcba:9876::1]",
+        "[2001::1]",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:192.168.1.1]",
+        "[::ffff:0:192.168.1.1]",
+        "[::127.0.0.1]",
+        "[64:ff9b::c0a8:101]",
+        "[64:ff9b:1::c0a8:101]",
+        "[2002:c0a8:101::]",
+    ):
+        assert vod_http.is_explicit_local_host(forbidden_local) is False
+
+    transport = vod_http.StdVodTransport()
+    for blocked_api_url in (
+        "http://0.0.0.1/api.php",
+        "http://[fec0::1]/api.php",
+        "http://[64:ff9b:1::a9fe:a9fe]/latest/meta-data/",
+        "http://[64:ff9b:1:a9fe:a9fe::]/latest/meta-data/",
+        "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+        "http://[::169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/api.php",
+    ):
+        with pytest.raises(vod_http.solen_plugin.PluginError) as api_exc:
+            transport.get(vod_http.HttpRequest(url=blocked_api_url))
+        assert api_exc.value.kind == "blocked"
+        with pytest.raises(vod_http.solen_plugin.PluginError) as stream_exc:
+            vod_http.validate_stream_url(blocked_api_url, allowed_local_host="emby.local", resolve_dns=False)
+        assert stream_exc.value.kind == "blocked"
+
+    # AAAA 过渡封装的元数据或 198.18.0.0/15（单独或与公网 IPv4 混排）一律硬拦截，不享受 Fake-IP 豁免
+    for encapsulated_rebind in (
+        ["93.184.216.34", "64:ff9b:1::a9fe:a9fe"],
+        ["93.184.216.34", "64:ff9b:1:a9fe:a9fe::"],
+        ["93.184.216.34", "::ffff:0:169.254.169.254"],
+        ["93.184.216.34", "::169.254.169.254"],
+        ["64:ff9b::c612:1"],
+        ["64:ff9b:1::c612:1"],
+        ["::ffff:198.18.0.1"],
+        ["::ffff:0:198.18.0.1"],
+        ["::198.18.0.1"],
+        ["2002:c612:1::"],
+        ["93.184.216.34", "64:ff9b::c612:1"],
+        ["93.184.216.34", "::ffff:198.18.0.1"],
+        ["93.184.216.34", "2002:c612:1::"],
+    ):
+
+        def _enc_resolver(_host: str, recs: list[str] = encapsulated_rebind) -> list[str]:
+            return recs
+
+        with pytest.raises(vod_http.solen_plugin.PluginError) as enc_exc:
+            vod_http.validate_stream_url(
+                "https://cdn.public-vod.example/play/index.m3u8",
+                dns_resolver=_enc_resolver,
+            )
+        assert enc_exc.value.kind == "blocked"
+        infos = [
+            (
+                socket.AF_INET6 if ":" in ip_s else socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (ip_s, 443, 0, 0) if ":" in ip_s else (ip_s, 443),
+            )
+            for ip_s in encapsulated_rebind
+        ]
+        with pytest.raises(vod_http.solen_plugin.PluginError) as dial_exc:
+            vod_http.select_dial_addrinfos(infos, allow_local=False, allow_fake_ip=True)
+        assert dial_exc.value.kind == "blocked"
+
+    # 即便 allow_local=True（如 emby.local），解析到 0.0.0.1 / fec0::1 / 多播 / 广播 / 过渡封装地址仍硬阻断
+    for bad_local_ip in ("0.0.0.1", ipv4_unspec, "255.255.255.255", "224.0.0.1", "fec0::1", "::ffff:127.0.0.1"):
+        fam = socket.AF_INET6 if ":" in bad_local_ip else socket.AF_INET
+        sa: tuple[object, ...] = (bad_local_ip, 8096, 0, 0) if ":" in bad_local_ip else (bad_local_ip, 8096)
+        single_entry: list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]] = [
+            (fam, socket.SOCK_STREAM, 6, "", sa)
+        ]
+        with pytest.raises(vod_http.solen_plugin.PluginError) as loc_exc:
+            vod_http.select_dial_addrinfos(single_entry, allow_local=True, allow_fake_ip=True)
+        assert loc_exc.value.kind == "blocked"
+
+        def _bad_local_dns(
+            *_a: object,
+            _items: list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]] = single_entry,
+            **_kw: object,
+        ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]:
+            return _items
+
+        monkeypatch.setattr(vod_http.socket, "getaddrinfo", _bad_local_dns)
+        with pytest.raises(vod_http.solen_plugin.PluginError) as p_loc_exc:
+            vod_http.preflight_proxy_target_host("emby.local", None)
+        assert p_loc_exc.value.kind == "blocked"

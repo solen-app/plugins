@@ -406,6 +406,10 @@ def test_gallery_tun_fake_ip_ipv4_ipv6_multi_record_and_empty_proxy_shell(
         "https://[2001::1]/w/api.php",
         "https://[fc00::1]/w/api.php",
         "https://[fd00:ec2::254]/latest/",
+        "https://[64:ff9b:1::a9fe:a9fe]/latest/meta-data/",
+        "https://[64:ff9b:1:a9fe:a9fe::]/latest/meta-data/",
+        "https://[::ffff:0:169.254.169.254]/latest/meta-data/",
+        "https://[::169.254.169.254]/latest/meta-data/",
         "https://[fec0::1]/w/api.php",
         "https://0.0.0.1/w/api.php",
         "https://metadata.google.internal/computeMetadata/v1/",
@@ -458,6 +462,29 @@ def test_gallery_tun_fake_ip_ipv4_ipv6_multi_record_and_empty_proxy_shell(
     with pytest.raises(gal_http.solen_plugin.PluginError) as ula_gal_exc:
         gal_http.preflight_proxy_target("commons.wikimedia.org", allow_loopback=False)
     assert ula_gal_exc.value.kind == "other"
+
+    for enc_gal_v6 in (
+        "64:ff9b:1::a9fe:a9fe",
+        "::ffff:0:169.254.169.254",
+        "::169.254.169.254",
+        "64:ff9b::c612:1",
+        "::ffff:198.18.0.1",
+        "2002:c612:1::",
+    ):
+
+        def _enc_gal_dns(*_a: object, _ip: str = enc_gal_v6, **_kw: object) -> list[tuple[object, ...]]:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("208.80.154.224", 443)),
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (_ip, 443, 0, 0)),
+            ]
+
+        monkeypatch.setattr(gal_http.socket, "getaddrinfo", _enc_gal_dns)
+        with pytest.raises(gal_http.solen_plugin.PluginError) as enc_gal_exc:
+            gal_http.resolve_verified_addrinfos("commons.wikimedia.org", 443, allow_loopback=False)
+        assert enc_gal_exc.value.kind == "other"
+        with pytest.raises(gal_http.solen_plugin.PluginError) as enc_gal_p_exc:
+            gal_http.preflight_proxy_target("commons.wikimedia.org", allow_loopback=False)
+        assert enc_gal_p_exc.value.kind == "other"
 
 
 def test_commons_single_file_rate_limited_429(gallery_server: str, tmp_path: Path) -> None:
