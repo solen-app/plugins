@@ -965,6 +965,8 @@ def test_pikpak_redaction_and_fake_ip_ssrf_guards(
         ("https://[fd00:ec2::254]/latest/meta-data/", "blocked"),
         ("https://[64:ff9b:1::a9fe:a9fe]/latest/meta-data/", "blocked"),
         ("https://[64:ff9b:1:a9fe:a9fe::]/latest/meta-data/", "blocked"),
+        ("https://[64:ff9b:1:117f:0808:0801:0808:0808]/drive/v1/tasks", "blocked"),
+        ("https://[64:ff9b:1:110a:0808:0801:0808:0808]/drive/v1/tasks", "blocked"),
         ("https://[::ffff:0:169.254.169.254]/latest/meta-data/", "blocked"),
         ("https://[::169.254.169.254]/latest/meta-data/", "blocked"),
         ("https://[fec0::1]/drive/v1/tasks", "blocked"),
@@ -977,6 +979,8 @@ def test_pikpak_redaction_and_fake_ip_ssrf_guards(
 
     for enc_v6 in (
         "64:ff9b:1::a9fe:a9fe",
+        "64:ff9b:1:117f:0808:0801:0808:0808",
+        "64:ff9b:1:110a:0808:0801:0808:0808",
         "::ffff:0:169.254.169.254",
         "::169.254.169.254",
         "64:ff9b::c612:1",

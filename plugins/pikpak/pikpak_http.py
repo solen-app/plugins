@@ -70,7 +70,6 @@ _URL_CREDS_RE = re.compile(r"://[^/\s?#]*@")
 
 _NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
-_NAT64_LOCAL_96_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/96")
 _SIIT_NETWORK = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _IPV4_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 _TUN_FAKE_IPV4_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
@@ -159,6 +158,15 @@ class _DecodedIp:
     encapsulated: bool = False
 
 
+def _is_forbidden_ipv6_space(addr: ipaddress.IPv6Address) -> bool:
+    return (
+        addr in _IPV6_SITE_LOCAL_NETWORK
+        or addr in _NAT64_LOCAL_NETWORK
+        or addr in _SIIT_NETWORK
+        or (addr in _IPV4_COMPAT_NETWORK and not addr.is_loopback)
+    )
+
+
 def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return (
         not addr.is_global
@@ -168,24 +176,8 @@ def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
-        or (isinstance(addr, ipaddress.IPv6Address) and addr in _IPV6_SITE_LOCAL_NETWORK)
+        or (isinstance(addr, ipaddress.IPv6Address) and _is_forbidden_ipv6_space(addr))
     )
-
-
-def _extract_rfc8215_ipv4(raw: ipaddress.IPv6Address) -> ipaddress.IPv4Address:
-    val = int(raw)
-    if raw in _NAT64_LOCAL_96_NETWORK:
-        return ipaddress.IPv4Address(val & 0xFFFFFFFF)
-    candidates = (
-        ipaddress.IPv4Address((val >> 48) & 0xFFFFFFFF),
-        ipaddress.IPv4Address((((val >> 56) & 0xFF) << 24) | ((val >> 32) & 0xFFFFFF)),
-        ipaddress.IPv4Address((val >> 24) & 0xFFFFFFFF),
-        ipaddress.IPv4Address(val & 0xFFFFFFFF),
-    )
-    for item in candidates:
-        if item in _ALWAYS_BLOCKED_METADATA_IPS or _is_non_public_ip(item):
-            return item
-    return candidates[0]
 
 
 def _unwrap_ipv6_transition(raw: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
@@ -193,11 +185,7 @@ def _unwrap_ipv6_transition(raw: ipaddress.IPv6Address) -> ipaddress.IPv4Address
         return raw.ipv4_mapped
     if raw.sixtofour is not None:
         return raw.sixtofour
-    if raw in _NAT64_NETWORK or raw in _SIIT_NETWORK:
-        return ipaddress.IPv4Address(int(raw) & 0xFFFFFFFF)
-    if raw in _NAT64_LOCAL_NETWORK:
-        return _extract_rfc8215_ipv4(raw)
-    if raw in _IPV4_COMPAT_NETWORK and not raw.is_unspecified and not raw.is_loopback:
+    if raw in _NAT64_NETWORK:
         return ipaddress.IPv4Address(int(raw) & 0xFFFFFFFF)
     return None
 
@@ -228,7 +216,7 @@ def _is_always_forbidden_ip(decoded: _DecodedIp) -> bool:
         or addr.is_unspecified
         or addr == _IPV4_BROADCAST
         or (isinstance(addr, ipaddress.IPv4Address) and addr in _THIS_NETWORK)
-        or (isinstance(addr, ipaddress.IPv6Address) and addr in _IPV6_SITE_LOCAL_NETWORK)
+        or (isinstance(addr, ipaddress.IPv6Address) and _is_forbidden_ipv6_space(addr))
     )
 
 

@@ -408,6 +408,8 @@ def test_gallery_tun_fake_ip_ipv4_ipv6_multi_record_and_empty_proxy_shell(
         "https://[fd00:ec2::254]/latest/",
         "https://[64:ff9b:1::a9fe:a9fe]/latest/meta-data/",
         "https://[64:ff9b:1:a9fe:a9fe::]/latest/meta-data/",
+        "https://[64:ff9b:1:117f:0808:0801:0808:0808]/w/api.php",
+        "https://[64:ff9b:1:110a:0808:0801:0808:0808]/w/api.php",
         "https://[::ffff:0:169.254.169.254]/latest/meta-data/",
         "https://[::169.254.169.254]/latest/meta-data/",
         "https://[fec0::1]/w/api.php",
@@ -465,6 +467,8 @@ def test_gallery_tun_fake_ip_ipv4_ipv6_multi_record_and_empty_proxy_shell(
 
     for enc_gal_v6 in (
         "64:ff9b:1::a9fe:a9fe",
+        "64:ff9b:1:117f:0808:0801:0808:0808",
+        "64:ff9b:1:110a:0808:0801:0808:0808",
         "::ffff:0:169.254.169.254",
         "::169.254.169.254",
         "64:ff9b::c612:1",
