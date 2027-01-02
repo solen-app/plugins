@@ -2164,150 +2164,72 @@ def _rewrite_manifest_version(staged_dir: Path, published_version: str) -> None:
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _declares_v090_torrent_capability(manifest: Mapping[str, object]) -> bool:
-    provides = as_dict(manifest.get("provides")) or {}
-    torrent_obj = as_dict(provides.get("torrent"))
-    video_obj = as_dict(provides.get("video"))
-    video_inst = as_dict(video_obj.get("instances")) if video_obj is not None else None
-    ops = {str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)}
-    return (
-        (torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj))
-        or (video_inst is not None and "presets" in video_inst)
-        or "torrent.validate_instance" in ops
-    )
-
-
-def _is_forward_host_capability_error(manifest: Mapping[str, object], detail: str) -> bool:
+def _manifest_declares_instance_presets(manifest: Mapping[str, object]) -> bool:
     raw_min = manifest.get("min_solen_version")
-    if not isinstance(raw_min, str):
+    if not isinstance(raw_min, str) or parse_solen_version(raw_min) < MIN_TORRENT_INSTANCES_SOLEN_VERSION:
         return False
-    if parse_solen_version(raw_min) < MIN_TORRENT_INSTANCES_SOLEN_VERSION:
+    provides = as_dict(manifest.get("provides"))
+    if provides is None:
         return False
-    if not _declares_v090_torrent_capability(manifest):
+    for cname in ("video", "torrent"):
+        c_obj = as_dict(provides.get(cname))
+        inst = as_dict(c_obj.get("instances")) if c_obj is not None else None
+        if inst is not None and "presets" in inst:
+            return True
+    return False
+
+
+def _is_static_presets_parse_error(manifest: Mapping[str, object], detail: str) -> bool:
+    """仅当旧版 `plugin-check` 在拉起子进程前的静态清单反序列化阶段因不识别 `presets` 字段失败时返回 `True`。"""
+    if not _manifest_declares_instance_presets(manifest):
         return False
-    known_forward_markers = (
-        "unknown field `instances`",
-        "unknown field `presets`",
-        "unknown field `search`",
-        "torrent.validate_instance",
-        "torrent.search",
-        "torrent",
+    runtime_phase_markers = (
+        "hello 握手或自检失败",
+        "claim 操作一致性探测失败",
+        "claims.resolve_url 契约一致性探测失败",
     )
-    if any(m in detail for m in ("unknown field `instances`", "unknown field `presets`", "unknown field `search`")):
-        return True
-    return "需要当前版本不支持的插件能力" in detail and any(m in detail for m in known_forward_markers)
+    if any(marker in detail for marker in runtime_phase_markers):
+        return False
+    return "plugin.json 解析失败：" in detail and "unknown field `presets`" in detail
 
 
-def _run_forward_compat_python_check(
+def _write_presets_stripped_copy(src_dir: Path, dst_dir: Path) -> None:
+    """复制插件目录至隔离临时目录，仅从副本 `plugin.json` 中移除已由 Python 侧校验过的 `instances.presets` 键。"""
+    shutil.copytree(src_dir, dst_dir)
+    manifest_path = dst_dir / "plugin.json"
+    doc = load_manifest(dst_dir)
+    provides = as_dict(doc.get("provides"))
+    if provides is not None:
+        new_provides = dict(provides)
+        for cname in ("video", "torrent"):
+            c_obj = as_dict(new_provides.get(cname))
+            inst = as_dict(c_obj.get("instances")) if c_obj is not None else None
+            if c_obj is not None and inst is not None and "presets" in inst:
+                new_inst = {k: v for k, v in inst.items() if k != "presets"}
+                new_provides[cname] = {**c_obj, "instances": new_inst}
+        doc["provides"] = new_provides
+    manifest_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _invoke_plugin_check_cli(
     target_dir: Path,
     site_dir: Path,
     runtime: RuntimeEnv,
-    manifest: Mapping[str, object],
-) -> dict[str, object]:
-    """针对 `min_solen_version >= 0.9.0` 且旧版 `plugin-check` 尚不识别的 torrent 新能力，以随带 Python 验证握手。"""
-    claims = read_resolved_claims(target_dir)
-    expanded = expand_provides_claims(manifest)
-    if claims or expanded or (target_dir / "claims.tests.json").exists():
-        msg = f"插件 {manifest.get('id')} 声明了 claims 或携带 claims.tests.json，前向回退模式不跳过认领沙盒测试"
-        raise RegistryError(msg)
-
-    entry_rel = str(manifest.get("entry") or "main.py")
+) -> subprocess.CompletedProcess[str]:
     cmd = [
-        str(runtime.python),
-        "-I",
-        "-X",
-        "utf8",
-        str(runtime.sdk_file),
-        "--boot",
+        str(runtime.plugin_check),
         str(target_dir),
-        entry_rel,
+        "--python",
+        str(runtime.python),
+        "--site",
+        str(site_dir),
+        "--max-ask",
+        str(DEFAULT_MAX_ASK),
+        "--json",
     ]
-    if site_dir.is_dir():
-        cmd.append(str(site_dir))
-
-    clean_env = {
-        k: v for k, v in os.environ.items() if k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
-    }
-    clean_env["PYTHONNOUSERSITE"] = "1"
-    clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
-
-    with tempfile.TemporaryDirectory(prefix="solen-fwd-check-") as tmp_str:
-        tmp_root = Path(tmp_str)
-        data_dir = tmp_root / "data"
-        cache_dir = tmp_root / "cache"
-        data_dir.mkdir(parents=True, exist_ok=True)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-
-        hello_frame: dict[str, object] = {
-            "id": 0,
-            "op": "hello",
-            "protocol": manifest.get("protocol", PROTOCOL_V3),
-            "ui_versions": [1, 2],
-            "contracts": {
-                "claims": [1],
-                "storage": [1],
-                "generic": [1],
-                "postprocess": [1],
-                "video": [1],
-                "torrent": [1],
-            },
-            "runtimes": {"python": str(runtime.python)},
-            "data_dir": str(data_dir),
-            "cache_dir": str(cache_dir),
-            "settings": {},
-            "proxy": "",
-            "speed_limit": None,
-        }
-        shutdown_frame: dict[str, object] = {"id": 1, "op": "shutdown"}
-        stdin_payload = json.dumps(hello_frame) + "\n" + json.dumps(shutdown_frame) + "\n"
-        completed = subprocess.run(
-            cmd,
-            input=stdin_payload,
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if completed.returncode != 0:
-            detail = completed.stderr.strip() or completed.stdout.strip()
-            msg = f"前向协议 Python 握手自检失败（{manifest.get('id')}）：\n{detail}"
-            raise RegistryError(msg)
-
-        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-        if not lines:
-            msg = f"前向协议 Python 握手自检未输出响应（{manifest.get('id')}）"
-            raise RegistryError(msg)
-        ack_msg = as_dict(json.loads(lines[0]))
-        ack_ok = as_dict(ack_msg.get("ok")) if ack_msg is not None else None
-        if ack_ok is None:
-            msg = f"前向协议 hello 握手失败（{manifest.get('id')}）：{lines[0]}"
-            raise RegistryError(msg)
-
-        expected_id = str(manifest.get("id") or "")
-        expected_ver = str(manifest.get("version") or "")
-        if str(ack_ok.get("id") or "") != expected_id or str(ack_ok.get("version") or "") != expected_ver:
-            msg = f"前向协议 hello 回报 id/version 与清单不一致：{ack_ok!r}"
-            raise RegistryError(msg)
-
-        declared_ops = {str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)}
-        reported_ops = {str(op) for op in as_list(ack_ok.get("ops")) if isinstance(op, str)}
-        missing_ops = sorted(declared_ops - reported_ops)
-        if missing_ops:
-            msg = f"前向协议 hello 回报缺少清单声明的操作：{missing_ops}"
-            raise RegistryError(msg)
-
-        return {
-            "plugin_id": expected_id,
-            "version": expected_ver,
-            "legacy_compatible": False,
-            "isolated": False,
-            "isolation": f"前向协议 {manifest.get('min_solen_version')}+（已通过随带 Python 隔离握手自检）",
-            "total_rules": 0,
-            "ask_rules": 0,
-            "tested_urls": 0,
-            "forward_compat_checked": True,
-        }
+    if runtime.quickjs is not None:
+        cmd.extend(["--quickjs", str(runtime.quickjs)])
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
 def _run_plugin_check(
@@ -2331,26 +2253,18 @@ def _run_plugin_check(
             msg = f"QuickJS 协议校验未通过（{manifest.get('id')}）：{err}"
             raise RegistryError(msg) from err
 
-    cmd = [
-        str(runtime.plugin_check),
-        str(target_dir),
-        "--python",
-        str(runtime.python),
-        "--site",
-        str(site_dir),
-        "--max-ask",
-        str(DEFAULT_MAX_ASK),
-        "--json",
-    ]
-    if runtime.quickjs is not None:
-        cmd.extend(["--quickjs", str(runtime.quickjs)])
-    completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    completed = _invoke_plugin_check_cli(target_dir, site_dir, runtime)
     if completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip()
-        if _is_forward_host_capability_error(manifest, detail):
-            return _run_forward_compat_python_check(target_dir, site_dir, runtime, manifest)
-        msg = f"plugin-check 未通过（{manifest.get('id')}）：\n{detail}"
-        raise RegistryError(msg)
+        if _is_static_presets_parse_error(manifest, detail):
+            with tempfile.TemporaryDirectory(prefix="solen-check-strip-presets-") as tmp_str:
+                stripped_dir = Path(tmp_str) / target_dir.name
+                _write_presets_stripped_copy(target_dir, stripped_dir)
+                completed = _invoke_plugin_check_cli(stripped_dir, site_dir, runtime)
+        if completed.returncode != 0:
+            final_detail = completed.stderr.strip() or completed.stdout.strip()
+            msg = f"plugin-check 未通过（{manifest.get('id')}）：\n{final_detail}"
+            raise RegistryError(msg)
     report = as_dict(json.loads(completed.stdout))
     if report is None:
         msg = f"plugin-check 输出非法：{completed.stdout!r}"

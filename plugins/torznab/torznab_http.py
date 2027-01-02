@@ -135,15 +135,16 @@ def _parse_raw_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | 
 
 
 def is_tun_fake_ip(raw_ip_str: str) -> bool:
-    """判断地址是否落在主流 TUN 代理（Clash / Mihomo / Sing-box / Surge）的 IPv4 或 IPv6 Fake-IP 网段。"""
+    """判断地址是否落在主流 TUN 代理（Clash / Mihomo / Sing-box / Surge）的 IPv4 或 IPv6 Fake-IP 网段（含过渡封装）。"""
     addr = _parse_raw_ip(raw_ip_str)
     if addr is None:
         return False
     if isinstance(addr, ipaddress.IPv4Address):
         return addr in _TUN_FAKE_IP_NETWORK
-    if addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped in _TUN_FAKE_IP_NETWORK
-    return any(addr in net for net in _TUN_FAKE_IP_V6_NETWORKS)
+    if any(addr in net for net in _TUN_FAKE_IP_V6_NETWORKS):
+        return True
+    unwrapped = _parse_ip(raw_ip_str)
+    return isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _TUN_FAKE_IP_NETWORK
 
 
 def _is_v4_tun_fake_ip(raw_ip_str: str) -> bool:

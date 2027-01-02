@@ -8,6 +8,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from registry import (
 from registry_pack import (
     BuiltChannel,
     RegistryError,
+    RuntimeEnv,
     as_dict,
     as_list,
     build_deterministic_zip_bytes,
@@ -34,6 +36,7 @@ from registry_pack import (
     read_resolved_claims,
     validate_manifest_compat,
     validate_plugin_source_tree,
+    verify_and_pack_channel,
     verify_claims_rule_count,
 )
 
@@ -1678,3 +1681,120 @@ def test_instances_presets_schema_and_password_guard() -> None:
         validate_manifest_compat(
             make_manifest([{**valid_presets[0], "fields": {"api": "https://a.example", "api_key": "hardcoded-sec"}}])
         )
+
+
+def _write_mock_plugin_check_script(script_path: Path, call_log: Path, mode: str) -> None:
+    code = (
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "target = pathlib.Path(sys.argv[1])\n"
+        f"log = pathlib.Path({str(call_log)!r})\n"
+        "manifest_text = (target / 'plugin.json').read_text(encoding='utf-8')\n"
+        "doc = json.loads(manifest_text)\n"
+        "provides = doc.get('provides') or {}\n"
+        "has_presets = any(\n"
+        "    'presets' in ((provides.get(c) or {}).get('instances') or {})\n"
+        "    for c in ('video', 'torrent')\n"
+        ")\n"
+        "prev = log.read_text(encoding='utf-8').splitlines() if log.exists() else []\n"
+        "log.write_text('\\n'.join([*prev, f'has_presets={has_presets}']) + '\\n', encoding='utf-8')\n"
+        f"mode = {mode!r}\n"
+        "if mode == 'runtime_spoof':\n"
+        "    sys.stderr.write(\n"
+        "        'hello 握手或自检失败：plugin.json 解析失败：unknown field `presets`\\n'\n"
+        "    )\n"
+        "    raise SystemExit(1)\n"
+        "if has_presets:\n"
+        "    sys.stderr.write(\n"
+        "        f\"{target / 'plugin.json'} 解析失败：unknown field `presets`, expected `import` or `fields`\\n\"\n"
+        "    )\n"
+        "    raise SystemExit(1)\n"
+        "isolated_flag = mode != 'unisolated'\n"
+        "sys.stdout.write(json.dumps({\n"
+        "    'plugin_id': doc['id'],\n"
+        "    'version': doc['version'],\n"
+        "    'legacy_compatible': False,\n"
+        "    'isolated': isolated_flag,\n"
+        "    'isolation': 'Seatbelt' if isolated_flag else '无沙盒',\n"
+        "    'total_rules': 1,\n"
+        "    'ask_rules': 0,\n"
+        "    'tested_urls': 2,\n"
+        "}) + '\\n')\n"
+    )
+    script_path.write_text(code, encoding="utf-8")
+    script_path.chmod(0o755)
+
+
+def test_presets_plugin_check_preserves_os_sandbox_and_blocks_runtime_spoofing(tmp_path: Path) -> None:
+    pdir = tmp_path / "plugins" / "vid-presets"
+    pdir.mkdir(parents=True)
+    manifest: dict[str, object] = {
+        "protocol": 3,
+        "id": "vid-presets",
+        "min_solen_version": "0.9.0",
+        "name": "Video Presets",
+        "version": "0.2.0",
+        "entry": "main.py",
+        "ops": [
+            "claims.resolve_url",
+            "video.categories",
+            "video.search",
+            "video.detail",
+            "video.resolve",
+            "video.validate_instance",
+        ],
+        "runtimes": ["python"],
+        "provides": {
+            "claims": {"version": 1, "hosts": ["vid.example.test"]},
+            "video": {
+                "version": 1,
+                "search": True,
+                "instances": {
+                    "import": "lines",
+                    "fields": [{"type": "text", "key": "api", "label": "API"}],
+                    "presets": [{"id": "demo", "name": "Demo", "fields": {"api": "https://vid.example.test/api"}}],
+                },
+            },
+        },
+    }
+    (pdir / "plugin.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (pdir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (pdir / "README.md").write_text("# Video Presets\n", encoding="utf-8")
+
+    fake_sdk = tmp_path / "solen_plugin.py"
+    fake_sdk.write_text("import sys\nif 'verify-lock' in sys.argv:\n    raise SystemExit(0)\n", encoding="utf-8")
+    fake_check = tmp_path / "mock-plugin-check"
+    call_log = tmp_path / "calls.log"
+    runtime = RuntimeEnv(
+        python=Path(sys.executable),
+        quickjs=None,
+        sdk_file=fake_sdk,
+        plugin_check=fake_check,
+    )
+
+    # 1. 旧版 plugin-check 静态清单解析不识别 presets：仅在隔离副本剥离 presets 后重跑真实 plugin-check，
+    #    保留 claims 规则核对、强制 isolated=True，且最终 .zip 内的 plugin.json 完整保留 presets
+    _write_mock_plugin_check_script(fake_check, call_log, "ok")
+    built = verify_and_pack_channel(pdir, "stable", prerelease=False, runtime=runtime, out_dir=tmp_path / "out")
+    assert built.isolated is True
+    expected_strip_and_retry_calls = 4
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == expected_strip_and_retry_calls
+    assert calls == ["has_presets=True", "has_presets=False", "has_presets=True", "has_presets=False"]
+    with zipfile.ZipFile(built.zip_path, "r") as zf:
+        packed_manifest = json.loads(zf.read("plugin.json").decode("utf-8"))
+    assert "presets" in packed_manifest["provides"]["video"]["instances"]
+
+    # 2. 恶意插件在运行期（hello 握手阶段）向 stderr 伪造 "unknown field `presets`"：绝不触发剥离重试
+    call_log.unlink()
+    _write_mock_plugin_check_script(fake_check, call_log, "runtime_spoof")
+    with pytest.raises(RegistryError, match="hello 握手或自检失败"):
+        verify_and_pack_channel(pdir, "stable", prerelease=False, runtime=runtime, out_dir=tmp_path / "out2")
+    assert call_log.read_text(encoding="utf-8").splitlines() == ["has_presets=True"]
+
+    # 3. 剥离重试后若 plugin-check 报告 isolated=False，在 darwin/linux 上仍被系统沙盒断言硬拒绝
+    if sys.platform in ("darwin", "linux"):
+        call_log.unlink()
+        _write_mock_plugin_check_script(fake_check, call_log, "unisolated")
+        with pytest.raises(RegistryError, match="须在系统沙盒下运行"):
+            verify_and_pack_channel(pdir, "stable", prerelease=False, runtime=runtime, out_dir=tmp_path / "out3")

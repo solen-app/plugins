@@ -24,6 +24,7 @@ from torznab_http import (
 )
 from torznab_xml import (
     MAX_INT64,
+    MAX_INT64_DIGITS,
     TorznabItem,
     extract_infohash_from_magnet,
     normalize_infohash,
@@ -133,7 +134,10 @@ def _opt_non_neg_int(value: object) -> int | None:
     if isinstance(value, str):
         trimmed = value.strip()
         if trimmed.isascii() and trimmed.isdigit():
-            parsed = int(trimmed)
+            normalized = trimmed.lstrip("0") or "0"
+            if len(normalized) > MAX_INT64_DIGITS:
+                return None
+            parsed = int(normalized)
             return parsed if 0 <= parsed <= MAX_INT64 else None
     return None
 

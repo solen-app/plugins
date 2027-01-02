@@ -1283,15 +1283,33 @@ def test_tun_fake_ip_dual_stack_proxy_compat_and_empty_proxy_shell(monkeypatch: 
             tz_http.parse_proxy_url(invalid_proxy)
         assert p_err.value.kind == "proxy"
 
-    # 2. Fake-IP 识别与字面量 Fake-IP 阻断
-    for fake_ip in ("198.18.0.1", "198.19.255.254", "fc00::1", "2001::1", "2001::dead:beef", "2001:2::88"):
+    # 2. Fake-IP 识别与字面量 Fake-IP 阻断（含 NAT64、6to4、IPv4-mapped 与 Teredo 封装的 198.18.0.0/15）
+    for fake_ip in (
+        "198.18.0.1",
+        "198.19.255.254",
+        "fc00::1",
+        "2001::1",
+        "2001::dead:beef",
+        "2001:2::88",
+        "64:ff9b::c612:1",
+        "2002:c612:1::1",
+        "::ffff:198.18.0.1",
+        "2001:0:c612:1::1",
+    ):
         assert tz_http.is_tun_fake_ip(fake_ip) is True
         assert tz_http.is_explicit_local_host(fake_ip) is False
     for non_fake in ("fd00:ec2::254", "2002:a9fe:a9fe::1", "127.0.0.1", "104.21.2.3"):
         assert tz_http.is_tun_fake_ip(non_fake) is False
 
     transport = tz_http.StdTorznabTransport()
-    for literal_fake_url in ("http://198.18.0.1/api", "http://[2001::1]/api", "http://[fc00::1]/api"):
+    for literal_fake_url in (
+        "http://198.18.0.1/api",
+        "http://[2001::1]/api",
+        "http://[fc00::1]/api",
+        "http://[64:ff9b::c612:1]/api",
+        "http://[2002:c612:1::1]/api",
+        "http://[::ffff:198.18.0.1]/api",
+    ):
         with pytest.raises(tz_http.solen_plugin.PluginError) as lit_exc:
             transport.get(tz_http.HttpRequest(url=literal_fake_url))
         assert lit_exc.value.kind == "blocked"
@@ -1328,3 +1346,95 @@ def test_tun_fake_ip_dual_stack_proxy_compat_and_empty_proxy_shell(monkeypatch: 
     socks_addr = tz_http.build_socks5_target_addr("nyaa.si", remote_dns=False, allow_local=False)
     assert socks_addr[0] == tz_http.SOCKS5_ATYP_DOMAIN
     assert b"nyaa.si" in socks_addr
+
+
+def test_huge_number_overflow_guards_do_not_crash_or_bypass_redaction(tmp_path: Path) -> None:
+    """回归超大体积字符串（1e300 * GiB -> inf）与超大整数时间戳（10**400）绝不抛出 OverflowError。"""
+    huge_gib = "1" + ("0" * 300) + " GiB"
+    huge_digits = "9" * 6000
+    huge_int = 10**400
+
+    assert tz_xml.parse_human_size(huge_gib) == 0
+    assert tz_xml.parse_human_size(huge_digits) == 0
+    assert tz_xml.parse_human_size(huge_int) == 0
+    assert tz_xml.parse_unix_timestamp_iso(huge_int) is None
+    assert tz_xml.parse_unix_timestamp_iso(str(huge_int)) is None
+
+    fixture_val = "OVERFLOW_GUARD_VAL_888"
+
+    class _OverflowPayloadTransport:
+        def get(self, req: object, *, ctx: object = None) -> object:
+            _ = ctx
+            url = str(getattr(req, "url", ""))
+            if "torrents-csv" in url:
+                raw_json = (
+                    '{"torrents":[{"name":"Huge TS","infohash":"'
+                    + SAMPLE_HEX_A
+                    + '","size_bytes":'
+                    + ("9" * 500)
+                    + ',"seeders":10,"leechers":1,"created_unix":'
+                    + ("1" + "0" * 400)
+                    + '}],"next":null}'
+                )
+                return tz_http.HttpResponse(status=200, headers={}, body=raw_json.encode("utf-8"))
+            rss = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel>'
+                "<item><title>Huge Size Item</title>"
+                f"<nyaa:infoHash>{SAMPLE_HEX_B}</nyaa:infoHash>"
+                f"<nyaa:size>{huge_gib}</nyaa:size>"
+                f"<nyaa:seeders>{huge_digits}</nyaa:seeders>"
+                "</item></channel></rss>"
+            )
+            return tz_http.HttpResponse(status=200, headers={}, body=rss.encode("utf-8"))
+
+    app, _ = tz_mod.create_plugin(transport_factory=_OverflowPayloadTransport)
+    pipe = _PipeSession(app)
+    try:
+        pipe.call(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": 3,
+                "contracts": {"torrent": [1]},
+                "runtimes": {"python": "python3"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {},
+                "proxy": "",
+            }
+        )
+        res_json = pipe.call(
+            {
+                "id": 1,
+                "op": "torrent.search",
+                "instance": {
+                    "fields": {
+                        "kind": "torrents_csv",
+                        "api": f"https://torrents-csv.com/service/search?apikey={fixture_val}",
+                    }
+                },
+                "q": "ubuntu",
+            }
+        )
+        assert fixture_val not in json.dumps(res_json)
+        item_json = _items(_obj(res_json["ok"])["torrents"])[0]
+        assert item_json["size"] == 0
+        assert "published_at" not in item_json
+
+        res_xml = pipe.call(
+            {
+                "id": 2,
+                "op": "torrent.search",
+                "instance": {"fields": {"kind": "rss", "api": f"https://nyaa.si/?page=rss&apikey={fixture_val}"}},
+                "q": "frieren",
+            }
+        )
+        assert fixture_val not in json.dumps(res_xml)
+        item_xml = _items(_obj(res_xml["ok"])["torrents"])[0]
+        assert item_xml["size"] == 0
+        assert item_xml["seeders"] == 0
+
+        pipe.call({"id": SHUTDOWN_REQ_ID, "op": "shutdown"})
+    finally:
+        pipe.close()

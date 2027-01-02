@@ -23,6 +23,7 @@ MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_XML_DEPTH = 64
 MAX_XML_ELEMENTS = 50000
 MAX_INT64 = (1 << 63) - 1
+MAX_INT64_DIGITS = 19
 HEX_INFOHASH_LEN = 40
 BASE32_INFOHASH_LEN = 32
 BTIH_RAW_BYTES = 20
@@ -198,7 +199,10 @@ def _parse_non_negative_int(raw: str | None) -> int | None:
     trimmed = raw.strip()
     if not trimmed.isascii() or not trimmed.isdigit():
         return None
-    val = int(trimmed)
+    normalized = trimmed.lstrip("0") or "0"
+    if len(normalized) > MAX_INT64_DIGITS:
+        return None
+    val = int(normalized)
     return val if 0 <= val <= MAX_INT64 else None
 
 
@@ -214,11 +218,12 @@ def _parse_human_size_str(raw: str) -> int:
         return 0
     try:
         num = float(matched.group(1).replace(",", ""))
-    except ValueError:
+    except (OverflowError, ValueError):
         return 0
-    if not math.isfinite(num) or num <= 0:
+    scaled_f = (num * multiplier) if (math.isfinite(num) and num > 0) else 0.0
+    if not math.isfinite(scaled_f) or scaled_f <= 0:
         return 0
-    scaled = int(num * multiplier)
+    scaled = int(scaled_f)
     return scaled if 0 <= scaled <= MAX_INT64 else 0
 
 
@@ -240,11 +245,14 @@ def _coerce_positive_timestamp(raw: object) -> float | None:
     if isinstance(raw, bool) or raw is None:
         return None
     if isinstance(raw, (int, float)):
-        ts = float(raw)
+        try:
+            ts = float(raw)
+        except (OverflowError, ValueError):
+            return None
     elif isinstance(raw, str) and raw.strip():
         try:
             ts = float(raw.strip())
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
     else:
         return None
