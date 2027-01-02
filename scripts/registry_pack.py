@@ -101,12 +101,15 @@ PROVIDES_STORAGE_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "accounts"
 PROVIDES_GENERIC_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "lists"})
 PROVIDES_GENERIC_LIST_ALLOWED_KEYS: frozenset[str] = frozenset({"id", "title", "title_i18n", "requires_account"})
 PROVIDES_VIDEO_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "browse", "instances"})
-PROVIDES_INSTANCES_ALLOWED_KEYS: frozenset[str] = frozenset({"import", "fields"})
+PROVIDES_INSTANCES_ALLOWED_KEYS: frozenset[str] = frozenset({"import", "fields", "presets"})
 PROVIDES_IMPORT_MODES: frozenset[str] = frozenset({"lines", "json"})
 PROVIDES_INSTANCE_FIELD_TYPES: frozenset[str] = frozenset({"text", "password", "bool", "toggle", "enum"})
 PROVIDES_INSTANCE_FIELD_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"type", "key", "label", "label_i18n", "placeholder", "placeholder_i18n", "default", "options", "required"}
 )
+PROVIDES_INSTANCE_ENUM_OPTION_ALLOWED_KEYS: frozenset[str] = frozenset({"value", "label", "label_i18n"})
+PROVIDES_INSTANCE_PRESET_ALLOWED_KEYS: frozenset[str] = frozenset({"id", "name", "name_i18n", "enabled", "fields"})
+MAX_INSTANCE_PRESET_NAME_BYTES = 128
 PROVIDES_TORRENT_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "search", "files", "instances"})
 PROVIDES_POSTPROCESS_ALLOWED_KEYS: frozenset[str] = frozenset({"version", "actions"})
 PROVIDES_POSTPROCESS_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -257,7 +260,18 @@ def _instances_use_i18n(contract_obj: Mapping[str, object] | None) -> bool:
         return False
     for raw_field in as_list(inst_obj.get("fields")):
         field_obj = as_dict(raw_field)
-        if field_obj is not None and "label_i18n" in field_obj:
+        if field_obj is None:
+            continue
+        if "label_i18n" in field_obj or "placeholder_i18n" in field_obj:
+            return True
+        if any(
+            (opt := as_dict(raw_opt)) is not None and "label_i18n" in opt
+            for raw_opt in as_list(field_obj.get("options"))
+        ):
+            return True
+    for raw_preset in as_list(inst_obj.get("presets")):
+        preset_obj = as_dict(raw_preset)
+        if preset_obj is not None and "name_i18n" in preset_obj:
             return True
     return False
 
@@ -721,7 +735,50 @@ def _validate_provides_generic(raw: object) -> tuple[bool, bool, bool]:
     return has_search, has_lists, any_list_requires_account
 
 
-def _validate_single_instance_field(raw_field: object, seen_keys: set[str], prefix: str) -> None:
+def _has_control_or_linebreak(text: str) -> bool:
+    return any(unicodedata.category(ch) in {"Cc", "Zl", "Zp"} for ch in text)
+
+
+def _validate_instance_enum_options(field_obj: Mapping[str, object], prefix: str, fkey: str) -> frozenset[str]:
+    raw_opts = field_obj.get("options")
+    if not isinstance(raw_opts, list) or not raw_opts:
+        msg = f"{prefix}.fields[{fkey}].options 须为非空数组"
+        raise RegistryError(msg)
+    opt_values: set[str] = set()
+    for raw_opt in cast("list[object]", raw_opts):
+        opt = as_dict(raw_opt)
+        if opt is None:
+            msg = f"{prefix}.fields[{fkey}].options[] 须为 JSON 对象"
+            raise RegistryError(msg)
+        unknown_opt = set(opt) - PROVIDES_INSTANCE_ENUM_OPTION_ALLOWED_KEYS
+        if unknown_opt:
+            msg = f"{prefix}.fields[{fkey}].options[] 包含未知字段：{sorted(unknown_opt)}"
+            raise RegistryError(msg)
+        val = opt.get("value")
+        lbl = opt.get("label")
+        if not isinstance(val, str) or not val.strip() or _has_control_or_linebreak(val):
+            msg = f"{prefix}.fields[{fkey}].options[] 缺少有效 value"
+            raise RegistryError(msg)
+        if not isinstance(lbl, str) or not lbl.strip() or _has_control_or_linebreak(lbl):
+            msg = f"{prefix}.fields[{fkey}].options[{val}] 缺少有效 label"
+            raise RegistryError(msg)
+        if val in opt_values:
+            msg = f"{prefix}.fields[{fkey}].options 中 value 重复：{val}"
+            raise RegistryError(msg)
+        opt_values.add(val)
+    if "default" in field_obj:
+        default_val = field_obj["default"]
+        if not isinstance(default_val, str) or default_val not in opt_values:
+            msg = f"{prefix}.fields[{fkey}].default ({default_val!r}) 不在 options 中"
+            raise RegistryError(msg)
+    return frozenset(opt_values)
+
+
+def _validate_single_instance_field(
+    raw_field: object,
+    seen_keys: set[str],
+    prefix: str,
+) -> tuple[str, str, frozenset[str] | None]:
     field_obj = as_dict(raw_field)
     if field_obj is None:
         msg = f"{prefix}.fields[] 元素须为 JSON 对象"
@@ -743,12 +800,117 @@ def _validate_single_instance_field(raw_field: object, seen_keys: set[str], pref
         raise RegistryError(msg)
     seen_keys.add(fkey)
     label = field_obj.get("label")
-    if not isinstance(label, str) or not label.strip() or any(unicodedata.category(ch) == "Cc" for ch in label):
+    if not isinstance(label, str) or not label.strip() or _has_control_or_linebreak(label):
         msg = f"{prefix}.fields[{fkey}].label 不能为空或含控制字符"
         raise RegistryError(msg)
     if "required" in field_obj and not isinstance(field_obj["required"], bool):
         msg = f"{prefix}.fields[{fkey}].required 须为布尔值"
         raise RegistryError(msg)
+    enum_opts = _validate_instance_enum_options(field_obj, prefix, fkey) if ftype == "enum" else None
+    return fkey, ftype, enum_opts
+
+
+def _validate_preset_name_i18n(preset: Mapping[str, object], prefix: str, pid: str) -> None:
+    if "name_i18n" not in preset:
+        return
+    i18n_obj = as_dict(preset["name_i18n"])
+    if i18n_obj is None or not i18n_obj:
+        msg = f"{prefix}.presets[{pid}].name_i18n 须为非空对象"
+        raise RegistryError(msg)
+    for lang, val in i18n_obj.items():
+        if (
+            not isinstance(val, str)
+            or not val.strip()
+            or len(val.encode("utf-8")) > MAX_INSTANCE_PRESET_NAME_BYTES
+            or _has_control_or_linebreak(val)
+        ):
+            msg = (
+                f"{prefix}.presets[{pid}].name_i18n[{lang}] 须为不超过 "
+                f"{MAX_INSTANCE_PRESET_NAME_BYTES} 字节的单行非空无控制字符字符串"
+            )
+            raise RegistryError(msg)
+
+
+def _validate_preset_field_value(
+    fval: object,
+    spec: tuple[str, frozenset[str] | None],
+    loc: str,
+) -> None:
+    ftype, enum_opts = spec
+    if ftype == "password":
+        if not isinstance(fval, str) or fval != "":
+            msg = f"{loc} 严禁为 password 类型字段提供非空预置值"
+            raise RegistryError(msg)
+        return
+    if ftype in {"bool", "toggle"}:
+        if not isinstance(fval, bool):
+            msg = f"{loc} 的值须为布尔值（字段类型 {ftype}），收到 {fval!r}"
+            raise RegistryError(msg)
+        return
+    if not isinstance(fval, str) or _has_control_or_linebreak(fval):
+        msg = f"{loc} 的值须为不含控制字符的字符串（字段类型 {ftype}），收到 {fval!r}"
+        raise RegistryError(msg)
+    if ftype == "enum" and enum_opts is not None and fval not in enum_opts:
+        msg = f"{loc} 的值 {fval!r} 不在 enum options 候选中"
+        raise RegistryError(msg)
+
+
+def _validate_preset_fields_map(
+    preset: Mapping[str, object],
+    field_specs: Mapping[str, tuple[str, frozenset[str] | None]],
+    prefix: str,
+    pid: str,
+) -> None:
+    if "fields" not in preset:
+        msg = f"{prefix}.presets[{pid}] 缺少必填字段 fields"
+        raise RegistryError(msg)
+    pfields = as_dict(preset["fields"])
+    if pfields is None:
+        msg = f"{prefix}.presets[{pid}].fields 须为 JSON 对象"
+        raise RegistryError(msg)
+    for fkey, fval in pfields.items():
+        if fkey not in field_specs:
+            msg = f"{prefix}.presets[{pid}].fields 包含未在 {prefix}.fields 中声明的字段：{fkey!r}"
+            raise RegistryError(msg)
+        _validate_preset_field_value(fval, field_specs[fkey], f"{prefix}.presets[{pid}].fields[{fkey}]")
+
+
+def _validate_single_instance_preset(
+    raw_preset: object,
+    seen_ids: set[str],
+    field_specs: Mapping[str, tuple[str, frozenset[str] | None]],
+    prefix: str,
+) -> None:
+    preset = as_dict(raw_preset)
+    if preset is None:
+        msg = f"{prefix}.presets[] 元素须为 JSON 对象"
+        raise RegistryError(msg)
+    unknown = set(preset) - PROVIDES_INSTANCE_PRESET_ALLOWED_KEYS
+    if unknown:
+        msg = f"{prefix}.presets[] 包含未知字段：{sorted(unknown)}"
+        raise RegistryError(msg)
+    pid = preset.get("id")
+    if not isinstance(pid, str) or not UI_KEY_RE.match(pid):
+        msg = f"{prefix}.presets[].id 不合法：{pid!r}"
+        raise RegistryError(msg)
+    if pid in seen_ids:
+        msg = f"{prefix}.presets 中 id 重复：{pid}"
+        raise RegistryError(msg)
+    seen_ids.add(pid)
+    pname = preset.get("name")
+    if (
+        not isinstance(pname, str)
+        or not pname.strip()
+        or len(pname.encode("utf-8")) > MAX_INSTANCE_PRESET_NAME_BYTES
+        or _has_control_or_linebreak(pname)
+    ):
+        msg = f"{prefix}.presets[{pid}].name 须为不超过 {MAX_INSTANCE_PRESET_NAME_BYTES} 字节的单行非空无控制字符字符串"
+        raise RegistryError(msg)
+    _validate_preset_name_i18n(preset, prefix, pid)
+    if "enabled" in preset and not isinstance(preset["enabled"], bool):
+        msg = f"{prefix}.presets[{pid}].enabled 须为布尔值，收到 {preset['enabled']!r}"
+        raise RegistryError(msg)
+    _validate_preset_fields_map(preset, field_specs, prefix, pid)
 
 
 def _validate_instances_spec(raw: object, prefix: str) -> None:
@@ -770,8 +932,18 @@ def _validate_instances_spec(raw: object, prefix: str) -> None:
         msg = f"{prefix}.fields 须为非空数组"
         raise RegistryError(msg)
     seen_keys: set[str] = set()
+    field_specs: dict[str, tuple[str, frozenset[str] | None]] = {}
     for raw_field in cast("list[object]", raw_fields):
-        _validate_single_instance_field(raw_field, seen_keys, prefix)
+        fkey, ftype, enum_opts = _validate_single_instance_field(raw_field, seen_keys, prefix)
+        field_specs[fkey] = (ftype, enum_opts)
+    if "presets" in inst_obj:
+        raw_presets = inst_obj["presets"]
+        if not isinstance(raw_presets, list):
+            msg = f"{prefix}.presets 须为数组"
+            raise RegistryError(msg)
+        seen_preset_ids: set[str] = set()
+        for raw_preset in cast("list[object]", raw_presets):
+            _validate_single_instance_preset(raw_preset, seen_preset_ids, field_specs, prefix)
 
 
 def _validate_provides_video(raw: object) -> tuple[bool, bool, bool]:
@@ -1301,9 +1473,12 @@ def _check_min_version_floors(
         pp_label = ".".join(str(x) for x in MIN_POSTPROCESS_SOLEN_VERSION)
         msg = f"声明 provides.postprocess 时 min_solen_version 不能低于 {pp_label}"
         raise RegistryError(msg)
+    video_obj = as_dict(provides_obj.get("video"))
+    video_inst = as_dict(video_obj.get("instances")) if video_obj is not None else None
     torrent_obj = as_dict(provides_obj.get("torrent"))
     uses_v090 = (
         (torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj))
+        or (video_inst is not None and "presets" in video_inst)
         or "torrent.validate_instance" in ops
         or "cloud" in provides_obj
         or any(op in V090_CLOUD_OPS for op in ops)
@@ -1992,10 +2167,14 @@ def _rewrite_manifest_version(staged_dir: Path, published_version: str) -> None:
 def _declares_v090_torrent_capability(manifest: Mapping[str, object]) -> bool:
     provides = as_dict(manifest.get("provides")) or {}
     torrent_obj = as_dict(provides.get("torrent"))
+    video_obj = as_dict(provides.get("video"))
+    video_inst = as_dict(video_obj.get("instances")) if video_obj is not None else None
     ops = {str(op) for op in as_list(manifest.get("ops")) if isinstance(op, str)}
     return (
-        torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj)
-    ) or "torrent.validate_instance" in ops
+        (torrent_obj is not None and ("instances" in torrent_obj or "search" in torrent_obj))
+        or (video_inst is not None and "presets" in video_inst)
+        or "torrent.validate_instance" in ops
+    )
 
 
 def _is_forward_host_capability_error(manifest: Mapping[str, object], detail: str) -> bool:
@@ -2008,12 +2187,13 @@ def _is_forward_host_capability_error(manifest: Mapping[str, object], detail: st
         return False
     known_forward_markers = (
         "unknown field `instances`",
+        "unknown field `presets`",
         "unknown field `search`",
         "torrent.validate_instance",
         "torrent.search",
         "torrent",
     )
-    if "unknown field `instances`" in detail or "unknown field `search`" in detail:
+    if any(m in detail for m in ("unknown field `instances`", "unknown field `presets`", "unknown field `search`")):
         return True
     return "需要当前版本不支持的插件能力" in detail and any(m in detail for m in known_forward_markers)
 

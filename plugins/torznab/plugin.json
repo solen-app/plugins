@@ -2,20 +2,20 @@
   "protocol": 3,
   "id": "torznab",
   "min_solen_version": "0.9.0",
-  "name": "Torznab 协议连接器",
-  "badge": "TZ",
+  "name": "磁力聚合搜索",
+  "badge": "MG",
   "icon": "icon.png",
   "name_i18n": {
-    "zh-Hans": "Torznab 协议连接器",
-    "zh-Hant": "Torznab 協定連接器",
-    "en": "Torznab Protocol Connector"
+    "zh-Hans": "磁力聚合搜索",
+    "zh-Hant": "磁力聚合搜尋",
+    "en": "Magnet & Torznab Search"
   },
-  "version": "0.1.1",
-  "description": "纯标准库零内置站点的 Torznab XML 协议连接器，对接用户自建 Prowlarr、Jackett 与 Bitmagnet 标准索引实例。",
+  "version": "0.2.0",
+  "description": "开箱即用的多源磁力聚合搜索引擎，内置主流公开 JSON 与 BT RSS 索引源，并支持自定义添加标准 RSS、JSON 接口与自建 Torznab（Prowlarr / Jackett / Bitmagnet）实例。",
   "description_i18n": {
-    "zh-Hans": "纯标准库零内置站点的 Torznab XML 协议连接器，对接用户自建 Prowlarr、Jackett 与 Bitmagnet 标准索引实例。",
-    "zh-Hant": "純標準函式庫零內建站點的 Torznab XML 協定連接器，對接使用者自建 Prowlarr、Jackett 與 Bitmagnet 標準索引實例。",
-    "en": "Pure-stdlib Torznab XML protocol connector with zero built-in sites for self-hosted Prowlarr, Jackett, and Bitmagnet instances."
+    "zh-Hans": "开箱即用的多源磁力聚合搜索引擎，内置主流公开 JSON 与 BT RSS 索引源，并支持自定义添加标准 RSS、JSON 接口与自建 Torznab（Prowlarr / Jackett / Bitmagnet）实例。",
+    "zh-Hant": "開箱即用的多源磁力聚合搜尋引擎，內建主流公開 JSON 與 BT RSS 索引源，並支援自訂新增標準 RSS、JSON 介面與自建 Torznab（Prowlarr / Jackett / Bitmagnet）實例。",
+    "en": "All-in-one magnet and torrent search engine with built-in public JSON and BT RSS sources, plus support for custom RSS feeds, JSON APIs, and self-hosted Torznab (Prowlarr / Jackett / Bitmagnet) instances."
   },
   "author": "solen",
   "entry": "main.py",
@@ -37,14 +37,113 @@
         "import": "lines",
         "fields": [
           {
+            "type": "enum",
+            "key": "kind",
+            "label": "源协议类型",
+            "label_i18n": {
+              "zh-Hans": "源协议类型",
+              "zh-Hant": "源協定類型",
+              "en": "Source Protocol"
+            },
+            "options": [
+              {
+                "value": "auto",
+                "label": "自动识别（RSS / Torznab / 内置源）",
+                "label_i18n": {
+                  "zh-Hans": "自动识别（RSS / Torznab / 内置源）",
+                  "zh-Hant": "自動識別（RSS / Torznab / 內建源）",
+                  "en": "Auto Detect (RSS / Torznab / Built-in)"
+                }
+              },
+              {
+                "value": "torznab",
+                "label": "Torznab 协议（Prowlarr / Jackett / Bitmagnet）",
+                "label_i18n": {
+                  "zh-Hans": "Torznab 协议（Prowlarr / Jackett / Bitmagnet）",
+                  "zh-Hant": "Torznab 協定（Prowlarr / Jackett / Bitmagnet）",
+                  "en": "Torznab XML (Prowlarr / Jackett / Bitmagnet)"
+                }
+              },
+              {
+                "value": "rss",
+                "label": "BT / 磁力 RSS 订阅源",
+                "label_i18n": {
+                  "zh-Hans": "BT / 磁力 RSS 订阅源",
+                  "zh-Hant": "BT / 磁力 RSS 訂閱源",
+                  "en": "BT / Magnet RSS Feed"
+                }
+              },
+              {
+                "value": "knaben",
+                "label": "Knaben JSON 接口",
+                "label_i18n": {
+                  "zh-Hans": "Knaben JSON 接口",
+                  "zh-Hant": "Knaben JSON 介面",
+                  "en": "Knaben JSON API"
+                }
+              },
+              {
+                "value": "torrents_csv",
+                "label": "Torrents-CSV JSON 接口",
+                "label_i18n": {
+                  "zh-Hans": "Torrents-CSV JSON 接口",
+                  "zh-Hant": "Torrents-CSV JSON 介面",
+                  "en": "Torrents-CSV JSON API"
+                }
+              },
+              {
+                "value": "apibay",
+                "label": "ApiBay JSON 接口",
+                "label_i18n": {
+                  "zh-Hans": "ApiBay JSON 接口",
+                  "zh-Hant": "ApiBay JSON 介面",
+                  "en": "ApiBay JSON API"
+                }
+              },
+              {
+                "value": "bangumi_moe",
+                "label": "萌番组 Bangumi.moe 接口",
+                "label_i18n": {
+                  "zh-Hans": "萌番组 Bangumi.moe 接口",
+                  "zh-Hant": "萌番組 Bangumi.moe 介面",
+                  "en": "Bangumi.moe JSON API"
+                }
+              },
+              {
+                "value": "yts",
+                "label": "YTS 电影 JSON 接口",
+                "label_i18n": {
+                  "zh-Hans": "YTS 电影 JSON 接口",
+                  "zh-Hant": "YTS 電影 JSON 介面",
+                  "en": "YTS Movies JSON API"
+                }
+              },
+              {
+                "value": "eztv",
+                "label": "EZTV 剧集 JSON 接口（IMDb ID）",
+                "label_i18n": {
+                  "zh-Hans": "EZTV 剧集 JSON 接口（IMDb ID）",
+                  "zh-Hant": "EZTV 劇集 JSON 介面（IMDb ID）",
+                  "en": "EZTV Series JSON API (IMDb ID)"
+                }
+              }
+            ]
+          },
+          {
             "type": "text",
             "key": "api",
             "required": true,
-            "label": "Torznab 接口地址",
+            "label": "搜索接口或 RSS / Torznab 地址",
             "label_i18n": {
-              "zh-Hans": "Torznab 接口地址",
-              "zh-Hant": "Torznab 介面位址",
-              "en": "Torznab API URL"
+              "zh-Hans": "搜索接口或 RSS / Torznab 地址",
+              "zh-Hant": "搜尋介面或 RSS / Torznab 位址",
+              "en": "Search API, RSS, or Torznab URL"
+            },
+            "placeholder": "http://127.0.0.1:9696/1/api",
+            "placeholder_i18n": {
+              "zh-Hans": "http://127.0.0.1:9696/1/api",
+              "zh-Hant": "http://127.0.0.1:9696/1/api",
+              "en": "http://127.0.0.1:9696/1/api"
             }
           },
           {
@@ -60,11 +159,153 @@
           {
             "type": "password",
             "key": "api_key",
-            "label": "API Key（可选）",
+            "label": "API Key（可选，仅私有 Torznab 使用）",
             "label_i18n": {
-              "zh-Hans": "API Key（可选）",
-              "zh-Hant": "API Key（可選）",
-              "en": "API Key (Optional)"
+              "zh-Hans": "API Key（可选，仅私有 Torznab 使用）",
+              "zh-Hant": "API Key（可選，僅私有 Torznab 使用）",
+              "en": "API Key (Optional, for private Torznab)"
+            }
+          }
+        ],
+        "presets": [
+          {
+            "id": "knaben",
+            "name": "Knaben 综合聚合",
+            "name_i18n": {
+              "zh-Hans": "Knaben 综合聚合",
+              "zh-Hant": "Knaben 綜合聚合",
+              "en": "Knaben"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "knaben",
+              "api": "https://api.knaben.org/v1"
+            }
+          },
+          {
+            "id": "torrents-csv",
+            "name": "Torrents-CSV 开源索引",
+            "name_i18n": {
+              "zh-Hans": "Torrents-CSV 开源索引",
+              "zh-Hant": "Torrents-CSV 開源索引",
+              "en": "Torrents-CSV"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "torrents_csv",
+              "api": "https://torrents-csv.com/service/search"
+            }
+          },
+          {
+            "id": "apibay",
+            "name": "ApiBay 综合磁力",
+            "name_i18n": {
+              "zh-Hans": "ApiBay 综合磁力",
+              "zh-Hant": "ApiBay 綜合磁力",
+              "en": "ApiBay"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "apibay",
+              "api": "https://apibay.org/q.php"
+            }
+          },
+          {
+            "id": "nyaa",
+            "name": "Nyaa 动漫综合",
+            "name_i18n": {
+              "zh-Hans": "Nyaa 动漫综合",
+              "zh-Hant": "Nyaa 動漫綜合",
+              "en": "Nyaa"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "rss",
+              "api": "https://nyaa.si/?page=rss"
+            }
+          },
+          {
+            "id": "sukebei",
+            "name": "Sukebei Nyaa",
+            "name_i18n": {
+              "zh-Hans": "Sukebei Nyaa",
+              "zh-Hant": "Sukebei Nyaa",
+              "en": "Sukebei Nyaa"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "rss",
+              "api": "https://sukebei.nyaa.si/?page=rss"
+            }
+          },
+          {
+            "id": "dmhy",
+            "name": "动漫花园 DMHY",
+            "name_i18n": {
+              "zh-Hans": "动漫花园 DMHY",
+              "zh-Hant": "動漫花園 DMHY",
+              "en": "DMHY"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "rss",
+              "api": "https://share.dmhy.org/topics/rss/rss.xml"
+            }
+          },
+          {
+            "id": "mikan",
+            "name": "蜜柑计划 Mikan",
+            "name_i18n": {
+              "zh-Hans": "蜜柑计划 Mikan",
+              "zh-Hant": "蜜柑計畫 Mikan",
+              "en": "Mikan Project"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "rss",
+              "api": "https://mikanani.me/RSS/Search"
+            }
+          },
+          {
+            "id": "bangumi-moe",
+            "name": "萌番组 Bangumi.moe",
+            "name_i18n": {
+              "zh-Hans": "萌番组 Bangumi.moe",
+              "zh-Hant": "萌番組 Bangumi.moe",
+              "en": "Bangumi.moe"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "bangumi_moe",
+              "api": "https://bangumi.moe/api/v2/torrent/search"
+            }
+          },
+          {
+            "id": "acgnx",
+            "name": "末日动漫库 AcgnX",
+            "name_i18n": {
+              "zh-Hans": "末日动漫库 AcgnX",
+              "zh-Hant": "末日動漫庫 AcgnX",
+              "en": "Project AcgnX"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "rss",
+              "api": "https://share.acgnx.se/rss.xml"
+            }
+          },
+          {
+            "id": "yts",
+            "name": "YTS 高清电影",
+            "name_i18n": {
+              "zh-Hans": "YTS 高清电影",
+              "zh-Hant": "YTS 高畫質電影",
+              "en": "YTS Movies"
+            },
+            "enabled": true,
+            "fields": {
+              "kind": "yts",
+              "api": "https://yts.mx/api/v2/list_movies.json"
             }
           }
         ]

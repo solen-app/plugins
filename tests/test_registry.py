@@ -1582,3 +1582,99 @@ def test_verify_summary_detects_provides_claims_host_escalation(tmp_path: Path) 
     summary = format_verify_summary([built], {}, None, prev_v2)
     assert "new.example.test" in summary
     assert "新增认领域名" in summary
+
+
+def test_instances_presets_schema_and_password_guard() -> None:
+    base_fields: list[dict[str, object]] = [
+        {
+            "type": "enum",
+            "key": "kind",
+            "label": "类型",
+            "options": [
+                {"value": "auto", "label": "自动"},
+                {"value": "knaben", "label": "Knaben"},
+            ],
+        },
+        {"type": "text", "key": "api", "label": "接口地址", "required": True},
+        {"type": "toggle", "key": "fast", "label": "高速"},
+        {"type": "password", "key": "api_key", "label": "密钥"},
+    ]
+
+    def make_manifest(
+        presets: object,
+        *,
+        contract: str = "torrent",
+        min_ver: str = "0.9.0",
+    ) -> dict[str, object]:
+        ops = (
+            ["torrent.search", "torrent.validate_instance"]
+            if contract == "torrent"
+            else ["video.categories", "video.search", "video.detail", "video.resolve", "video.validate_instance"]
+        )
+        spec: dict[str, object] = {
+            "version": 1,
+            "search": True,
+            "instances": {"import": "lines", "fields": base_fields, "presets": presets},
+        }
+        return {
+            "protocol": 3,
+            "id": "preset-demo",
+            "min_solen_version": min_ver,
+            "name": "Preset Demo",
+            "version": "0.2.0",
+            "entry": "main.py",
+            "ops": ops,
+            "runtimes": ["python"],
+            "provides": {contract: spec},
+        }
+
+    valid_presets: list[dict[str, object]] = [
+        {
+            "id": "knaben",
+            "name": "Knaben 综合聚合",
+            "name_i18n": {"zh-Hans": "Knaben 综合聚合", "zh-Hant": "Knaben 綜合聚合", "en": "Knaben"},
+            "enabled": True,
+            "fields": {"kind": "knaben", "api": "https://api.knaben.org/v1", "fast": True},
+        }
+    ]
+    assert validate_manifest_compat(make_manifest(valid_presets)) == (3, "0.9.0", None, False)
+    assert validate_manifest_compat(make_manifest(valid_presets, contract="video")) == (3, "0.9.0", None, False)
+
+    # video.instances.presets 同样要求 min_solen_version >= 0.9.0
+    with pytest.raises(RegistryError, match=r"0\.9\.0"):
+        validate_manifest_compat(make_manifest(valid_presets, contract="video", min_ver="0.8.2"))
+
+    # 未知 preset 顶层字段
+    with pytest.raises(RegistryError, match="未知字段"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "adult": True}]))
+
+    # 非法或重复 preset id
+    with pytest.raises(RegistryError, match=r"presets\[\]\.id 不合法"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "id": "Bad ID!"}]))
+    with pytest.raises(RegistryError, match="id 重复"):
+        validate_manifest_compat(make_manifest([valid_presets[0], valid_presets[0]]))
+
+    # name 为空、超长 128 UTF-8 字节或含控制字符/换行
+    for bad_name in ("   ", "超长预置名称" * 20, "换行\n注入"):
+        with pytest.raises(RegistryError, match=r"presets\[knaben\]\.name"):
+            validate_manifest_compat(make_manifest([{**valid_presets[0], "name": bad_name}]))
+
+    # enabled 非布尔值
+    with pytest.raises(RegistryError, match=r"enabled 须为布尔值"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "enabled": 1}]))
+
+    # fields 引用未声明键、值类型不匹配、enum 值不在 options 中
+    with pytest.raises(RegistryError, match="未在"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"undeclared": "x"}}]))
+    with pytest.raises(RegistryError, match="须为布尔值"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"fast": "yes"}}]))
+    with pytest.raises(RegistryError, match="须为不含控制字符的字符串"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"api": 123}}]))
+    with pytest.raises(RegistryError, match="不在 enum options 候选中"):
+        validate_manifest_compat(make_manifest([{**valid_presets[0], "fields": {"kind": "unknown_drv"}}]))
+
+    # 严禁为 type == "password" 字段提供非空预置值（防硬编码密钥）
+    with pytest.raises(RegistryError, match="严禁为 password 类型字段提供非空预置值"):
+        validate_manifest_compat(
+            make_manifest([{**valid_presets[0], "fields": {"api": "https://a.example", "api_key": "hardcoded-sec"}}])
+        )
